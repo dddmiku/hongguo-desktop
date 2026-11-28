@@ -27,7 +27,8 @@ export class HlsDeckLoader {
               private onFatal: (deck: VideoDeck, message: string) => void,
               private onPreparing:(target:PlaybackTarget,message:string)=>void=()=>{},
               private playbackIntent:(deck:VideoDeck)=>boolean|undefined=()=>undefined,
-              private playbackRate:()=>number=()=>1,private trace?:PlaybackTrace) {}
+              private playbackRate:()=>number=()=>1,private trace?:PlaybackTrace,
+              private onBufferUpdate:(deck:VideoDeck,capacityLimited?:boolean)=>void=()=>{}) {}
   async prepare(index: number, target: PlaybackTarget, signal: AbortSignal, prewarm=false): Promise<VideoDeck> {
     if (signal.aborted) throw aborted();
     const video = this.videos[index];
@@ -220,10 +221,12 @@ export class HlsDeckLoader {
             startPosition:0,lowLatencyMode:false,liveSyncDuration:86400,liveMaxLatencyDuration:Infinity,maxLiveSyncPlaybackRate:1,
             manifestLoadingMaxRetry: 8, fragLoadingMaxRetry: 8, manifestLoadingRetryDelay: 800, fragLoadingRetryDelay: 800 });
           deck.hls = engine;
-          engine.on(Hls.Events.MANIFEST_PARSED, ready); engine.on(Hls.Events.LEVEL_UPDATED,()=>{ready();finishStream();finishWhenReady();});
+          this.onBufferUpdate(deck);
+          engine.on(Hls.Events.MANIFEST_PARSED, ready); engine.on(Hls.Events.LEVEL_UPDATED,()=>{ready();if(!released)this.onBufferUpdate(deck);finishStream();finishWhenReady();});
           engine.on(Hls.Events.FRAG_BUFFERED,(_event,data)=>{if(data.frag.type==='main'){mainFragmentBuffered=true;lastBufferedFragment=typeof data.frag.sn==='number'?data.frag.sn:-1;watchHevcFrame();finishStream();finishWhenReady();}});
           engine.on(Hls.Events.ERROR, (_event, data) => {
             if(released||signal.aborted)return;
+            if(data.details===Hls.ErrorDetails.BUFFER_FULL_ERROR)this.onBufferUpdate(deck,true);
             this.trace?.record({stage:'hls',action:'error',reason:data.type===Hls.ErrorTypes.NETWORK_ERROR?'http-error':'decode-error',
               deckSlot:index,episode:target.episode,jobGeneration,leaseGeneration,httpStatus:data.response?.code,
               currentTime:video.currentTime,duration:video.duration,sealed:deck.sealed,readyState:video.readyState});

@@ -4,7 +4,7 @@ import type { CommentsPage, Episode, Series, SeriesDetail, Settings } from '../.
 import { SeamlessSwitcher, type PlaybackTarget } from '../playback/SeamlessSwitcher';
 import {WindowPlaybackLifecycle} from '../playback/WindowPlaybackLifecycle';
 import { HlsDeckLoader, type VideoDeck } from '../playback/HlsDeck';
-import {playbackBufferConfig} from '../playback/BufferBudget';
+import {PlaybackBufferBudget} from '../playback/BufferBudget';
 import {adjacentEpisode,availablePosition,knownDuration} from '../playback/timeline';
 import {PlaybackEnd} from '../playback/PlaybackEnd';
 import {PlaybackTrace} from '../playback/PlaybackTrace';
@@ -45,6 +45,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   const pendingDanmaku = useRef<DanmakuPreferences | null>(null);
   const favoritePending=useRef(false);
   const completion=useRef(new PlaybackEnd());
+  const bufferBudget=useRef(new PlaybackBufferBudget());
   const playbackTrace=useRef<PlaybackTrace|null>(null);
   const preloadOwner=useRef({}).current;
   const continuation=useRef<SeasonContinuation|null>(null);if(!continuation.current)continuation.current=new SeasonContinuation(window.hongguo);
@@ -156,7 +157,11 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   const applySound = (deck: VideoDeck) => { const s = latest.current.settings; deck.video.defaultPlaybackRate=s.rate;deck.video.playbackRate = s.rate; deck.video.volume = s.volume; deck.video.muted = mutedRef.current; };
   const applyBuffer = useCallback((deck: VideoDeck) => {
     // Use user intent, not the transient pause used by priming and window suspension.
-    if(deck.hls)Object.assign(deck.hls.config,playbackBufferConfig(latest.current.settings.rate,false,visible.current&&!shouldPlay.current));
+    const engine=deck.hls;if(!engine)return;
+    const details=engine.latestLevelDetails;
+    bufferBudget.current.apply(engine.config,latest.current.settings.rate,visible.current&&!shouldPlay.current,{
+      duration:deck.duration,position:deck.video.currentTime,generatedEnd:details?.edge,fragmentDuration:details?.targetduration,
+    });
   },[]);
   const targetFor=(data:SeriesDetail,index:number,start=0):PlaybackTarget=>({seriesId:data.series.id,episode:index,quality:latest.current.settings.quality,start,compatible:compatible.current,duration:episodeDurations.current.get(`${data.series.id}:${index}`)||knownDuration(data.episodes.find(item=>item.index===index)?.duration)});
   const target = (index: number, start = 0): PlaybackTarget => targetFor(latest.current.detail,index,start);
@@ -290,7 +295,11 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       if(mounted.current&&(!deck&&requested.current===wanted||deck?.target===wanted&&!requested.current))setPhase(message);
     },
       deck=>current()===deck&&visible.current&&shouldPlay.current&&!closed.current&&!requested.current&&!seasonTransition.current&&!seasonPick.current,
-      ()=>latest.current.settings.rate,trace);
+      ()=>latest.current.settings.rate,trace,
+      (deck,capacityLimited)=>{
+        if(capacityLimited&&deck.hls)bufferBudget.current.capacityLimited(deck.hls.config);
+        if(current()===deck&&visible.current&&!closed.current)applyBuffer(deck);
+      });
     const controller = new SeamlessSwitcher<VideoDeck>({
       prepare: async(index, wanted, signal, prewarm) => {const account=latest.current.accountKey;const deck=await loader.prepare(index,wanted,signal,prewarm);if(account!==latest.current.accountKey){await deck.release();throw new DOMException('Account changed','AbortError');}deckAccounts.current.set(deck,account);deck.video.dataset.seriesId=wanted.seriesId;deck.video.dataset.episode=String(wanted.episode);return deck;},
       present: (deck, previous, automatic) => {
@@ -445,6 +454,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   }, [toggle, seekBy, seekTo, advance, hide, close, toggleFullscreen, toggleTheater, exitPip, updateDanmaku, closeDanmakuPanel, openShortcuts]);
   const onTime = (index: number) => { const deck = current(); if (!deck || deck.index !== index) return; const element = deck.video;
     const full=episodeDurations.current.get(`${deck.target.seriesId}:${deck.target.episode}`)||knownDuration(deck.duration);if(full)episodeDurations.current.set(`${deck.target.seriesId}:${deck.target.episode}`,full);deck.duration=full;
+    applyBuffer(deck);
     setPosition(element.currentTime); setDuration(full); if (element.buffered.length) setBuffered(element.buffered.end(element.buffered.length - 1)); if (Date.now() - lastSaved.current > 10000) { lastSaved.current = Date.now(); void saveDeck(deck); } };
   const finishEpisode=useCallback((deck:VideoDeck)=>{
     // A pending replay/seek/quality change owns this episode, too. Do not let an

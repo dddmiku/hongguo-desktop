@@ -3,6 +3,7 @@ vi.mock('hls.js', () => {
   class FakeHls {
     static Events = { MANIFEST_PARSED: 'manifestParsed', LEVEL_UPDATED: 'levelUpdated', FRAG_BUFFERED: 'fragBuffered', ERROR: 'error' };
     static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' };
+    static ErrorDetails = { BUFFER_FULL_ERROR: 'bufferFullError' };
     static instances: FakeHls[] = [];
     static isSupported = vi.fn(() => true);
     config: Record<string, unknown> = {};
@@ -26,8 +27,118 @@ import Hls from 'hls.js';
 import type { MediaSession, NativeBridge } from '../../shared/contracts';
 import { hardwareHevc } from './capabilities';
 import { HlsDeckLoader } from './HlsDeck';
+import type { VideoDeck } from './HlsDeck';
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.mocked(hardwareHevc).mockReset().mockResolvedValue(false); (Hls as any).instances = []; });
+
+describe('playlist buffer updates after preparation', () => {
+  it('settled EVENT updates keep notifying with generated edges and final duration without reprime', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('HTMLMediaElement', { HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2 });
+    const element = {
+      readyState: 2, videoWidth: 1920, duration: 30, currentTime: 4, paused: true, ended: false,
+      buffered: { length: 1, start: () => 0, end: () => 30 }, style: { visibility: '' }, muted: false, volume: 1,
+      pause: vi.fn(() => { element.paused = true; }),
+      play: vi.fn(async () => { element.paused = false; }),
+      load: vi.fn(), removeAttribute: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      requestVideoFrameCallback: vi.fn((callback: () => void) => { queueMicrotask(callback); return 1; }),
+      cancelVideoFrameCallback: vi.fn(),
+    };
+    const request = vi.fn(async (_route: string, options?: { method?: string }) => options?.method === 'POST'
+      ? { id: 'growing-buffer-session', phase: 'ready', url: '/media/growing-buffer.m3u8', videoCodec: 'h264' }
+      : {});
+    const updates: { duration: number; edge: number }[] = [];
+    const onBufferUpdate = vi.fn((deck: VideoDeck) => {
+      updates.push({ duration: deck.duration, edge: (deck.hls as any).latestLevelDetails?.edge ?? 0 });
+    });
+    const loader = new HlsDeckLoader([element as unknown as HTMLVideoElement], { request } as unknown as NativeBridge,
+      vi.fn(), undefined, () => false, () => 3, undefined, onBufferUpdate);
+    const abort = new AbortController();
+    const preparing = loader.prepare(0, { seriesId: '12345678', episode: 1, quality: '1080p', start: 0, compatible: true }, abort.signal);
+    let deck: VideoDeck | undefined;
+    try {
+      const engine = await vi.waitFor(() => { expect((Hls as any).instances).toHaveLength(1); return (Hls as any).instances[0]; });
+      // The initial notification has no playlist yet; it must remain safe before
+      // the active owner can apply its playback or paused buffering policy.
+      expect(updates).toEqual([{ duration: 0, edge: 0 }]);
+      const details = { live: true, edge: 30, targetduration: 2, fragments: [{ sn: 0 }] };
+      engine.levels = [{ details }];
+      engine.latestLevelDetails = details;
+      engine.emit((Hls as any).Events.MANIFEST_PARSED);
+      deck = await preparing;
+      expect(deck.duration).toBe(0);
+      element.play.mockClear(); element.pause.mockClear();
+      updates.length = 0;
+
+      details.edge = 90; element.duration = 90;
+      engine.emit((Hls as any).Events.LEVEL_UPDATED);
+      expect(updates).toEqual([{ duration: 0, edge: 90 }]);
+      details.edge = 163; details.live = false; element.duration = 163;
+      engine.emit((Hls as any).Events.LEVEL_UPDATED);
+      expect(updates).toEqual([{ duration: 0, edge: 90 }, { duration: 163, edge: 163 }]);
+      expect(element.play).not.toHaveBeenCalled();
+      expect(element.pause).not.toHaveBeenCalled();
+
+      deck.release();
+      onBufferUpdate.mockClear();
+      // Keep the mock emitter alive to exercise a queued event after destruction.
+      engine.emit((Hls as any).Events.LEVEL_UPDATED);
+      expect(onBufferUpdate).not.toHaveBeenCalled();
+    } finally {
+      deck?.release();
+      abort.abort();
+      await preparing.catch(() => {});
+    }
+  });
+
+  it('only explicit buffer-full errors report a capacity limit, including before presentation', async () => {
+    vi.useFakeTimers();
+    const video = {
+      readyState: 0, videoWidth: 0, duration: NaN, currentTime: 0, paused: true, ended: false,
+      style: { visibility: '' }, muted: false, volume: 1,
+      pause: vi.fn(), play: vi.fn(async () => {}), load: vi.fn(), removeAttribute: vi.fn(),
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    const request = vi.fn(async (_route: string, options?: { method?: string }) => options?.method === 'POST'
+      ? { id: 'quota-before-present', phase: 'ready', url: '/media/quota-before-present.m3u8', duration: 163, videoCodec: 'h264' }
+      : {});
+    const fatal = vi.fn();
+    const observations: { capacityLimited: boolean; ceiling: number }[] = [];
+    const onBufferUpdate = vi.fn((deck: VideoDeck, capacityLimited = false) => {
+      observations.push({ capacityLimited, ceiling: deck.hls!.config.maxMaxBufferLength });
+    });
+    const loader = new HlsDeckLoader([video], { request } as unknown as NativeBridge,
+      fatal, undefined, () => false, () => 3, undefined, onBufferUpdate);
+    const abort = new AbortController();
+    const preparing = loader.prepare(0, { seriesId: '12345678', episode: 2, quality: '1080p', start: 0, compatible: true }, abort.signal)
+      .then(deck => { deck.release(); return 'ready'; }, error => error.name);
+    try {
+      const engine = await vi.waitFor(() => { expect((Hls as any).instances).toHaveLength(1); return (Hls as any).instances[0]; });
+      expect(observations).toEqual([{ capacityLimited: false, ceiling: 18 }]);
+      onBufferUpdate.mockClear(); observations.length = 0;
+
+      engine.emit(Hls.Events.ERROR, { fatal: false, type: Hls.ErrorTypes.MEDIA_ERROR, details: 'bufferAppendError' });
+      engine.emit(Hls.Events.ERROR, { fatal: false, type: Hls.ErrorTypes.NETWORK_ERROR, details: 'fragLoadError' });
+      expect(onBufferUpdate).not.toHaveBeenCalled();
+
+      // The real stream controller runs before application error listeners and
+      // has already lowered this config value when BUFFER_FULL_ERROR is observed.
+      engine.config.maxMaxBufferLength = 6;
+      engine.emit(Hls.Events.ERROR, { fatal: false, type: Hls.ErrorTypes.MEDIA_ERROR, details: Hls.ErrorDetails.BUFFER_FULL_ERROR });
+      expect(observations).toEqual([{ capacityLimited: true, ceiling: 6 }]);
+      expect(fatal).not.toHaveBeenCalled();
+
+      abort.abort();
+      expect(await preparing).toBe('AbortError');
+      onBufferUpdate.mockClear();
+      engine.emit(Hls.Events.ERROR, { fatal: false, type: Hls.ErrorTypes.MEDIA_ERROR, details: Hls.ErrorDetails.BUFFER_FULL_ERROR });
+      expect(onBufferUpdate).not.toHaveBeenCalled();
+    } finally {
+      abort.abort();
+      await preparing;
+    }
+  });
+});
 
 describe('priming callbacks after playback ownership changes', () => {
   function fixture(frameApi = true) {
