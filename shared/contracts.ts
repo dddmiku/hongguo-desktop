@@ -31,7 +31,6 @@ export interface NativeBridge {
   toggleFavorite(series: Series, desired?: boolean): Promise<Library>; removeHistory(id: string): Promise<Library>;
   syncLibrary(options?:{background?:boolean}): Promise<{ library: Library; warnings: string[] }>;
   setOnline(online:boolean):Promise<void>;
-  setLibraryView(active:boolean):Promise<void>;
   recordPlaybackDiagnostics(snapshot:PlaybackTraceSnapshot):Promise<void>;
   window(action: 'minimize' | 'maximize' | 'close' | 'quit' | 'fullscreen' | 'exitfullscreen' | 'pip' | 'exitpip'): Promise<void | boolean>;
   openExternal(url: string): Promise<void>; exportDiagnostics(): Promise<string>;

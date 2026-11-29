@@ -26,7 +26,7 @@ export default function Favorites({ items, syncing, onSync, onOpen, onFavorite, 
 
   return <div className="library-page favorites-page">
     <div className="page-heading">
-      <div><h1>我的收藏</h1><p>登录后自动同步手机收藏。</p></div>
+      <div><h1>我的收藏</h1><p>登录后可同步手机收藏，点击刷新获取最新记录。</p></div>
       <button className="btn secondary" onClick={() => void onSync()} disabled={syncing}>
         <RefreshCw size={16} className={syncing ? 'spin' : ''}/>{syncing ? '正在刷新…' : '刷新'}
       </button>

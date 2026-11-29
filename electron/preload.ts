@@ -13,7 +13,6 @@ const bridge:NativeBridge={
   getHistory:query=>ipcRenderer.invoke('history:query',query),
   toggleFavorite:(series,desired)=>ipcRenderer.invoke('library:favorite',series,desired),removeHistory:id=>ipcRenderer.invoke('library:remove',id),syncLibrary:options=>ipcRenderer.invoke('library:sync',options),
   setOnline:online=>ipcRenderer.invoke('library:online',online),
-  setLibraryView:active=>ipcRenderer.invoke('library:view',active),
   recordPlaybackDiagnostics:snapshot=>ipcRenderer.invoke('playback:diagnostics',snapshot),
   window:action=>ipcRenderer.invoke('window:action',action),openExternal:url=>ipcRenderer.invoke('external:open',url),exportDiagnostics:()=>ipcRenderer.invoke('diagnostics:export'),
   checkUpdate:()=>ipcRenderer.invoke('update:check'),downloadUpdate:info=>ipcRenderer.invoke('update:download',info),

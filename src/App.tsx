@@ -91,13 +91,6 @@ export default function App() {
     online();window.addEventListener('online',online);window.addEventListener('offline',online);
     return()=>{window.removeEventListener('online',online);window.removeEventListener('offline',online);};
   },[]);
-  // Fast phone-history reads only while a library/continue-watching view is shown.
-  // Playback keeps the low-frequency background loop and its existing decoders.
-  const libraryView = drawer || !playVisible && page !== 'account' && page !== 'settings';
-  useEffect(()=>{void window.hongguo?.setLibraryView?.(libraryView).catch(()=>{});},[libraryView]);
-  useEffect(()=>{
-    if(session?.loggedIn&&(drawer||!playVisible&&(page==='history'||page==='favorites')))void window.hongguo.syncLibrary({background:true}).catch(()=>{});
-  },[drawer,page,playVisible,session?.loggedIn,session?.uid]);
   const boot = useCallback(async () => {
     setBooting(true); setBootError('');
     const identity = account.current;
@@ -109,7 +102,7 @@ export default function App() {
   useEffect(() => { latestSettings.current = settings; const system = window.matchMedia('(prefers-color-scheme: dark)'); const apply = () => { document.documentElement.dataset.theme = settings.theme === 'system' ? system.matches ? 'dark' : 'light' : settings.theme; }; apply(); system.addEventListener('change', apply); return () => system.removeEventListener('change', apply); }, [settings.theme]);
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 5500); return () => clearTimeout(timer); }, [toast]);
   const restoreScroll = useCallback((settled=false) => { if (!scroll.current) return; restoringScroll.current = true; scroll.current.scrollTop = scrollPositions.current.get(contentKey) || 0; const waitingForCatalog=!playVisible&&['discover','recommend','rank','browse','search'].includes(page);if(settled||!waitingForCatalog)requestAnimationFrame(() => { restoringScroll.current = false; }); }, [contentKey,page,playVisible]);
-  const catalogReady=useCallback(()=>{restoreScroll(true);if(session?.loggedIn)void window.hongguo.syncLibrary({background:true}).catch(()=>{});},[restoreScroll,session?.loggedIn,session?.uid]);
+  const catalogReady=useCallback(()=>restoreScroll(true),[restoreScroll]);
   useLayoutEffect(()=>restoreScroll(), [restoreScroll]);
   useEffect(() => { const key = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !document.fullscreenElement && search.current?.getClientRects().length) { e.preventDefault(); search.current.focus(); search.current.select(); } }; document.addEventListener('keydown', key); return () => document.removeEventListener('keydown', key); }, []);
   const saveSettings = useCallback(async (patch: Partial<Preferences>) => { const saved = await window.hongguo.saveSettings(patch); latestSettings.current = saved; setSettings(saved); }, []);
@@ -117,6 +110,13 @@ export default function App() {
   const playerSeries = useCallback((value:SeriesDetail)=>setPlay(previous=>previous?{...previous,detail:value}:previous),[]);
   const playerSettings = useCallback((patch: Partial<Preferences>) => { void saveSettings(patch).catch(e => notify(message(e))); }, [saveSettings, notify]);
   const closePlayer = useCallback(() => {clearTimeout(preloadTimer.current);mediaPreload(window.hongguo).clear();setPlay(null);setPlayVisible(false);void refreshLibrary().catch(e=>notify(message(e)));}, [refreshLibrary, notify]);
+  const syncOnNavigation = useCallback(() => {
+    const identity=account.current;
+    if(identity.key==='local')return;
+    void window.hongguo.syncLibrary({background:true}).then(result=>{
+      if(identity===account.current)setLibrary(result.library);
+    }).catch(()=>{});
+  },[]);
   const sync = useCallback(async () => {
     if (syncing) return;
     const identity = account.current;
@@ -134,12 +134,9 @@ export default function App() {
   }, [notify, syncing]);
   const afterLogin = useCallback(async () => {
     await refreshSession();
-    const identity = account.current;
-    const result = await window.hongguo.syncLibrary();
-    if (identity !== account.current) return;
-    setLibrary(result.library);
-    notify(result.warnings.length ? result.warnings.join('；') : '观看历史与收藏已同步');
-  }, [notify, refreshSession]);
+    // The main process owns the single login sync and publishes its result.
+    await refreshLibrary();
+  }, [refreshLibrary, refreshSession]);
   const favorite = async (series: Series) => {
     const identity = account.current;
     if (toggling.current.has(series.id)) return;
@@ -186,7 +183,11 @@ export default function App() {
     catch (e) { if (id === requests.current) setDetailError(message(e)); }
   };
   const start = (value: SeriesDetail, episode: number, position?: number) => {prepareEpisode(value,episode,position); closeDetail(true); setPlay({ key:++playbackSequence.current,detail: value, episode, position }); setPlayVisible(true); };
-  const go = (next: Page) => { setPage(next); setPlayVisible(false); setDrawer(false); closeDetail(); };
+  const go = (next: Page) => {
+    setPage(next); setPlayVisible(false); setDrawer(false); closeDetail();
+    // Refresh on the click itself, including a second click on the selected tab.
+    if(next==='discover'||next==='history')syncOnNavigation();
+  };
   const catalogNavigate=(next:'browse'|'rank'|'recommend',nextGenre?:Genre)=>{if(nextGenre)setGenre(nextGenre);go(next);};
   const returnPlayer = () => { closeDetail(); setDrawer(false); setPlayVisible(true); };
   const closeDrawer = useCallback(() => setDrawer(false), []);

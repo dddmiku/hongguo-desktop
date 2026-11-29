@@ -58,7 +58,7 @@ export default function History({ onOpen, onRemove, onSync, syncing, revision, n
   };
   const filtered = !!keyword || period !== 'all' || status !== 'all';
   return <div className="history-page library-page">
-    <div className="page-heading"><div><h1>观看历史</h1><p>按真正的观看时间，找回上次看到的地方。登录后自动同步手机记录。</p></div><button className="btn secondary" onClick={()=>void onSync()} disabled={syncing}><RefreshCw size={16} className={syncing ? 'spin' : ''}/>{syncing ? '正在刷新…' : '刷新'}</button></div>
+    <div className="page-heading"><div><h1>观看历史</h1><p>打开此页时同步手机记录，也可手动刷新。</p></div><button className="btn secondary" onClick={()=>void onSync()} disabled={syncing}><RefreshCw size={16} className={syncing ? 'spin' : ''}/>{syncing ? '正在刷新…' : '刷新'}</button></div>
     <div className="history-toolbar">
       <label className="history-search"><Search size={17}/><input aria-label="搜索观看历史" placeholder="搜索看过的剧名" maxLength={80} value={search} onChange={event=>setSearch(event.target.value)}/>{search&&<button aria-label="清除历史搜索" onClick={()=>setSearch('')}><X size={15}/></button>}</label>
       <div className="history-period" aria-label="历史时间范围">{[{id:'all',label:'全部'},{id:'today',label:'今天'},{id:'week',label:'近 7 天'},{id:'month',label:'近 30 天'}].map(option=><button key={option.id} className={period===option.id?'selected':''} aria-pressed={period===option.id} onClick={()=>setPeriod(option.id as HistoryQuery['period'])}>{option.label}</button>)}</div>
