@@ -10,6 +10,7 @@ import {PlaybackEnd} from '../playback/PlaybackEnd';
 import {PlaybackTrace} from '../playback/PlaybackTrace';
 import {SeasonContinuation,type SeasonDestination} from '../playback/SeasonContinuation';
 import {mediaPreload} from '../playback/MediaPreload';
+import {mediaPrefetch} from '../playback/MediaPrefetch';
 import { danmakuPreferences, type DanmakuPreferences } from '../../shared/danmaku-settings';
 import type { DanmakuStatus } from '../danmaku/feed';
 import Danmaku from './Danmaku';
@@ -72,7 +73,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   const nextEpisode = () => requested.current?.seriesId===latest.current.detail.series.id?requested.current.episode:current()?.target.episode??episode;
   const rememberDetail=useCallback((value:SeriesDetail)=>{const map=metadata.current;map.delete(value.series.id);map.set(value.series.id,value);for(const sid of map.keys()){if(map.size<=3)break;if(sid!==current()?.target.seriesId&&sid!==value.series.id)map.delete(sid);}},[]);
   const updateSeason=useCallback((value:SeasonState)=>{seasonRef.current=value;setSeasonInfo(value);},[]);
-  const resetSeason=useCallback((source:string)=>{seasonGeneration.current++;continuation.current?.reset();mediaPreload(window.hongguo).clear(preloadOwner);seasonTransition.current=null;setContinuing(false);updateSeason(emptySeason(source));},[updateSeason,preloadOwner]);
+  const resetSeason=useCallback((source:string)=>{seasonGeneration.current++;continuation.current?.reset();mediaPreload(window.hongguo).clear(preloadOwner);mediaPrefetch(window.hongguo).clear();seasonTransition.current=null;setContinuing(false);updateSeason(emptySeason(source));},[updateSeason,preloadOwner]);
   const isLast=(deck:VideoDeck)=>{const data=metadata.current.get(deck.target.seriesId);return !!data&&deck.target.episode===Math.max(...data.episodes.map(item=>item.index));};
   const nearEnd=(deck:VideoDeck)=>{const rows=metadata.current.get(deck.target.seriesId)?.episodes||[];return rows.filter(item=>item.index>=deck.target.episode).length<=3;};
   const saveDeck = useCallback(async (deck: VideoDeck | null) => {
@@ -169,6 +170,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     const data=destination.detail,source=destination.result.seriesId,deck=current();
     if(!data||!deck||deck.target.seriesId!==source||!visible.current||!latest.current.isActive||closed.current||!nearEnd(deck))return;
     const wanted=targetFor(data,destination.result.firstEpisode!);
+    if(isLast(deck))mediaPrefetch(window.hongguo).prepare(data.episodes.slice().sort((a,b)=>a.index-b.index).slice(0,5).map(item=>targetFor(data,item.index)));
     if(!isLast(deck)){mediaPreload(window.hongguo).prepare(wanted,preloadOwner);return;}
     if(switcher.current?.prepared(wanted)){updateSeason({...seasonRef.current,phase:'ready',error:''});return;}
     const generation=seasonGeneration.current,account=latest.current.accountKey;
@@ -191,7 +193,9 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   },[updateSeason,rememberDetail,prepareSeason]);
   const scheduleNext = useCallback((deck: VideoDeck) => {
     if (!latest.current.isActive || !visible.current||deck.target.seriesId!==latest.current.detail.series.id) return;
-    const next = adjacentEpisode(latest.current.detail.episodes, deck.target.episode, 1);
+    const future=latest.current.detail.episodes.slice().sort((a,b)=>a.index-b.index).filter(item=>item.index>deck.target.episode).slice(0,5);
+    mediaPrefetch(window.hongguo).prepare(future.map(item=>target(item.index)));
+    const next = future[0]?.index;
     if (next !== undefined) switcher.current?.warm(target(next));
     if(nearEnd(deck)){const destination=seasonRef.current.destination;if(destination?.detail)prepareSeason(destination);else if(seasonRef.current.phase==='idle')void lookupSeason();}
   }, [lookupSeason,prepareSeason]);
@@ -263,7 +267,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     if(!deck&&requested.current)interruptedTarget.current={...requested.current};
     cancelSeasonPick();seasonTransition.current=null;setContinuing(false);
     void saveDeck(deck);deck?.suspendPlayback();
-    switcher.current?.cancelPending();mediaPreload(window.hongguo).clear(preloadOwner);
+    switcher.current?.cancelPending();mediaPreload(window.hongguo).clear(preloadOwner);mediaPrefetch(window.hongguo).clear();
     requested.current=null;setPendingEpisode(null);setPendingPosition(null);automaticSwitch.current=false;setAutomaticPreparing(false);
     clearTimeout(hideTimer.current);
   },[cancelSeasonPick,saveDeck,preloadOwner]);
@@ -314,7 +318,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
         if (previous) { previous.video.muted = true; previous.video.pause(); previous.video.dataset.active = 'false'; previous.video.style.zIndex = '0'; }
         const full=episodeDurations.current.get(`${deck.target.seriesId}:${deck.target.episode}`)||knownDuration(deck.duration);
         if(full){episodeDurations.current.set(`${deck.target.seriesId}:${deck.target.episode}`,full);deck.duration=full;}
-        applySound(deck); setActive(deck.index); setEpisode(deck.target.episode); setPosition(deck.video.currentTime); setDuration(full); setBuffered(0); setPhase(''); setError('');
+        applySound(deck); setActive(deck.index); setEpisode(deck.target.episode); setPosition(deck.video.currentTime); setDuration(full); setBuffered(deck.video.buffered.length?deck.video.buffered.end(deck.video.buffered.length-1):0); setPhase(''); setError('');
         if (automatic) setChrome(false); else if (revealOnPresent.current) hide();
         if (visible.current && shouldPlay.current && !closed.current) void deck.video.play().catch(() => { if (current() === deck) { setPhase('点击开始播放'); setChrome(true); } });
         else { deck.video.pause(); setPlaying(false); }
@@ -322,7 +326,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       afterPresent: nextPaint,
     });
     switcher.current = controller; void selectEpisode(starting.episode, false, starting.position);
-    return () => { trace.record({stage:'player',action:'dispose',reason:'released'});try{void window.hongguo.recordPlaybackDiagnostics?.(trace.snapshot()).catch(()=>{});}catch{}trace.dispose();if(playbackTrace.current===trace)playbackTrace.current=null;mounted.current = false; closed.current = true;seasonPick.current=null;continuation.current?.reset();seasonGeneration.current++;mediaPreload(window.hongguo).clear(preloadOwner); clearTimeout(clickTimer.current); clearTimeout(hideTimer.current); void saveDeck(controller.current); void controller.close(); };
+    return () => { trace.record({stage:'player',action:'dispose',reason:'released'});try{void window.hongguo.recordPlaybackDiagnostics?.(trace.snapshot()).catch(()=>{});}catch{}trace.dispose();if(playbackTrace.current===trace)playbackTrace.current=null;mounted.current = false; closed.current = true;seasonPick.current=null;continuation.current?.reset();seasonGeneration.current++;mediaPreload(window.hongguo).clear(preloadOwner);mediaPrefetch(window.hongguo).clear(); clearTimeout(clickTimer.current); clearTimeout(hideTimer.current); void saveDeck(controller.current); void controller.close(); };
   }, [starting, hide, selectEpisode, saveDeck,resetSeason,preloadOwner,applyBuffer]);
   const lastAccount=useRef(accountKey);
   useEffect(()=>{if(lastAccount.current===accountKey)return;lastAccount.current=accountKey;cancelSeasonPick();resetSeason(latest.current.detail.series.id);switcher.current?.cancelPending();requested.current=null;interruptedTarget.current=null;setPendingEpisode(null);setPendingPosition(null);shouldPlay.current=false;current()?.video.pause();completion.current.reset();},[accountKey,resetSeason,cancelSeasonPick]);
@@ -396,7 +400,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     if(revealControls)hide();
   },[hide,selectEpisode,cancelSeasonPick]);
   const seekBy = useCallback((amount: number) => { const deck=current();if(deck)seekTo(deck.video.currentTime+amount,false); }, [seekTo]);
-  const close = useCallback(() => { if (closed.current) return; closed.current = true; shouldPlay.current = false;continuation.current?.reset();seasonGeneration.current++;mediaPreload(window.hongguo).clear(preloadOwner);switcher.current?.cancelPending(); void save(); current()?.video.pause(); if (pipRef.current){pipRef.current=false;void window.hongguo.window('exitpip').catch(()=>{});} if (document.fullscreenElement === playbackLayout.current) void document.exitFullscreen().catch(() => {}).finally(() => latest.current.onClose()); else latest.current.onClose(); }, [save,preloadOwner]);
+  const close = useCallback(() => { if (closed.current) return; closed.current = true; shouldPlay.current = false;continuation.current?.reset();seasonGeneration.current++;mediaPreload(window.hongguo).clear(preloadOwner);mediaPrefetch(window.hongguo).clear();switcher.current?.cancelPending(); void save(); current()?.video.pause(); if (pipRef.current){pipRef.current=false;void window.hongguo.window('exitpip').catch(()=>{});} if (document.fullscreenElement === playbackLayout.current) void document.exitFullscreen().catch(() => {}).finally(() => latest.current.onClose()); else latest.current.onClose(); }, [save,preloadOwner]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (!latest.current.isActive || shortcutDialog.current?.open || event.defaultPrevented || event.isComposing) return;

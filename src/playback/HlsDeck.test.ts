@@ -368,7 +368,7 @@ describe('播放会话异步取消', () => {
       expect(engine.startLoad).toHaveBeenCalledTimes(3);
     }finally{deck.release();}
   });
-  it('三倍速自动切集预热必须缓冲至少9秒才交付解码槽',async()=>{
+  it('自动切集预热必须缓存整集才交付解码槽',async()=>{
     vi.useFakeTimers();
     const listeners=new Map<string,Set<(...args:any[])=>void>>();let bufferedEnd=0;
     const video={
@@ -397,6 +397,8 @@ describe('播放会话异步取消', () => {
     bufferedEnd=8.5;engine.emit((Hls as any).Events.FRAG_BUFFERED,{frag:{type:'main',sn:1}});
     await Promise.resolve();expect(settled).toBe(false);
     bufferedEnd=9.5;engine.emit((Hls as any).Events.FRAG_BUFFERED,{frag:{type:'main',sn:2}});
+    await Promise.resolve();expect(settled).toBe(false);
+    bufferedEnd=80;engine.emit((Hls as any).Events.FRAG_BUFFERED,{frag:{type:'main',sn:39}});
     const deck=await preparing;expect(settled).toBe(true);deck.release();
   });
   it('三倍速短集只有最终 VOD 尾段完整缓存后才能按整集交付预热槽',async()=>{
@@ -459,6 +461,8 @@ describe('播放会话异步取消', () => {
       await vi.waitFor(()=>expect(video.requestVideoFrameCallback).toHaveBeenCalledOnce());
       await vi.advanceTimersByTimeAsync(0);expect(settled).toBe(false);
       bufferedEnd=9.5;replacement.emit((Hls as any).Events.FRAG_BUFFERED,{frag:{type:'main',sn:4}});
+      await Promise.resolve();expect(settled).toBe(false);
+      bufferedEnd=80;replacement.emit((Hls as any).Events.FRAG_BUFFERED,{frag:{type:'main',sn:39}});
       const deck=await preparing;expect(deck.target.compatible).toBe(true);deck.release();
     }finally{abort.abort();await observed;}
   });

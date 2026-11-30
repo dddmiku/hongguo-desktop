@@ -176,14 +176,19 @@ export class HlsDeckLoader {
           if (frameId && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frameId);
         };
         const finish = (error?: Error) => { if (settled) return; settled = true; cleanup(); video.pause(); error ? reject(error) : resolve(); };
-        const prewarmBufferSeconds=prewarm?Math.max(4,this.playbackRate()*3):0;
+        // A warm decoder is the next episode, not a thumbnail probe. Do not
+        // hand it to the switcher until the VOD tail is buffered in full.
+        const prewarmBufferSeconds=prewarm&&Number.isFinite(deck.duration)&&deck.duration>0
+          ?Math.max(0,deck.duration-target.start):0;
         const hasPrewarmBuffer=()=>{
           if(!prewarm)return true;
           const position=Math.max(0,video.currentTime);
           for(let i=0;i<video.buffered.length;i++){
             const end=video.buffered.end(i);
-            // A sealed short episode cannot reach the normal lead, but its entire remaining range is sufficient.
-            const fullTail=deck.sealed&&Number.isFinite(video.duration)&&video.duration>position&&end>=video.duration-.05;
+            // A complete VOD range is the only acceptable hand-off. This also
+            // covers a short episode whose final playlist event arrives after
+            // the browser reports the complete buffered range.
+            const fullTail=Number.isFinite(video.duration)&&video.duration>position&&end>=video.duration-.05;
             if(video.buffered.start(i)<=position+.05&&(end-position>=prewarmBufferSeconds||fullTail))return true;
           }
           return false;
@@ -217,7 +222,7 @@ export class HlsDeckLoader {
         };
         for (const name of ['loadeddata', 'loadedmetadata', 'durationchange', 'canplay', 'seeked']) video.addEventListener(name, ready);
         if (Hls.isSupported()) {
-          engine = new Hls({ enableWorker: true, ...playbackBufferConfig(this.playbackRate(),true),
+          engine = new Hls({ enableWorker: true, ...playbackBufferConfig(this.playbackRate(),true,false,{duration:deck.duration,position:target.start,wholeEpisode:prewarm}),
             startPosition:0,lowLatencyMode:false,liveSyncDuration:86400,liveMaxLatencyDuration:Infinity,maxLiveSyncPlaybackRate:1,
             manifestLoadingMaxRetry: 8, fragLoadingMaxRetry: 8, manifestLoadingRetryDelay: 800, fragLoadingRetryDelay: 800 });
           deck.hls = engine;

@@ -6,6 +6,9 @@ describe('倍速适配的播放器前向缓冲',()=>{
     expect(playbackBufferConfig(3,true)).toMatchObject({maxBufferLength:12,maxMaxBufferLength:18});
     expect(playbackBufferConfig(3,false)).toMatchObject({maxBufferLength:24,maxMaxBufferLength:30});
   });
+  it('整集预热把前向容量设为从起点到片尾，避免切集只交付一小段',()=>{
+    expect(playbackBufferConfig(3,true,false,{duration:80,position:0,wholeEpisode:true})).toMatchObject({maxBufferLength:82,maxMaxBufferLength:82});
+  });
   it('正常倍速保留当前基线且异常速率回退到1倍速',()=>{
     expect(playbackBufferConfig(1,true)).toMatchObject({maxBufferLength:6,maxMaxBufferLength:12});
     expect(playbackBufferConfig(1,false)).toMatchObject({maxBufferLength:18,maxMaxBufferLength:30});
