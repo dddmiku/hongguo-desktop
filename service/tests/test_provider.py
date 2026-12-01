@@ -269,6 +269,41 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(second, {**first, "offset": "10", "session_id": "fixture-server-session", "rank_version": "42"})
         self.assertEqual(third, {**second, "offset": "20"})
 
+    def test_series_ranking_limit_batches_50_and_preserves_page_overflow(self):
+        page = self.ranking_page
+        rows = [range(12345678 + offset, 12345678 + offset + 18) for offset in (0, 18, 36, 54)]
+        self.sdk.api = Mock(side_effect=[
+            page(*rows[0], more=True, next_offset=10),
+            page(*rows[1], more=True, next_offset=20),
+            page(*rows[2], more=True, next_offset=30),
+            page(*rows[3], next_offset=40),
+        ])
+        with TestClient(create_app(self.provider, "a" * 64)) as client:
+            headers = {"Authorization": "Bearer " + "a" * 64}
+            params = {"genre": "series", "board": "recommend", "limit": 50}
+            first = client.get("/catalog/rank", params=params, headers=headers)
+            self.assertEqual(first.status_code, 200)
+            first_page = first.json()
+            self.assertEqual(len(first_page["items"]), 50)
+            self.assertTrue(first_page["hasMore"])
+            self.assertTrue(first_page["cursor"])
+            second = client.get("/catalog/rank", params={**params, "cursor": first_page["cursor"]}, headers=headers)
+            self.assertEqual(second.status_code, 200)
+            second_page = second.json()
+            self.assertEqual(len(second_page["items"]), 22)
+            self.assertFalse(second_page["hasMore"])
+            ids = [item["id"] for item in first_page["items"] + second_page["items"]]
+            self.assertEqual(ids, [str(value) for batch in rows for value in batch])
+        self.assertEqual(self.sdk.api.call_count, 4)
+
+    def test_series_ranking_limit_rejects_values_over_50(self):
+        self.sdk.api = Mock()
+        with TestClient(create_app(self.provider, "a" * 64)) as client:
+            response = client.get("/catalog/rank", params={"genre": "series", "limit": 51},
+                                  headers={"Authorization": "Bearer " + "a" * 64})
+        self.assertEqual(response.status_code, 422)
+        self.sdk.api.assert_not_called()
+
     def test_series_ranking_continuation_survives_a_normal_reading_pause(self):
         self.sdk.api = Mock(side_effect=[self.ranking_page(12345678, more=True, next_offset=10),
                                           self.ranking_page(23456789, next_offset=20)])

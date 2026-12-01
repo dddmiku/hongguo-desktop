@@ -11,7 +11,7 @@ delete env.ELECTRON_RUN_AS_NODE;
 const checks=[],errors=[],boards={};let instance,page,stage='启动隔离客户端';
 const allPages=process.argv.includes('--all-pages');
 const check=(name,ok,detail)=>{checks.push({name,ok,...(detail===undefined?{}:{detail})});console.log(JSON.stringify(checks.at(-1)));if(!ok)throw new Error(name);};
-const route=board=>'/catalog/rank?board='+board+'&genre=series';
+const route=board=>'/catalog/rank?board='+board+'&genre=series&limit=50';
 const validCover=value=>{try{return ['http:','https:'].includes(new URL(value).protocol);}catch{return false;}};
 const summary=rows=>rows.map(row=>({id:row.id,title:row.title,tags:row.tags,totalEpisodes:row.totalEpisodes,coverAvailable:validCover(row.cover)}));
 const visibleCoverState=()=>page.evaluate(()=>{const cards=Array.from(document.querySelectorAll('.catalog-page .series-card')).filter(card=>{const rect=card.getBoundingClientRect();return rect.width>0&&rect.height>0&&rect.top<innerHeight&&rect.bottom>0;});return {visible:cards.length,decoded:cards.filter(card=>{const image=card.querySelector('img.poster');return image?.complete&&image.naturalWidth>0;}).length};});

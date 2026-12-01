@@ -576,7 +576,7 @@ class Provider:
                     **({'warning': '部分搜索结果暂未补齐'} if not getattr(rows, 'complete', True) else {})}
         return self.cache.get(('suggestions', query), 30, load, cacheable=lambda result: 'warning' not in result)
 
-    def rank(self, board="hot", genre="short_play", cursor="", refresh=False):
+    def rank(self, board="hot", genre="short_play", cursor="", refresh=False, limit=None):
         if genre != "series":
             self._genre(genre)
         if board not in ({"recommend", "new"} if genre == "series" else {"hot", "new", "recommend"}):
@@ -584,7 +584,9 @@ class Provider:
         if not isinstance(cursor, str) or len(cursor) > 80:
             raise ProviderError("INPUT_INVALID", "榜单分页不正确", 400)
         if genre == "series":
-            return self._series_rank_page(board, cursor, refresh)
+            if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50):
+                raise ProviderError("INPUT_INVALID", "榜单每页数量不正确", 400)
+            return self._series_rank_page(board, cursor, refresh, batch_size=limit)
         if cursor:
             raise ProviderError("INPUT_INVALID", "这项榜单暂不支持分页", 400)
         def read():
@@ -596,8 +598,8 @@ class Provider:
             self.cache.invalidate(key)
         return {"items": self.cache.get(key, 120, lambda: self._read("读取排行榜", read))}
 
-    def _series_rank_page(self, board, cursor, refresh):
-        key = ("series-rank-page", board, cursor)
+    def _series_rank_page(self, board, cursor, refresh, batch_size=None):
+        key = ("series-rank-page", board, cursor, batch_size)
         if refresh:
             self.cache.invalidate(key)
         def load():
@@ -609,27 +611,72 @@ class Provider:
             seen = set(old["seen"]) if old else set()
             continuation = old["continuation"] if old else None
             items, warning, has_more = [], "", False
-            # Skip a bounded run of duplicate/invalid cells without falsely
-            # declaring the ranking complete or hanging on a broken upstream.
-            for _ in range(3):
-                response = self._read("读取排行榜", lambda: read_series_rank_page(self.sdk, board, continuation))
-                items = [item for item in self._list(response["items"]) if item["id"] not in seen]
-                has_more, continuation = response["hasMore"], response["continuation"]
-                warning = response["warning"]
-                if items or not has_more:
-                    break
-            if has_more and not items:
-                has_more = False
-                warning = "榜单服务重复返回已有作品，已保留片单，请刷新重试"
+            if batch_size is None:
+                # Keep the one-upstream-page contract for existing callers.
+                # Skip a bounded run of duplicate/invalid cells without falsely
+                # declaring the ranking complete or hanging on a broken upstream.
+                for _ in range(3):
+                    response = self._read("读取排行榜", lambda: read_series_rank_page(self.sdk, board, continuation))
+                    items = [item for item in self._list(response["items"]) if item["id"] not in seen]
+                    has_more, continuation = response["hasMore"], response["continuation"]
+                    warning = response["warning"]
+                    if items or not has_more:
+                        break
+                if has_more and not items:
+                    has_more = False
+                    warning = "榜单服务重复返回已有作品，已保留片单，请刷新重试"
+                if has_more:
+                    seen.update(item["id"] for item in items)
+            else:
+                # The UI asks for 50 works at a time. Official pages are smaller,
+                # so aggregate their cursors here and preserve any overflow in the
+                # next cursor rather than making the user click for every small page.
+                target = min(50, max(1, int(batch_size)))
+                pending = list(old.get("pending", [])) if old else []
+                upstream_more = bool(old.get("upstream_more", True)) if old else True
+                scanned, stalled = 0, 0
+                while len(items) < target:
+                    while pending and len(items) < target:
+                        item = pending.pop(0)
+                        if item["id"] not in seen:
+                            items.append(item)
+                            seen.add(item["id"])
+                    if len(items) >= target or not upstream_more or scanned >= 10:
+                        break
+                    response = self._read("读取排行榜", lambda: read_series_rank_page(self.sdk, board, continuation))
+                    scanned += 1
+                    continuation = response["continuation"]
+                    upstream_more = bool(response["hasMore"])
+                    warning = response["warning"]
+                    page_items, page_ids = [], set()
+                    for item in self._list(response["items"]):
+                        if item["id"] in seen or item["id"] in page_ids:
+                            continue
+                        page_ids.add(item["id"])
+                        page_items.append(item)
+                    remaining = target - len(items)
+                    items.extend(page_items[:remaining])
+                    seen.update(item["id"] for item in page_items[:remaining])
+                    pending = page_items[remaining:]
+                    stalled = stalled + 1 if not page_items else 0
+                    if warning:
+                        upstream_more = False
+                        break
+                    if stalled >= 3:
+                        upstream_more = False
+                        warning = "榜单服务重复返回已有作品，已保留片单，请刷新重试"
+                        break
+                has_more = bool(pending) or upstream_more
             next_cursor = ""
             if has_more:
-                seen.update(item["id"] for item in items)
                 if len(seen) > 5000:
                     has_more = False
                     warning = "本次浏览作品较多，请刷新榜单继续查看"
                 else:
                     next_cursor = secrets.token_hex(12)
                     state = {"board": board, "seen": list(seen), "continuation": continuation}
+                    if batch_size is not None:
+                        state.update({"pending": pending, "upstream_more": upstream_more})
                     self.cache.get(("series-rank-cursor", next_cursor), PAGINATION_TTL_SECONDS, lambda: state)
             return {"items": items, "hasMore": has_more, "cursor": next_cursor,
                     **({"warning": warning} if warning else {})}

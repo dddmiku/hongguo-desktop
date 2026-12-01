@@ -33,7 +33,11 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
   const changeSelection = (patch: Partial<CatalogSelection>) => { const value = { ...selected, ...patch }; saveCatalogSelection(preferenceKey, value); setSelection({ scope: preferenceKey, value }); };
   const [reload, setReload] = useState(0), [filterReload, setFilterReload] = useState(0);
   // A private result and its in-flight request belong to the account that opened it.
-  const path = catalogRoute(page, query, genre, selected, rankGenre), cacheKey = path + (page === 'recommend' || page === 'search' ? `#account=${accountKey}` : '');
+  const catalogPath = catalogRoute(page, query, genre, selected, rankGenre);
+  // Series ranking pages aggregate official cursor pages into 50 works per
+  // request. Allow the bounded upstream scan to finish before the UI times out.
+  const path = seriesRank ? `${catalogPath}&limit=50` : catalogPath;
+  const cacheKey = path + (page === 'recommend' || page === 'search' ? `#account=${accountKey}` : '');
   const initial = readCatalog(cacheKey);
   const [items, setItems] = useState<Series[]>(initial?.items || []), [loading, setLoading] = useState(true), [error, setError] = useState('');
   // A restored prefix is display-only: its continuation token died with the
@@ -71,7 +75,7 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
     const slowTimer = setTimeout(() => { if (id === generation.current) setSlow(true); }, 6000);
     const request = async (refresh = false) => {
       try {
-        const data = await window.hongguo.request<CatalogResult>(path + (refresh && (page === 'discover' || page === 'recommend' || page === 'search' || page === 'rank') ? '&refresh=true' : ''));
+        const data = await window.hongguo.request<CatalogResult>(path + (refresh && (page === 'discover' || page === 'recommend' || page === 'search' || page === 'rank') ? '&refresh=true' : ''), seriesRank ? { timeout: 180000 } : undefined);
         if (id !== generation.current) return;
         apply(data); writeCatalog(cacheKey, data); setError(data.warning || '');
         if (first) { first = false; requestAnimationFrame(() => ready.current?.()); }
@@ -99,18 +103,18 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
     };
     try {
       let pageData: CatalogResult, recovered = false;
-      try { pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(cursor)}`); }
+      try { pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(cursor)}`, seriesRank ? { timeout: 180000 } : undefined); }
       catch (error) {
         if (!isExpiredCursor(error)) throw error;
         // The continuation token expired (for example after the window sat
         // idle). Reload this exact filter/board session and resume one page
         // from its fresh cursor instead of dropping the user into a retry.
         // Bypass a cached first page: it may still carry the same dead token.
-        const fresh = await window.hongguo.request<CatalogResult>(path + `${path.includes('?') ? '&' : '?'}refresh=true`);
+        const fresh = await window.hongguo.request<CatalogResult>(path + `${path.includes('?') ? '&' : '?'}refresh=true`, seriesRank ? { timeout: 180000 } : undefined);
         if (id !== generation.current) return;
         recovered = true;
         if (!fresh.cursor) { commit({ ...fresh, items: [], hasMore: false, cursor: '' }, true); return; }
-        pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(fresh.cursor)}`);
+        pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(fresh.cursor)}`, seriesRank ? { timeout: 180000 } : undefined);
       }
       commit(pageData, recovered);
     } catch (e) { if (id === generation.current) { setError(message(e)); setMoreError(true); } }
