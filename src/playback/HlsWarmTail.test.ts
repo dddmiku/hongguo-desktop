@@ -1,0 +1,89 @@
+import {afterEach,expect,it,vi} from 'vitest';
+vi.mock('hls.js',()=>{
+  class Engine {
+    static instances:Engine[]=[];
+    static Events={MANIFEST_PARSED:'manifest',LEVEL_UPDATED:'level',FRAG_BUFFERED:'buffered',ERROR:'error',BUFFER_EOS:'eos',BUFFERED_TO_END:'bufferedEnd'};
+    static ErrorTypes={NETWORK_ERROR:'network',MEDIA_ERROR:'media'};
+    static ErrorDetails={BUFFER_FULL_ERROR:'full'};
+    static isSupported=()=>true;
+    config:any;levels:any[]=[];currentLevel=0;handlers=new Map<string,Function[]>();
+    constructor(config:any){this.config=config;Engine.instances.push(this);}
+    on(name:string,fn:Function){this.handlers.set(name,[...(this.handlers.get(name)||[]),fn]);}
+    emit(name:string,data?:unknown){for(const fn of this.handlers.get(name)||[])fn(name,data);}
+    attachMedia(){}loadSource(){}startLoad(){}stopLoad(){}destroy(){}trigger(){}
+  }
+  return {default:Engine};
+});
+vi.mock('./capabilities',()=>({hardwareHevc:vi.fn(async()=>false)}));
+import Hls from 'hls.js';
+import {hardwareHevc} from './capabilities';
+import {HlsDeckLoader} from './HlsDeck';
+import type {NativeBridge} from '../../shared/contracts';
+
+afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks();vi.unstubAllGlobals();(Hls as any).instances=[];vi.mocked(hardwareHevc).mockResolvedValue(false);});
+
+async function warm(hevc=false){
+  vi.useFakeTimers();vi.stubGlobal('HTMLMediaElement',{HAVE_METADATA:1,HAVE_CURRENT_DATA:2});
+  vi.mocked(hardwareHevc).mockResolvedValue(hevc);
+  let end=8;const listeners=new Map<string,Set<()=>void>>();
+  const element={readyState:4,videoWidth:1920,duration:50.166666,currentTime:.15,paused:true,ended:false,
+    buffered:{length:1,start:()=>0,end:()=>end},style:{visibility:''},muted:false,volume:1,
+    pause:vi.fn(()=>{element.paused=true;}),play:vi.fn(async()=>{element.paused=false;}),
+    load:vi.fn(),removeAttribute:vi.fn(),
+    addEventListener:vi.fn((name:string,fn:()=>void)=>{const handlers=listeners.get(name)||new Set();handlers.add(fn);listeners.set(name,handlers);}),
+    removeEventListener:vi.fn((name:string,fn:()=>void)=>listeners.get(name)?.delete(fn)),
+    requestVideoFrameCallback:vi.fn((fn:()=>void)=>{queueMicrotask(fn);return 1;}),cancelVideoFrameCallback:vi.fn()};
+  const request=vi.fn(async(route:string,options?:any)=>route==='/media/session'
+    ?{id:'local-tail',phase:'complete',duration:50.166666,videoCodec:options.body?.acceptHevc?'hevc':'h264',url:'/fixture/index.m3u8'}:{});
+  const loader=new HlsDeckLoader([element as unknown as HTMLVideoElement],{request} as unknown as NativeBridge,vi.fn(),undefined,()=>false,()=>3);
+  const abort=new AbortController();let outcome='pending';
+  const promise=loader.prepare(0,{seriesId:'12345678',episode:191,quality:'1080p',start:0},abort.signal,true);
+  void promise.then(()=>{outcome='ready';},()=>{outcome='failed';});
+  const engine=await vi.waitFor(()=>{expect((Hls as any).instances).toHaveLength(1);return (Hls as any).instances[0];});
+  engine.levels=[{details:{live:false,fragments:[{sn:0},{sn:1},{sn:2}]}}];
+  engine.emit(Hls.Events.MANIFEST_PARSED);
+  await vi.advanceTimersByTimeAsync(0);
+  return {engine,element,request,outcome:()=>outcome,setEnd:(value:number)=>{end=value;},emit:(name:string)=>{for(const fn of listeners.get(name)||[])fn();},
+    close:async()=>{abort.abort();await promise.then(deck=>deck.release(),()=>{});}};
+}
+
+it('final VOD fragment with a 67ms audio/video tail difference must finish warm preparation',async()=>{
+  const f=await warm();
+  try{
+    f.setEnd(50.1);f.engine.emit(Hls.Events.FRAG_BUFFERED,{frag:{type:'main',sn:2}});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('ready');
+  }finally{await f.close();}
+});
+
+it('an already decoded HEVC frame must not time out while the rest of its warm buffer loads',async()=>{
+  const f=await warm(true);
+  try{
+    f.engine.emit(Hls.Events.FRAG_BUFFERED,{frag:{type:'main',sn:0}});
+    await vi.advanceTimersByTimeAsync(12001);
+    expect((Hls as any).instances).toHaveLength(1);
+    expect(f.outcome()).toBe('pending');
+  }finally{await f.close();}
+});
+
+it('a missing final segment cannot be accepted just because its timestamp is near the tail',async()=>{
+  const f=await warm();
+  try{
+    f.setEnd(50.1);f.engine.emit(Hls.Events.FRAG_BUFFERED,{frag:{type:'main',sn:1}});
+    await vi.advanceTimersByTimeAsync(0);expect(f.outcome()).toBe('pending');
+  }finally{await f.close();}
+});
+
+it.each(['durationchange','bufferedEnd'])('endOfStream settles after %s without another fragment event or priming play',async(event)=>{
+  const f=await warm();
+  try{
+    f.element.duration=51;f.setEnd(50.1);
+    f.engine.emit(Hls.Events.FRAG_BUFFERED,{frag:{type:'main',sn:2}});
+    await vi.advanceTimersByTimeAsync(0);expect(f.outcome()).toBe('pending');
+    const plays=f.element.play.mock.calls.length;
+    f.element.duration=50.099999;
+    if(event==='durationchange')f.emit(event);else f.engine.emit(Hls.Events.BUFFERED_TO_END);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('ready');expect(f.element.play).toHaveBeenCalledTimes(plays);
+  }finally{await f.close();}
+});

@@ -264,7 +264,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   }, [selectEpisode, continueSeason]);
   const suspendPlayback=useCallback(()=>{
     const deck=current();
-    if(!deck&&requested.current)interruptedTarget.current={...requested.current};
+    if(requested.current)interruptedTarget.current={...requested.current};
     cancelSeasonPick();seasonTransition.current=null;setContinuing(false);
     void saveDeck(deck);deck?.suspendPlayback();
     switcher.current?.cancelPending();mediaPreload(window.hongguo).clear(preloadOwner);mediaPrefetch(window.hongguo).clear();
@@ -273,17 +273,25 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   },[cancelSeasonPick,saveDeck,preloadOwner]);
   const resumePlayback=useCallback(()=>{
     if(!visible.current||closed.current)return;
+    // Focus may arrive while the next episode is still preparing. It must not
+    // play the old ended element (HTMLMediaElement.play would restart at zero).
+    if(requested.current||seasonTransition.current||seasonPick.current||retryTarget.current)return;
+    const interrupted=interruptedTarget.current;interruptedTarget.current=null;
+    if(interrupted){
+      const data=metadata.current.get(interrupted.seriesId);
+      if(data){void selectMedia(data,interrupted.episode,false,interrupted.start,true);return;}
+    }
     const deck=current();
     if(deck){
-      interruptedTarget.current=null;
+      // Let the normal completion handler advance an ended episode after a
+      // visibility interruption. Replaying is an explicit user action only.
+      if(deck.video.ended){completion.current.reset();return;}
       if(deck.target.quality!==latest.current.settings.quality){void selectEpisode(deck.target.episode,false,deck.video.currentTime,true);return;}
       applySound(deck);applyBuffer(deck);deck.resumePlayback(deck.video.currentTime);scheduleNext(deck);
       if(shouldPlay.current)void deck.video.play().catch(()=>{if(current()===deck){setPhase('点击开始播放');setChrome(true);}});
       else deck.video.pause();
     }else if(mounted.current&&!requested.current){
-      const wanted=interruptedTarget.current;interruptedTarget.current=null;
-      const data=wanted?metadata.current.get(wanted.seriesId):latest.current.detail;
-      if(data)void selectMedia(data,wanted?.episode??initialEpisode,false,wanted?.start??initialPosition,true);
+      void selectMedia(latest.current.detail,initialEpisode,false,initialPosition,true);
     }
   },[scheduleNext,selectEpisode,selectMedia,initialEpisode,initialPosition,applyBuffer]);
   useEffect(() => {
