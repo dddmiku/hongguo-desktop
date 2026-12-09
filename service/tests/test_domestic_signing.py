@@ -15,6 +15,8 @@ def functions(file,names,namespace):
         namespace.setdefault('HOST','model-0.example')
         namespace.setdefault('_API_HOSTS',('model-0.example','model-1.example'))
         namespace.setdefault('_api_host_pref',None)
+        namespace.setdefault('_PLAYBACK_API_HOSTS',())
+        namespace.setdefault('_playback_host_pref',None)
     selected=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in names]
     exec(compile(ast.Module(body=selected,type_ignores=[]),str(file),'exec'),namespace)
     return namespace

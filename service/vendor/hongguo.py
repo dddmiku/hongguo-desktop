@@ -102,8 +102,10 @@ try:
         CFG['session_headers']['user-agent'] = _HQ_USER_AGENT
 except Exception:
     pass
-_API_HOSTS = [h.strip() for h in os.environ.get('HG_API_HOSTS', '').split(',') if h.strip()] or ['api5-normal-sinfonlinea.fqnovel.com', 'reading.snssdk.com', 'api5-normal-sinfonlineb.fqnovel.com', 'api5-normal-sinfonlinec.fqnovel.com', 'api3-normal-sinfonlinea.fqnovel.com', 'api3-normal-sinfonlineb.fqnovel.com', 'api5-normal.fqnovel.com', 'api.fqnovel.com']
+_API_HOSTS = [h.strip() for h in os.environ.get('HG_API_HOSTS', '').split(',') if h.strip()] or ['api5-normal-sinfonlinec.fqnovel.com', 'api5-normal-sinfonlineb.fqnovel.com', 'api5-normal-sinfonlinea.fqnovel.com', 'reading.snssdk.com', 'api3-normal-sinfonlinea.fqnovel.com', 'api3-normal-sinfonlineb.fqnovel.com', 'api5-normal.fqnovel.com', 'api.fqnovel.com']
 _api_host_pref = None
+_PLAYBACK_API_HOSTS = []
+_playback_host_pref = None
 
 def _api_hosts_ordered():
     """主机尝试顺序: 上次成功的最前, 其次配置的主机, 再其它镜像。"""
@@ -123,8 +125,13 @@ def _copy_playback_host_snapshot(hosts):
     return tuple(hosts)
 
 def playback_host_snapshot():
-    """Bound to one source job; never retain VID-specific global host memory."""
-    return _copy_playback_host_snapshot(_api_hosts_ordered())
+    """Freeze trusted remote priorities and current successful host for one source job."""
+    ordered=[]
+    if _playback_host_pref:
+        ordered.append(_playback_host_pref)
+    ordered.extend(_PLAYBACK_API_HOSTS or [])
+    ordered.extend(_api_hosts_ordered())
+    return _copy_playback_host_snapshot(list(dict.fromkeys(ordered)))
 
 def _hq_apply_device_identity():
     path = os.path.join(os.environ['HG_DATA_DIR'], 'desktop-device.json')
@@ -588,7 +595,8 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None):
     out, todo, seen = ({}, [], set())
     # Four official contracts are retained. A source round tries one host per
     # contract; a force refresh moves to the next host instead of rescanning all
-    # mirrors. A single available host remains usable on refresh.
+    # mirrors. If those contracts return no model, bounded direct-model probes
+    # on later mirrors recover host-specific route availability.
     host_offset = 1 if force else 0
     # Freeze once for all contracts. Provider.source supplies the same immutable
     # snapshot to normal/force rounds so catalog success cannot move affinity.
@@ -682,6 +690,31 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None):
                 _hq_got = {}
             except Exception:
                 _hq_got = {}
+        if not _hq_got and force and host_snapshot:
+            # Some active mirrors no longer serve batch player routes while the
+            # signed per-video route remains live. Probe at most four later hosts
+            # (one request each), accepting only a model for the requested VID.
+            _hq_scan_start = host_offset + 1
+            _hq_scan_end = min(len(host_snapshot), _hq_scan_start + 4)
+            for _hq_offset in range(_hq_scan_start, _hq_scan_end):
+                try:
+                    _hq_j = api('GET', '/reading/bookapi/video_tab/video_model/v1/',
+                        extra_query={'video_id': str(batch[0]), 'need_all_video_definition': '1'},
+                        max_retries=1, max_hosts=1, host_offset=_hq_offset, host_snapshot=host_snapshot)
+                    _hq_data = _hq_j.get('data') if isinstance(_hq_j, dict) else None
+                    _hq_model = _hq_data.get('video_model') if isinstance(_hq_data, dict) else None
+                    if isinstance(_hq_model, str):
+                        try:
+                            _hq_model = json.loads(_hq_model)
+                        except ValueError:
+                            _hq_model = None
+                    if isinstance(_hq_model, dict) and video_model_tracks(_hq_model):
+                        _hq_got[str(batch[0])] = {'video_model': json.dumps(_hq_model, ensure_ascii=False)}
+                        break
+                except (RiskControlError, AuthExpiredError):
+                    raise
+                except Exception:
+                    continue
         if not _hq_got and batch:
             raise UpstreamResponseError(_HQEmptyResponse())
         for vid, v in _hq_got.items():
@@ -697,6 +730,9 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None):
             if tracks:
                 out[str(vid)] = tracks
                 SG.cache_set(SG.cache_key('vmtracks', str(vid)), tracks, ttl=18000)
+                global _playback_host_pref
+                if _api_host_pref:
+                    _playback_host_pref = _api_host_pref
     return out
 import uuid, datetime
 

@@ -27,6 +27,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 import danmaku as danmaku_contract
 from favorite_sync import set_favorite as reconcile_favorite
+from api_runtime_config import cached_playback_hosts, load_playback_hosts
 from progress_contract import build_playback_progress_item, build_progress_item, epoch_seconds, mobile_position_seconds
 from source_download import SourceDownloader
 from seasons import SeasonResolver
@@ -405,6 +406,10 @@ class Provider:
             "x-tt-store-region": "cn", "x-tt-store-region-src": "did", "passport-sdk-version": "5051452"}}
         (data_dir / "content-config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
         sdk = importlib.import_module("vendor.hongguo")
+        # Load only previously validated host priorities synchronously, then
+        # refresh the small data-only manifest in the background. A GitHub
+        # outage never blocks service startup or prevents use of built-in routes.
+        sdk._PLAYBACK_API_HOSTS = cached_playback_hosts(data_dir, sdk._API_HOSTS)
         account = importlib.import_module("vendor.desktop_account")
         account.load_device()
         sdk._hq_apply_device_identity()
@@ -425,7 +430,17 @@ class Provider:
             mfa_vault.clear()
             return vault.clear()
         account.clear_session = clear_session
-        return cls(data_dir, sdk, account, web_search=OfficialWebSearch())
+        provider = cls(data_dir, sdk, account, web_search=OfficialWebSearch())
+        def refresh_playback_hosts():
+            while not provider._closed.is_set():
+                try:
+                    sdk._PLAYBACK_API_HOSTS = load_playback_hosts(data_dir, sdk._API_HOSTS)
+                except Exception:
+                    pass
+                if provider._closed.wait(6 * 60 * 60):
+                    break
+        threading.Thread(target=refresh_playback_hosts, name="playback-host-config", daemon=True).start()
+        return provider
 
     def _read(self, label, loader):
         if self._closed.is_set():
