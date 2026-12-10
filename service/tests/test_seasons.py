@@ -150,7 +150,7 @@ class SeasonTests(unittest.TestCase):
         fallback.assert_called_once()
 
     def test_official_result_fallback_restores_all_19_seasons_when_mobile_search_has_gaps(self):
-        title = '执掌京师书院，誉满国子监3D版'
+        title = '系列测试作品，扩展标题3D版'
         ids = [str(51000000 + number) for number in range(1, 20)]
         rows = [metadata(sid, title + (str(number) + '季' if number > 1 else ''),
                          season=number, album=ALBUM, total_episode=number + 100)
@@ -175,7 +175,7 @@ class SeasonTests(unittest.TestCase):
         self.assertFalse(overview['complete'])
 
     def test_official_suggestion_gap_probes_restore_19_seasons_without_skipping_identity_checks(self):
-        title='执掌京师书院，誉满国子监3D版'
+        title='系列测试作品，扩展标题3D版'
         ids=[str(51000000+number) for number in range(1,20)]
         rows=[metadata(sid,title+(str(number)+'季' if number>1 else ''),
                        season=number,album=ALBUM,total_episode=number+100)

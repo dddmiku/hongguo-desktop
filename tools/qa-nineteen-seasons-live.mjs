@@ -29,8 +29,9 @@ try{
     const expected=JSON.parse(await readFile(path.join(root,'package.json'),'utf8')).version;
     check('打包应用实际版本与当前源码一致',evidence.version===expected,{actual:evidence.version,expected});
   }
-  const prefix='执掌京师书院';stage=requestedId?'direct-series-detail':'search-suggestions';
-  let query=prefix+'第十八季';
+  if(!requestedId)throw new Error('请通过 --series-id 指定本地测试作品');
+  const prefix='';stage='direct-series-detail';
+  let query='';
   let found;
   if(requestedId){
     if(!/^\d{8,24}$/.test(requestedId))throw new Error('invalid series id');
@@ -40,9 +41,9 @@ try{
     const response=await window.hongguo.request(`/catalog/search/suggestions?query=${encodeURIComponent(query)}`,{timeout:20000});
     return (response.items||[]).map(item=>({id:item.id,title:item.title,totalEpisodes:item.totalEpisodes}));
   },query);
-  evidence.search=found;console.log(JSON.stringify({search:found}));
+  evidence.search=found;console.log(JSON.stringify({searchCount:found.length}));
   const eighteenth=found.find(item=>/第(?:18|十八)季$/.test(item.title));
-  check('真实搜索找到报告中的第18季',!!eighteenth);
+  check('读取选定测试作品的真实元数据',!!eighteenth);
   evidence.current=eighteenth;
   stage='season-overview';
   const overviewStartedAt=Date.now();
@@ -50,7 +51,7 @@ try{
   evidence.overviewElapsedMs=Date.now()-overviewStartedAt;
   evidence.overview={status:overview.status,currentSeason:overview.currentSeason,complete:overview.complete,
     seasons:overview.seasons.map(item=>({season:item.season,id:item.series.id,title:item.series.title,totalEpisodes:item.series.totalEpisodes}))};
-  console.log(JSON.stringify({overview:evidence.overview,elapsedMs:evidence.overviewElapsedMs}));
+  console.log(JSON.stringify({seasonCount:overview.seasons.length,elapsedMs:evidence.overviewElapsedMs}));
   stage='open-eighteenth';
   await page.getByLabel('搜索剧名、演员或关键词').fill(query);
   const card=page.locator(`.search-suggestion[data-series-id="${eighteenth.id}"]`).first();
