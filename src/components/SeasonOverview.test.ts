@@ -32,4 +32,24 @@ describe('全部季读取边界',()=>{
     expect(refreshed.complete).toBe(true);expect(refreshed.seasons.map(item=>item.season)).toEqual([1,2]);
     expect(current.complete).toBe(false);expect(current.seasons).toHaveLength(1);
   });
+  it('第十八季读取和刷新都保留完整十九季及官方季顺序',async()=>{
+    const complete:SeasonOverview={seriesId:source,status:'found',source:'official',currentSeason:18,complete:true,
+      seasons:Array.from({length:19},(_,index)=>({season:index+1,series:{id:String(Number(source)-17+index),title:`第 ${index+1} 季`,cover:'',intro:'',totalEpisodes:101+index,tags:[],actors:[]}}))};
+    const refreshed:SeasonOverview={...complete,seasons:complete.seasons.map(item=>item.season===19?{...item,series:{...item.series,totalEpisodes:120}}:item)};
+    const request=vi.fn(async(route:string)=>route.endsWith('?refresh=true')?refreshed:complete);
+    const api=bridge(request);
+    const initial=await requestSeasonOverview(api,source);
+    const updated=await requestSeasonOverview(api,source,true);
+    expect(initial).toEqual(complete);expect(updated).toEqual(refreshed);
+    for(const result of [initial,updated]){
+      expect(result.complete).toBe(true);expect(result.currentSeason).toBe(18);
+      expect(result.seasons).toHaveLength(19);
+      expect(result.seasons.map(item=>item.season)).toEqual(Array.from({length:19},(_,index)=>index+1));
+      expect(result.seasons[17].series.id).toBe(source);
+      expect(result.seasons[18].series.title).toBe('第 19 季');
+    }
+    expect(initial.seasons[18].series.totalEpisodes).toBe(119);
+    expect(updated.seasons[18].series.totalEpisodes).toBe(120);
+    expect(request.mock.calls).toEqual([[`/catalog/series/${source}/seasons`,{timeout:90000}],[`/catalog/series/${source}/seasons?refresh=true`,{timeout:90000}]]);
+  });
 });

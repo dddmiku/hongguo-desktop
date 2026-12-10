@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 import requests
 from urllib.parse import urlsplit
 
@@ -74,7 +75,73 @@ class OfficialWebSearch:
         return self._rows(self._get('/api/search/result',query),'searchList')[:max(1,min(40,int(max_items)))]
 
     def candidates(self,query):
-        return self.suggestions(query,8)
+        """Return a bounded full-result discovery set for season recovery.
+
+        ``suggestionList`` is intentionally tiny (normally eight rows) and is
+        designed for autocomplete, not enumerating a multi-season family.
+        SeasonResolver verifies every candidate against official metadata. Use
+        full results first, then probe missing indexes within an observed family
+        range; never guess an unobserved future season or claim completeness.
+        """
+        from seasons import parse_season_title
+        from search import title_key
+        query=str(query or '').strip()
+        try:
+            result=self.search(query,max_items=40)
+        except WebSearchError:
+            result=self._rows(self._get('/api/search/suggestion',query),'suggestionList')[:40]
+        base=parse_season_title(query)
+        if not base.safe:return result
+        stem=base.base if base.explicit else query
+        family=title_key(base.base)
+        def indexes():
+            return {parsed.index for row in result
+                    if (parsed:=parse_season_title(row['title'])).safe
+                    and title_key(parsed.base)==family}
+        observed=indexes()
+        if not observed:return result
+        # A website suggestion can expose season 19 while omitting 9/13/17.
+        # Bound both request count and elapsed time below the UI's 90s budget.
+        upper=max(observed)
+        seen={row['series_id'] for row in result}
+        deadline=time.monotonic()+20
+        attempts=0
+        digits='零一二三四五六七八九'
+        def chinese(number):
+            return (digits[number] if number<10 else
+                    (digits[number//10] if number>=20 else '')+'十'+(digits[number%10] if number%10 else ''))
+        def probe(target):
+            nonlocal attempts
+            if len(target)>80:return True
+            if attempts>=16 or time.monotonic()>=deadline or len(result)>=128:return False
+            attempts+=1
+            try:
+                additional=self._rows(self._get('/api/search/suggestion',target),'suggestionList')
+            except WebSearchError:
+                return True
+            for row in additional:
+                parsed=parse_season_title(row['title'])
+                if not parsed.safe or title_key(parsed.base)!=family:continue
+                if row['series_id'] not in seen:
+                    result.append(row);seen.add(row['series_id'])
+                    if len(result)>=128:break
+            return True
+        # Freeze the first pass: an unverified same-title hit from another album
+        # must not suppress the exact probe of another initially missing index.
+        missing=[number for number in range(1,upper+1) if number not in observed]
+        for number in missing:
+            if not probe(stem+'第'+chinese(number)+'季'):return result
+        # Suggestion ranking can omit even the exact requested season. Retry only
+        # unresolved initial holes with alternate query shapes, within the same
+        # total count/time budget; never broaden the family identity check.
+        short=re.split(r'[,，:：?？]',stem,maxsplit=1)[0].strip()
+        styles=([(short,True)] if short!=stem and len(short)>=3 else [])+[(stem,False)]
+        for base_query,use_chinese in styles:
+            for number in missing:
+                if number in indexes():continue
+                label=chinese(number) if use_chinese else str(number)
+                if not probe(base_query+'第'+label+'季'):return result
+        return result
 
     def playback_tracks(self,vid,series_id,episode,quality,cancelled=None,*,session=None):
         """Read this exact episode; anonymous web denial does not prove app entitlement."""

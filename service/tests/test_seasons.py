@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from seasons import SeasonLookupError, SeasonResolver, parse_season_title
+from web_search import OfficialWebSearch, WebSearchError
 
 
 CURRENT = "12345678"
@@ -147,6 +148,57 @@ class SeasonTests(unittest.TestCase):
         self.assertEqual([row['season'] for row in overview['seasons']], list(range(1, 7)))
         self.assertFalse(overview['complete'])
         fallback.assert_called_once()
+
+    def test_official_result_fallback_restores_all_19_seasons_when_mobile_search_has_gaps(self):
+        title = '执掌京师书院，誉满国子监3D版'
+        ids = [str(51000000 + number) for number in range(1, 20)]
+        rows = [metadata(sid, title + (str(number) + '季' if number > 1 else ''),
+                         season=number, album=ALBUM, total_episode=number + 100)
+                for number, sid in enumerate(ids, 1)]
+        site_rows = [{'video_data': {'series_id': row['series_id'],
+                                     'series_title': row['series_title'],
+                                     'episode_cnt': row['total_episode']}} for row in rows]
+        def transport(path, _params):
+            if path == '/api/search/suggestion':
+                return {'suggestionList': [*site_rows[:7],site_rows[10]]}
+            if path == '/api/search/result':
+                return {'searchList': site_rows}
+            raise AssertionError('unexpected website endpoint')
+        website = OfficialWebSearch(transport)
+        resolver, sdk, _ = self.resolver(rows, search_fallback=website.candidates)
+        # Match the real partial set visible in the report: 1-7, 11 and 18.
+        sdk.search_rows = [*rows[:7], rows[10], rows[17]]
+
+        overview = resolver.overview(ids[17])
+
+        self.assertEqual([row['season'] for row in overview['seasons']], list(range(1, 20)))
+        self.assertFalse(overview['complete'])
+
+    def test_official_suggestion_gap_probes_restore_19_seasons_without_skipping_identity_checks(self):
+        title='执掌京师书院，誉满国子监3D版'
+        ids=[str(51000000+number) for number in range(1,20)]
+        rows=[metadata(sid,title+(str(number)+'季' if number>1 else ''),
+                       season=number,album=ALBUM,total_episode=number+100)
+              for number,sid in enumerate(ids,1)]
+        other=metadata('61000009',title+'9季',season=9,album='876543210',total_episode=999)
+        def site(row):
+            return {'video_data':{'series_id':row['series_id'],'series_title':row['series_title']}}
+        initial=[site(rows[number-1]) for number in (1,2,19,3,4,12,8,5,6)]
+        def transport(path,params):
+            if path=='/api/search/result':raise WebSearchError('fixed result outage')
+            if params['query'] in (title,parse_season_title(title).base):return {'suggestionList':initial}
+            number=parse_season_title(params['query']).index
+            if number==17 and params['query'].startswith(parse_season_title(title).base):
+                return {'suggestionList':[site(rows[0]),site(other)]}
+            return {'suggestionList':[site(rows[number-1]),site(other)]}
+        resolver,sdk,_=self.resolver([*rows,other],search_fallback=OfficialWebSearch(transport).candidates)
+        sdk.search_rows=[*rows[:7],rows[10],rows[17]]
+        overview=resolver.overview(ids[17])
+        self.assertEqual([row['season'] for row in overview['seasons']],list(range(1,20)))
+        self.assertEqual([row['series']['id'] for row in overview['seasons']],ids)
+        self.assertFalse(overview['complete'])
+        self.assertEqual(resolver.resolve(ids[17])['next']['id'],ids[18])
+        self.assertEqual(resolver.resolve(ids[18])['status'],'none')
 
     def test_web_failure_keeps_existing_mobile_rows_as_partial_and_refresh_is_retryable(self):
         resolver, sdk, _, fallback, rows, ids = self.web_family()

@@ -20,6 +20,139 @@ class WebSearchTests(unittest.TestCase):
         transport=Mock(return_value={'searchList':[{'video_data':[{'series_id':'7663491547907755033','series_title':'无敌财神','episode_cnt':77}]}]})
         self.assertEqual(OfficialWebSearch(transport).search('无敌财神')[0]['title'],'无敌财神')
 
+    def test_season_candidates_use_full_results_not_eight_row_autocomplete(self):
+        rows=[{'video_data':{'series_id':str(7663491547907755000+i),
+                             'series_title':'执掌京师书院，第%d季' % (i+1),
+                             'episode_cnt':100}} for i in range(19)]
+        transport=Mock(return_value={'searchList':rows})
+        candidates=OfficialWebSearch(transport).candidates('执掌京师书院')
+        self.assertEqual(len(candidates),19)
+        transport.assert_called_once_with('/api/search/result',{'aid':'8662','query':'执掌京师书院'})
+
+    def test_season_candidates_fall_back_to_all_available_suggestions_on_result_outage(self):
+        rows=[{'video_data':{'series_id':str(7663491547907755000+i),
+                             'series_title':'执掌京师书院，第%d季' % (i+1),
+                             'episode_cnt':100}} for i in range(10)]
+        def transport(path,_params):
+            if path=='/api/search/result':raise WebSearchError('fixed result outage')
+            return {'suggestionList':rows}
+        candidates=OfficialWebSearch(transport).candidates('执掌京师书院')
+        self.assertEqual(len(candidates),10)
+        self.assertEqual(candidates[-1]['series_id'],rows[-1]['video_data']['series_id'])
+
+    def test_season_candidates_fill_known_gaps_when_full_results_are_unavailable(self):
+        title='执掌京师书院，誉满国子监3D版'
+        rows=[{'video_data':{'series_id':str(51000000+i),
+                             'series_title':title+(str(i)+'季' if i>1 else ''),
+                             'episode_cnt':100+i}} for i in range(1,20)]
+        initial=[rows[i-1] for i in (1,2,19,3,4,12,8,5,6)]
+        calls=[]
+        def transport(path,params):
+            calls.append((path,params['query']))
+            if path=='/api/search/result':raise WebSearchError('fixed result outage')
+            if params['query']==title:return {'suggestionList':initial}
+            from seasons import parse_season_title
+            number=parse_season_title(params['query']).index
+            return {'suggestionList':[rows[number-1]]}
+        candidates=OfficialWebSearch(transport).candidates(title)
+        self.assertEqual({row['series_id'] for row in candidates},
+                         {row['video_data']['series_id'] for row in rows})
+        self.assertEqual(sum(path=='/api/search/result' for path,_ in calls),1)
+        self.assertIn(('/api/search/suggestion',title+'第九季'),calls)
+        self.assertLessEqual(len(calls),18)
+
+    def test_unrelated_high_season_does_not_expand_the_family_probe_range(self):
+        title='执掌京师书院'
+        rows=[{'video_data':{'series_id':'51000001','series_title':title}},
+              {'video_data':{'series_id':'61000099','series_title':'无关作品99季'}}]
+        transport=Mock(return_value={'searchList':rows})
+        candidates=OfficialWebSearch(transport).candidates(title)
+        self.assertEqual(len(candidates),2)
+        transport.assert_called_once()
+
+    def test_gap_probe_budget_retains_partial_candidates_without_requesting_future_seasons(self):
+        title='执掌京师书院'
+        initial=[{'video_data':{'series_id':str(51000000+i),
+                               'series_title':title+str(i)+'季'}} for i in (1,99)]
+        calls=[]
+        def transport(path,params):
+            calls.append(params['query'])
+            if path=='/api/search/result':return {'searchList':initial}
+            raise WebSearchError('fixed suggestion outage')
+        with patch('web_search.time.monotonic',return_value=0):
+            candidates=OfficialWebSearch(transport).candidates(title)
+        self.assertEqual(len(candidates),2)
+        self.assertEqual(len(calls),17)
+        self.assertTrue(calls[-1].endswith('第十七季'))
+
+    def test_elapsed_gap_budget_stops_before_another_request(self):
+        title='执掌京师书院'
+        initial=[{'video_data':{'series_id':str(51000000+i),
+                               'series_title':title+str(i)+'季'}} for i in (1,19)]
+        transport=Mock(return_value={'searchList':initial})
+        with patch('web_search.time.monotonic',side_effect=[0,21]):
+            candidates=OfficialWebSearch(transport).candidates(title)
+        self.assertEqual(len(candidates),2)
+        transport.assert_called_once()
+
+    def test_autocomplete_remains_limited_to_eight_rows_even_with_larger_requested_limit(self):
+        rows=[{'video_data':{'series_id':str(51000000+i),'series_title':'作品'+str(i)}} for i in range(19)]
+        self.assertEqual(len(OfficialWebSearch(lambda *args:{'suggestionList':rows}).suggestions('作品',40)),8)
+
+    def test_unrelated_gap_results_cannot_crowd_out_the_remaining_seasons(self):
+        from seasons import parse_season_title
+        title='执掌京师书院'
+        def row(number):return {'video_data':{'series_id':str(51000000+number),'series_title':title+str(number)+'季'}}
+        def transport(path,params):
+            if path=='/api/search/result':return {'searchList':[row(i) for i in (1,2,19)]}
+            number=parse_season_title(params['query']).index
+            unrelated=[{'video_data':{'series_id':str(61000000+number*10+i),
+                                      'series_title':'无关作品'+str(i)}} for i in range(7)]
+            return {'suggestionList':[row(number),*unrelated]}
+        with patch('web_search.time.monotonic',return_value=0):
+            candidates=OfficialWebSearch(transport).candidates(title)
+        self.assertEqual({row['series_id'] for row in candidates},{str(51000000+i) for i in range(1,20)})
+
+    def test_full_result_capacity_keeps_space_for_bounded_later_candidate_queries(self):
+        from seasons import parse_season_title
+        title='执掌京师书院'
+        def row(number):return {'video_data':{'series_id':str(51000000+number),'series_title':title+str(number)+'季'}}
+        noise=[{'video_data':{'series_id':str(61000000+i),'series_title':'无关作品'+str(i)}} for i in range(37)]
+        def transport(path,params):
+            return ({'searchList':[row(i) for i in (1,2,19)]+noise} if path=='/api/search/result' else
+                    {'suggestionList':[row(parse_season_title(params['query']).index)]})
+        with patch('web_search.time.monotonic',return_value=0):
+            candidates=OfficialWebSearch(transport).candidates(title)
+        self.assertTrue({str(51000000+i) for i in range(1,20)}.issubset({row['series_id'] for row in candidates}))
+        self.assertLessEqual(len(candidates),128)
+
+    def test_missing_exact_season_uses_short_query_when_full_title_suggestions_omit_it(self):
+        from seasons import parse_season_title
+        title='执掌京师书院，誉满国子监3D版'
+        rows=[{'video_data':{'series_id':str(51000000+i),'series_title':title+str(i)+'季'}} for i in range(1,20)]
+        calls=[]
+        def transport(path,params):
+            calls.append((path,params['query']))
+            if path=='/api/search/result':return {'searchList':[row for i,row in enumerate(rows,1) if i!=17]}
+            if params['query']==title+'第十七季':return {'suggestionList':rows[:3]}
+            self.assertEqual(params['query'],'执掌京师书院第十七季')
+            return {'suggestionList':[rows[16]]}
+        candidates=OfficialWebSearch(transport).candidates(title)
+        self.assertEqual({row['series_id'] for row in candidates},{str(51000000+i) for i in range(1,20)})
+        self.assertEqual(len(calls),3)
+
+    def test_missing_season_can_use_arabic_query_without_inventing_future_seasons(self):
+        title='同名作品'
+        rows=[{'video_data':{'series_id':str(51000000+i),'series_title':title+str(i)+'季'}} for i in (1,2,3)]
+        calls=[]
+        def transport(path,params):
+            calls.append(params['query'])
+            if path=='/api/search/result':return {'searchList':[rows[0],rows[2]]}
+            return {'suggestionList':[rows[1]] if params['query']==title+'第2季' else []}
+        candidates=OfficialWebSearch(transport).candidates(title)
+        self.assertEqual({row['series_id'] for row in candidates},{str(51000000+i) for i in (1,2,3)})
+        self.assertEqual(calls,[title,title+'第二季',title+'第2季'])
+
     def test_malformed_upstream_cannot_be_a_successful_empty_result(self):
         for value in ({'code':400},{'suggestionList':None},[]):
             with self.subTest(value=value),self.assertRaises(WebSearchError):OfficialWebSearch(lambda *args:value).suggestions('无敌财神')
