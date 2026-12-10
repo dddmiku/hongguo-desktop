@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CatalogSelection } from './catalog-filters';
 const storage = new Map<string, string>();
-const selected: CatalogSelection = { board: 'hot', sort: 'hot_score', theme: 'cate_5000', setting: 'cate_5221', background: 'cate_5338', expanded: true };
+const selected: CatalogSelection = { board: 'hot', sort: 'hot_score', theme: 'cate_5000', setting: 'cate_5221', background: 'cate_5338', gender: '', days: '', status: '', style: '', expanded: true };
 beforeEach(() => { vi.resetModules(); storage.clear(); vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) || null, setItem: (key: string, value: string) => storage.set(key, value) }); });
 
 describe('真实分类查询与返回状态', () => {
@@ -72,5 +72,47 @@ describe('真实分类查询与返回状态', () => {
     expect(readCatalogSelection('rank:series').board).toBe('recommend');
     expect(readCatalogSelection('rank:short_play').board).toBe('hot');
     expect(catalogRoute('rank', '', 'short_play', selected, 'series')).toBe('/catalog/rank?board=recommend&genre=series');
+  });
+  it('新筛选仅转发真实选项ID，保留女频零值，展开与否不改变请求', async () => {
+    const { catalogRoute, categorySelected } = await import('./catalog-filters');
+    const combined = { ...selected, gender: '0', days: '7', status: '1', style: 'style_3d' };
+    expect(catalogRoute('browse', '', 'comic_series', combined)).toBe('/catalog/browse?genre=comic_series&sort=hot_score&theme=cate_5000&setting=cate_5221&background=cate_5338&gender=0&days=7&status=1&style=style_3d');
+    expect(catalogRoute('browse', '', 'comic_series', { ...combined, expanded: false })).toBe(catalogRoute('browse', '', 'comic_series', combined));
+    expect(categorySelected({ ...selected, theme: '', setting: '', background: '', gender: '0' })).toBe(true);
+    expect(catalogRoute('rank', '', 'comic_series', combined)).not.toContain('gender=');
+  });
+  it('新维度按作品类型恢复，旧偏好缺少字段时安全回落空值', async () => {
+    const legacy = { board: 'hot', sort: 'hot_score', theme: 'cate_5000', setting: '', background: '', expanded: false };
+    storage.set('hongguo:catalog-selection-v1', JSON.stringify([['browse:short_play', legacy]]));
+    let helper = await import('./catalog-filters');
+    expect(helper.readCatalogSelection('browse:short_play')).toMatchObject({ ...legacy, gender: '', days: '', status: '', style: '' });
+    const combined = { ...selected, gender: '0', days: '14', status: '1', style: 'style_3d' };
+    helper.saveCatalogSelection('browse:comic_series', combined);
+    vi.resetModules(); helper = await import('./catalog-filters');
+    expect(helper.readCatalogSelection('browse:comic_series')).toEqual(combined);
+    expect(helper.readCatalogSelection('browse:ai_series')).toMatchObject({ gender: '', days: '', status: '', style: '', expanded: false });
+  });
+  it('只展示存在的真实受众、上新、状态和画风分组，不给其他类型补造维度', async () => {
+    const { catalogGroups } = await import('./catalog-filters');
+    const rows = catalogGroups({ groups: [
+      { type: 'gender', items: [{ id: '0', name: '女频' }] },
+      { type: 'online_time', items: [{ id: '7', name: '近期上新' }] },
+      { type: 'creation_status', items: [{ id: '1', name: '连载' }] },
+      { type: 'category_dim_art_style', items: [{ id: 'style_3d', name: '3D' }] },
+      { type: 'unknown_dimension', items: [{ id: 'fake', name: '不支持' }] },
+    ] });
+    expect(rows.map(row => row.name)).toEqual(['受众', '上新', '状态', '画风']);
+    expect(rows[0].items[0].id).toBe('0');
+    expect(catalogGroups({ groups: [{ type: 'gender', items: [{ id: '0', name: '女频' }] }] })).toHaveLength(1);
+  });
+  it('已选的长列表项置前但不删除或修改其它真实选项', async () => {
+    const { prioritizeCategoryOptions } = await import('./catalog-filters');
+    const items = Array.from({ length: 52 }, (_, index) => ({ id: 'category_' + index, name: '分类' + index }));
+    const ordered = prioritizeCategoryOptions(items, 'category_51');
+    expect(ordered[0]).toBe(items[51]);
+    expect(ordered).toHaveLength(52);
+    expect(new Set(ordered.map(item => item.id))).toEqual(new Set(items.map(item => item.id)));
+    expect(items[0].id).toBe('category_0');
+    expect(prioritizeCategoryOptions(items, 'missing')).toEqual(items);
   });
 });

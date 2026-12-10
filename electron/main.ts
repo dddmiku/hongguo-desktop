@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, nativeTheme, dialog, screen } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, nativeTheme, dialog, screen, net } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { Store } from './store';
@@ -10,7 +10,7 @@ import {PlaybackTrace} from '../src/playback/PlaybackTrace';
 import {sanitizePlaybackTraceSnapshot,type PlaybackTraceSnapshot} from '../shared/playback-diagnostics';
 import {normalizeMediaRequestFailure,type MediaRequestResult} from '../shared/media-request';
 import { readLegacy } from './migration';
-import { readUpdateInfo, UpdateInstaller } from './updater';
+import { createUpdateFetch, readUpdateInfo, UpdateInstaller } from './updater';
 import {PipWindow} from './pip-window';
 import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Session, Settings } from '../shared/contracts';
 
@@ -192,6 +192,7 @@ async function boot(){
   });
   handle('external:open',async(url:string)=>{const u=new URL(url);if(u.protocol!=='https:'||!['github.com','gh-proxy.com'].includes(u.hostname))throw new Error('不支持的链接');await shell.openExternal(url);});
   handle('diagnostics:export',async()=>{const source=await supervisor.diagnostics();const choice=await dialog.showSaveDialog(window,{title:'导出诊断',defaultPath:'红果桌面-诊断.jsonl'});if(choice.canceled||!choice.filePath)return '';const events=[...(await playbackDiagnostics.read()),...(await playbackDiagnostics.readLatestFailure())];await fs.writeFile(choice.filePath,(await fs.readFile(source,'utf8'))+'\n'+events.map(event=>JSON.stringify(event)).join('\n'),'utf8');return choice.filePath;});
+  const updateFetch = createUpdateFetch(net);
   const updater = new UpdateInstaller(path.join(data, 'updates'), app.getVersion(), task => {
     if (!window.isDestroyed()) window.webContents.send('update:progress', task);
   }, async file => {
@@ -203,8 +204,8 @@ async function boot(){
       if (error) throw new Error('无法启动安装程序');
       app.quit();
     }
-  });
-  handle('update:check', () => readUpdateInfo(app.getVersion()));
+  }, updateFetch);
+  handle('update:check', () => readUpdateInfo(app.getVersion(), updateFetch));
   handle('update:download', info => updater.download(info));
   nativeTheme.themeSource=store.settings().theme;if(!backgroundQA)try{setBossKey(store.settings());}catch{}
   await window.loadFile(path.join(app.getAppPath(),'dist','index.html'));

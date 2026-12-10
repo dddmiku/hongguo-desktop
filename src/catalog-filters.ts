@@ -1,15 +1,15 @@
 import type { Genre } from '../shared/contracts';
-import type { CatalogFilterGroup, CatalogFilters } from './catalog-cache';
+import type { CatalogFilterGroup, CatalogFilterOption, CatalogFilters } from './catalog-cache';
 
 export type CatalogPage = 'discover' | 'recommend' | 'rank' | 'browse' | 'search';
 export type RankGenre = Genre | 'series';
 export function rankBoards(genre: RankGenre): { id: 'hot' | 'new' | 'recommend'; title: string }[] {
   return genre === 'series' ? [{ id: 'recommend', title: '推荐榜' }, { id: 'new', title: '新季榜' }] : [{ id: 'hot', title: '热播榜' }, { id: 'new', title: '新剧榜' }];
 }
-export interface CatalogSelection { board: string; sort: string; theme: string; setting: string; background: string; expanded: boolean; }
-export type CategoryKey = 'theme' | 'setting' | 'background';
-export const categoryKeys: Record<string, CategoryKey> = { category_dim_theme: 'theme', category_dim_role: 'setting', category_dim_epoch: 'background' };
-const defaults: CatalogSelection = { board: 'hot', sort: 'hot_score', theme: '', setting: '', background: '', expanded: false };
+export interface CatalogSelection { board: string; sort: string; theme: string; setting: string; background: string; gender: string; days: string; status: string; style: string; expanded: boolean; }
+export type CategoryKey = 'theme' | 'setting' | 'background' | 'gender' | 'days' | 'status' | 'style';
+export const categoryKeys: Record<string, CategoryKey> = { category_dim_theme: 'theme', category_dim_role: 'setting', category_dim_epoch: 'background', gender: 'gender', online_time: 'days', creation_status: 'status', category_dim_art_style: 'style' };
+const defaults: CatalogSelection = { board: 'hot', sort: 'hot_score', theme: '', setting: '', background: '', gender: '', days: '', status: '', style: '', expanded: false };
 const selectionDefaults = (scope: string): CatalogSelection => ({ ...defaults, board: scope === 'rank:series' ? 'recommend' : 'hot' });
 /** 排行榜默认落第一个页签（系列剧）；已保存的选择仍然优先。 */
 export const rankDefaultGenre: RankGenre = 'series';
@@ -26,7 +26,7 @@ export function readCatalogSelection(scope: string): CatalogSelection {
       for (const [key, value] of raw && raw.length < 15000 ? JSON.parse(raw).slice(0, 16) : []) {
         if (typeof key !== 'string' || key.startsWith('discover:') || !value || typeof value !== 'object') continue;
         const clean = selectionDefaults(key);
-        for (const field of ['theme', 'setting', 'background'] as const) if (typeof value[field] === 'string' && /^[A-Za-z0-9_-]{0,80}$/.test(value[field])) clean[field] = value[field];
+        for (const field of ['theme', 'setting', 'background', 'gender', 'days', 'status', 'style'] as const) if (typeof value[field] === 'string' && /^[A-Za-z0-9_-]{0,80}$/.test(value[field])) clean[field] = value[field];
         if (['hot_score', 'online_time', 'hot_collect'].includes(value.sort)) clean.sort = value.sort;
         if (rankBoards(key === 'rank:series' ? 'series' : 'short_play').some(board => board.id === value.board)) clean.board = value.board;
         clean.expanded = value.expanded === true;
@@ -46,7 +46,7 @@ export function saveCatalogSelection(scope: string, value: CatalogSelection) {
 
 export function catalogGroups(filters?: CatalogFilters): CatalogFilterGroup[] {
   const rows = Array.isArray(filters) ? filters : filters?.groups || (filters?.themeOptions?.length ? [{ type: 'category_dim_theme', items: filters.themeOptions }] : []);
-  const labels: Record<string, string> = { category_dim_theme: '题材', category_dim_role: '设定', category_dim_epoch: '背景' };
+  const labels: Record<string, string> = { category_dim_theme: '题材', category_dim_role: '设定', category_dim_epoch: '背景', gender: '受众', online_time: '上新', creation_status: '状态', category_dim_art_style: '画风' };
   const priority = ['动作', '爱情', '年代', '传奇'];
   return rows.filter(row => categoryKeys[row.type] && row.items?.length).map(row => ({
     type: row.type, name: row.name || labels[row.type],
@@ -54,11 +54,20 @@ export function catalogGroups(filters?: CatalogFilters): CatalogFilterGroup[] {
   }));
 }
 
-export function categorySelected(value: CatalogSelection) { return !!(value.theme || value.setting || value.background); }
+export function categorySelected(value: CatalogSelection) { return Object.values(categoryKeys).some(key => !!value[key]); }
+
+/** Keep every upstream option, but make an off-screen selected value immediately reachable. */
+export function prioritizeCategoryOptions(options: CatalogFilterOption[], selected?: string): CatalogFilterOption[] {
+  const current = options.find(option => option.id === selected);
+  return current ? [current, ...options.filter(option => option !== current)] : [...options];
+}
 
 export function catalogRoute(page: CatalogPage, query: string, genre: Genre, value: CatalogSelection, rankGenre: RankGenre = genre) {
   if (page === 'search') return `/catalog/search?q=${encodeURIComponent(query)}`;
   if (page === 'rank') return `/catalog/rank?board=${rankGenre === 'series' && value.board !== 'new' ? 'recommend' : value.board}&genre=${rankGenre}`;
-  if (page === 'browse') return `/catalog/browse?genre=${genre}&sort=${value.sort}&theme=${encodeURIComponent(value.theme)}&setting=${encodeURIComponent(value.setting)}&background=${encodeURIComponent(value.background)}`;
+  if (page === 'browse') {
+    const base = `/catalog/browse?genre=${genre}&sort=${value.sort}&theme=${encodeURIComponent(value.theme)}&setting=${encodeURIComponent(value.setting)}&background=${encodeURIComponent(value.background)}`;
+    return base + (['gender', 'days', 'status', 'style'] as const).filter(key => !!value[key]).map(key => `&${key}=${encodeURIComponent(value[key])}`).join('');
+  }
   return `/catalog/home?genre=${genre}&mode=${page === 'recommend' ? 'recommend' : 'discover'}`;
 }

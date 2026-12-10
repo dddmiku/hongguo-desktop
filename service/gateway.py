@@ -124,8 +124,11 @@ def create_app(provider, token, media_manager=None, signer_ok=lambda: True):
     def browse(genre: str = Query("short_play", max_length=32), sort: str = Query("hot_score", max_length=32),
                theme: str = Query("", max_length=80), setting: str = Query("", max_length=80),
                background: str = Query("", max_length=80), cursor: str = Query("", max_length=80),
-               refresh: bool = Query(False)):
-        return provider.browse(genre, sort, theme, setting, background, cursor, refresh=refresh)
+               refresh: bool = Query(False), gender: str = Query("", max_length=80),
+               days: str = Query("", max_length=80), status: str = Query("", max_length=80),
+               style: str = Query("", max_length=80)):
+        return provider.browse(genre, sort, theme, setting, background, cursor, refresh=refresh,
+                               gender=gender, days=days, status=status, style=style)
 
     @app.get("/catalog/filters")
     def filters(genre: str = Query("short_play", max_length=32)):

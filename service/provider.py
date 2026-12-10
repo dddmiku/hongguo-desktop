@@ -701,16 +701,21 @@ class Provider:
         self._genre(genre)
         rows = self.cache.get(("filters", genre), 600, lambda: self._read("读取筛选条件", lambda: self.sdk.filters(genre)))
         groups = []
-        labels = {"category_dim_theme": "题材", "category_dim_role": "设定", "category_dim_epoch": "背景"}
+        labels = {"category_dim_theme": "题材", "category_dim_role": "设定", "category_dim_epoch": "背景",
+                  "category_dim_art_style": "画风", "gender": "受众",
+                  "creation_status": "连载状态", "online_time": "上新时间"}
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict) or row.get("type") not in labels:
                 continue
             options, seen = [], set()
-            for option in (row.get("items") or [])[:160]:
+            candidates = row.get("items")
+            for option in candidates[:160] if isinstance(candidates, list) else []:
                 if not isinstance(option, dict):
                     continue
-                name, value = str(option.get("name") or "").strip()[:80], str(option.get("id") or "")
-                if name and name not in {"全部", "不限"} and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value) and value not in seen:
+                raw_id = option.get("id")
+                name = str(option.get("name") or "").strip()[:80]
+                value = str(raw_id) if raw_id is not None and not isinstance(raw_id, bool) else ""
+                if name and not name.startswith(("全部", "不限")) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value) and value not in seen:
                     options.append({"id": value, "name": name})
                     seen.add(value)
             if options:
@@ -719,16 +724,19 @@ class Provider:
         return {"items": [], "filters": {"themes": [item["name"] for item in themes],
                                             "themeOptions": themes, "groups": groups}}
 
-    def browse(self, genre="short_play", sort="hot_score", theme="", setting="", background="", cursor="", refresh=False):
+    def browse(self, genre="short_play", sort="hot_score", theme="", setting="", background="", cursor="", refresh=False,
+               *, gender="", days="", status="", style=""):
         self._genre(genre)
-        if sort not in SORTS or any(not isinstance(value, str) or len(value) > 80 for value in (theme, setting, background, cursor)):
+        if sort not in SORTS or any(not isinstance(value, str) or len(value) > 80 for value in (theme, setting, background, cursor, gender, days, status, style)):
             raise ProviderError("INPUT_INVALID", "筛选条件不正确", 400)
         filters = self.filters(genre)["filters"]
-        selected = {"category_dim_theme": theme, "category_dim_role": setting, "category_dim_epoch": background}
+        selected = {"category_dim_theme": theme, "category_dim_role": setting, "category_dim_epoch": background,
+                    "gender": gender, "online_time": days, "creation_status": status, "category_dim_art_style": style}
         for kind, value in selected.items():
             if value and not any(group["type"] == kind and any(item["id"] == value for item in group["items"]) for group in filters["groups"]):
-                raise ProviderError("INPUT_INVALID", "这项分类已更新，请重新选择题材", 400)
-        scope = (genre, sort, theme, setting, background)
+                raise ProviderError("INPUT_INVALID", "这项筛选已更新，请重新选择", 400)
+        scope = (genre, sort, theme, setting, background, gender, days, status, style)
+        extra = {key: value for key, value in {"gender": gender, "days": days, "status": status, "style": style}.items() if value}
 
         def read():
             offset, shown = 0, []
@@ -740,11 +748,11 @@ class Provider:
             page_reader = getattr(self.sdk, "browse_page", None)
             if page_reader:
                 data = self._read("读取片单", lambda: page_reader(genre, sort=sort, theme=theme or None,
-                    setting=setting or None, background=background or None, offset=offset, shown=shown))
+                    setting=setting or None, background=background or None, offset=offset, shown=shown, **extra))
                 items, has_more = self._list(data.get("items") or []), bool(data.get("hasMore"))
             else:
                 items = self._read("读取片单", lambda: self._list(self.sdk.browse(genre, sort=sort,
-                    theme=theme or None, setting=setting or None, background=background or None, max_items=50)))
+                    theme=theme or None, setting=setting or None, background=background or None, max_items=50, **extra)))
                 data, has_more = {}, False
             next_cursor = ""
             if has_more and items:

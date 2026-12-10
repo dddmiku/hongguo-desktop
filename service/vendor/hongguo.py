@@ -911,13 +911,14 @@ def _ids(val, mapping):
 
 def filters(genre='short_play'):
     """取某体裁的实时筛选面板。返回 [{type,row_name,selection_type,items:[{id,name}]}]。
-    type 即 select_items 的键(genre/category_dim_theme/category_dim_role/category_dim_epoch/sort/gender/online_time)。"""
+    type 即 select_items 的键，包含题材/设定/背景、受众和上新时间；
+    漫剧还提供 category_dim_art_style 与 creation_status。"""
     scene, g = GENRES.get(genre, ('default', 'short_play'))
     body = {'filter_ids': '', 'req_scene': scene, 'offset': 0, 'limit': 1, 'need_selector_panel': True, 'req_type': 'default', 'client_req_type': 3, 'select_items': {'category_dim_epoch': [], 'online_time': [], 'gender': [], 'category_dim_role': [], 'genre': [g], 'sort': [], 'category_dim_theme': []}, 'session_id': ''}
     rows = api('POST', '/reading/distribution/category/landpage/v', body=body, signed=SIGN_LIST).get('data', {}).get('selector_rows', [])
     return [{'type': r.get('type'), 'row_name': r.get('row_name'), 'selection_type': r.get('selection_type'), 'items': [{'id': it.get('selector_item_id'), 'name': it.get('show_name')} for it in r.get('items', [])]} for r in rows]
 
-def browse(genre='short_play', theme=None, setting=None, background=None, sort='online_time', gender=None, days=None, status=None, max_items=120):
+def browse(genre='short_play', theme=None, setting=None, background=None, sort='online_time', gender=None, days=None, status=None, max_items=120, *, style=None):
     """按筛选条件浏览短剧/漫剧/AI短剧。各维度可传中文名或 id(cate_xxx)，单值或列表(多选)。
     - genre   体裁: short_play/comic_series/ai_series
     - theme   主题: 脑洞/奇幻/剧情/玄幻/末世/豪门/科幻/冒险 ...
@@ -927,11 +928,14 @@ def browse(genre='short_play', theme=None, setting=None, background=None, sort='
     - gender  受众: 男频(1)/女频(0)
     - days    时间: 7/14/30/90 (天内上新)
     - status  状态(仅漫剧): 已完结/连载中
+    - style   画风(仅漫剧): filters 返回的原始选项 ID
     全部可选项见 filters(genre)。返回 [{series_id,title,episode_cnt,score,play_cnt,cover,category,intro}]。"""
     if genre not in GENRES:
         raise ValueError(f'genre 必须是 {list(GENRES)}')
     scene, g = GENRES[genre]
     sel = {'genre': [g], 'category_dim_theme': _ids(theme, FILTER_CATE), 'category_dim_role': _ids(setting, FILTER_CATE), 'category_dim_epoch': _ids(background, FILTER_CATE), 'sort': _ids(sort, FILTER_SORT) or ['online_time'], 'gender': _ids(gender, FILTER_GENDER), 'creation_status': _ids(status, FILTER_STATUS), 'online_time': _ids(days, FILTER_DAYS)}
+    if style:
+        sel['category_dim_art_style'] = _ids(style, FILTER_CATE)
     out, shown, offset, pages = ([], [], 0, 0)
     while len(out) < max_items and pages < 20:
         body = {'filter_ids': ','.join(shown), 'req_scene': scene, 'offset': offset, 'need_selector_panel': False, 'limit': 18, 'select_items': sel, 'session_id': '', 'req_type': 'only_content', 'client_req_type': 3}
@@ -956,7 +960,7 @@ def browse(genre='short_play', theme=None, setting=None, background=None, sort='
     return out
 
 def browse_page(genre='short_play', theme=None, setting=None, background=None,
-                sort='hot_score', offset=0, shown=None):
+                sort='hot_score', offset=0, shown=None, *, gender=None, days=None, status=None, style=None):
     """One real category page with the vendor's offset and exclusion list."""
     if genre not in GENRES:
         raise ValueError('Unknown genre')
@@ -964,7 +968,11 @@ def browse_page(genre='short_play', theme=None, setting=None, background=None,
     selected = {'genre': [g], 'category_dim_theme': _ids(theme, FILTER_CATE),
                 'category_dim_role': _ids(setting, FILTER_CATE),
                 'category_dim_epoch': _ids(background, FILTER_CATE),
-                'sort': [sort], 'gender': [], 'creation_status': [], 'online_time': []}
+                'sort': [sort], 'gender': _ids(gender, FILTER_GENDER) if gender else [],
+                'creation_status': _ids(status, FILTER_STATUS) if status else [],
+                'online_time': _ids(days, FILTER_DAYS) if days else []}
+    if style:
+        selected['category_dim_art_style'] = _ids(style, FILTER_CATE)
     seen = list(shown or [])
     body = {'filter_ids': ','.join(seen), 'req_scene': scene, 'offset': offset,
             'need_selector_panel': False, 'limit': 18, 'select_items': selected,
