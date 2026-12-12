@@ -289,7 +289,9 @@ kbd { font:inherit; }
 
 /* Original desktop layout: a horizontal discovery bar and an on-demand personal shelf. */
 .app-topnav { background:radial-gradient(ellipse at 50% 0%,rgba(var(--brand-rgb),.025),transparent 48%),var(--bg); }
-.app-header { height:84px; min-height:84px; display:flex; align-items:center; gap:22px; padding:0 14px 0 32px; background:var(--bg); border-bottom:1px solid var(--border); -webkit-app-region:drag; }
+.app-header { height:84px; min-height:84px; display:flex; align-items:center; gap:22px; padding:0 14px 0 32px; background:var(--bg); border-bottom:1px solid var(--border); -webkit-app-region:drag; -webkit-user-select:none; user-select:none; }
+.app-header input,.app-header textarea,.app-header [contenteditable=true] { -webkit-user-select:text; user-select:text; }
+.app-header img { -webkit-user-drag:none; }
 .top-brand { display:flex; align-items:center; gap:11px; padding:0; background:none; flex-shrink:0; }
 .top-brand>strong { display:flex; align-items:baseline; gap:8px; font-size:23px; font-weight:800; letter-spacing:-1px; white-space:nowrap; }
 .top-brand>strong>span { color:var(--muted); font-size:11px; letter-spacing:2px; font-weight:400; }
@@ -297,15 +299,17 @@ kbd { font:inherit; }
 .brand-symbol>span { width:25px; height:25px; position:absolute; background:#ff557f; border-radius:50% 48% 44% 50%; bottom:2px; left:0; box-shadow:inset -4px -3px 0 #d92a581c; }
 .brand-symbol>span:nth-child(2) { left:11px; bottom:6px; width:21px; height:24px; background:#f6376d; }
 .brand-symbol>i { position:absolute; left:13px; top:0; width:17px; height:9px; border-radius:100% 0 100% 0; transform:rotate(-28deg); background:#ffb88e; }
-.top-nav { display:flex; align-items:center; gap:7px; flex-shrink:0; margin-left:15px; -webkit-app-region:no-drag; }
-.top-nav button { display:flex; align-items:center; justify-content:center; gap:7px; height:40px; padding:0 12px; background:none; color:var(--muted); border-radius:8px; font-size:13px; position:relative; font-weight:500; }
+.top-nav { display:flex; align-items:center; gap:7px; flex-shrink:0; margin-left:15px; -webkit-app-region:drag; }
+.top-nav button { display:flex; align-items:center; justify-content:center; gap:7px; height:40px; padding:0 12px; background:none; color:var(--muted); border-radius:8px; font-size:13px; position:relative; font-weight:500; -webkit-app-region:drag; }
+/* Keep the visible navigation controls clickable while their transparent padding drags the window. */
+.top-nav button>span,.top-nav button>svg { -webkit-app-region:no-drag; }
 .top-nav button>svg { display:none; }
 .top-nav button:hover { color:var(--text); background:var(--surface); }
 .top-nav button.active { color:var(--text); }
 .top-nav button.active:after { content:""; position:absolute; height:3px; width:17px; border-radius:3px; left:calc(50% - 8px); bottom:-9px; background:var(--brand); }
 .header-drag-space { flex:1; min-width:20px; align-self:stretch; }
 .app-header .global-search { width:270px; height:38px; flex-shrink:0; background:var(--panel); border:1px solid var(--border); border-radius:9px; }
-.header-tools { display:flex; align-items:center; gap:11px; flex-shrink:0; -webkit-app-region:no-drag; }
+.header-tools { display:flex; align-items:center; gap:11px; flex-shrink:0; -webkit-app-region:drag; }
 .my-library-button { display:flex; align-items:center; justify-content:center; gap:7px; min-height:36px; padding:0 7px; color:var(--muted); background:none; position:relative; font-size:12px; }
 .my-library-button:hover,.my-library-button.active { color:var(--brand); }
 .my-library-button>i { width:4px; height:4px; border-radius:50%; background:var(--brand); position:absolute; left:25px; top:5px; }

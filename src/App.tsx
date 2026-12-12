@@ -198,7 +198,7 @@ export default function App() {
   const playerView = play && <div className="playback-page" hidden={!playVisible}><Suspense fallback={<PlaybackPlaceholder series={play.detail.series}/>}><Player key={play.key} detail={play.detail} initialEpisode={play.episode} initialPosition={play.position} isActive={playVisible} settings={settings} accountKey={session?.uid || 'local'} onClose={closePlayer} onSettings={playerSettings} onLibrary={playerLibrary} onSeries={playerSeries} /></Suspense></div>;
   return <div className="app-shell app-topnav">
     <main className="app-main"><header className="app-header">
-      <button className="top-brand" onClick={() => go('discover')} aria-label="红果桌面首页"><img className="brand-icon" src={brandIcon} alt=""/><strong>红果<span>桌面</span></strong></button>
+      <button className="top-brand" onClick={() => go('discover')} aria-label="红果桌面首页"><img className="brand-icon" src={brandIcon} alt="" draggable={false}/><strong>红果<span>桌面</span></strong></button>
       <nav className="top-nav" aria-label="主导航">{nav.map(item => <button key={item.id} aria-label={item.title} aria-current={page === item.id && !playVisible ? 'page' : undefined} className={page === item.id && !playVisible ? 'active' : ''} onClick={() => go(item.id as Page)}><item.icon size={18} /><span>{item.title}</span></button>)}</nav>
       <div className="header-drag-space" />
       <SearchBox inputRef={search} onSearch={value=>{setQuery(value);go('search');}} onSelect={series=>void openDetail(series)}/>
