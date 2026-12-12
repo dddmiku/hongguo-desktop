@@ -3,6 +3,7 @@
 import sys, os, json, time, hashlib, re, subprocess, threading, gzip, base64
 import urllib3
 import requests
+from network import create_session
 from . import safeguards as SG
 from .safeguards import RiskControlError, AuthExpiredError
 from search_protocol import select_search_tab
@@ -26,10 +27,7 @@ def _ext_session():
         if _HAS_CFFI and IMPERSONATE:
             s = _cffi.Session()
         else:
-            s = requests.Session()
-            ad = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=0)
-            s.mount('https://', ad)
-            s.mount('http://', ad)
+            s = create_session()
         _tls.ext = s
     return s
 
@@ -68,8 +66,7 @@ def _sign_session():
     """对本机签名服务的线程本地 Session(keep-alive, 省每签名一次握手/TIME_WAIT)。"""
     s = getattr(_tls, 'sign', None)
     if s is None:
-        s = requests.Session()
-        s.mount('http://', requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=16, max_retries=0))
+        s = create_session(local=True)
         _tls.sign = s
     return s
 
