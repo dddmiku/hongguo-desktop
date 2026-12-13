@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 
 import publish
 
@@ -53,6 +54,41 @@ def verified_asset(release, base, name, size, digest):
     return remote
 
 
+def verified_text_asset(release, base, name, text):
+    """Accept only the two exact outputs of Path.write_text on LF/CRLF hosts."""
+    remote = asset(release, base, name)
+    # json.dumps contains literal line breaks for indentation; escaped line
+    # breaks within notes stay unchanged. No arbitrary whitespace is accepted.
+    for data in (text.encode('utf-8'), text.replace('\n', '\r\n').encode('utf-8')):
+        if remote.get('size') == len(data) and remote.get('digest') == 'sha256:' + hashlib.sha256(data).hexdigest():
+            return remote, data
+    raise RuntimeError('公开资产大小或摘要与验收记录不符：' + name)
+
+
+def acceptance_preflight(installer, sha256, source_commit):
+    """Keep mutation gates strict; permit only later fixes to this read-only verifier."""
+    try:
+        return publish.preflight(installer, sha256, source_commit)
+    except RuntimeError as error:
+        # This is the final preflight check, after bytes, runtime, notes, clean
+        # worktree and main have all been checked. Never bypass any earlier gate.
+        if str(error) != '构建提交与当前 HEAD 不符':
+            raise
+        try:
+            head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=publish.ROOT,
+                                           text=True, stderr=subprocess.PIPE).strip()
+            changed = set(subprocess.check_output(['git', 'diff', '--name-only', source_commit, head, '--'],
+                                                  cwd=publish.ROOT, text=True, stderr=subprocess.PIPE).splitlines())
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError('构建提交与当前 HEAD 不符，无法核对验收工具维护改动') from None
+        allowed = {'tools/verify-current-release.py', 'tools/test_verify_current_release.py'}
+        if changed - allowed:
+            raise RuntimeError('构建提交与当前 HEAD 不符，应用构建输入已变化') from None
+        # All application/build inputs are byte-identical to the original build
+        # commit. The remote tag is still verified against source_commit below.
+        return publish.preflight(installer, sha256, head)
+
+
 def download(remote, size, digest):
     data = read(remote['browser_download_url'])
     if not isinstance(data, bytes) or len(data) != size or hashlib.sha256(data).hexdigest() != digest:
@@ -61,7 +97,7 @@ def download(remote, size, digest):
 
 
 def verify(installer, sha256, source_commit):
-    assets, digests, notes = publish.preflight(installer, sha256, source_commit)
+    assets, digests, notes = acceptance_preflight(installer, sha256, source_commit)
     local = assets[0]
     digest = digests[local.name]
     size = local.stat().st_size
@@ -83,16 +119,16 @@ def verify(installer, sha256, source_commit):
     expected_feed = {'version': version, 'sha256': digest, 'notes': notes,
                      'platforms': {'windows-x86_64': platform},
                      'migration': {'repository': REPOSITORY, 'preservesLegacyData': True}}
-    feed_bytes = json.dumps(expected_feed, ensure_ascii=False, indent=2).encode('utf-8')
-    feed_asset = verified_asset(release, base, 'latest.json', len(feed_bytes), hashlib.sha256(feed_bytes).hexdigest())
+    feed_text = json.dumps(expected_feed, ensure_ascii=False, indent=2)
+    feed_asset, _ = verified_text_asset(release, base, 'latest.json', feed_text)
     feed = document(feed_asset['browser_download_url'])
     if (feed.get('version') != version or feed.get('sha256') != digest or feed.get('notes') != notes
             or feed.get('platforms') != {'windows-x86_64': platform}
             or feed.get('migration') != {'repository': REPOSITORY, 'preservesLegacyData': True}):
         raise RuntimeError('PC 更新清单与验收版本不一致')
-    sums = '\n'.join(digests[path.name] + '  ' + path.name for path in assets).encode('utf-8')
+    sums_text = '\n'.join(digests[path.name] + '  ' + path.name for path in assets)
+    sums_asset, sums = verified_text_asset(release, base, 'SHA256SUMS.txt', sums_text)
     sums_digest = hashlib.sha256(sums).hexdigest()
-    sums_asset = verified_asset(release, base, 'SHA256SUMS.txt', len(sums), sums_digest)
     if download(sums_asset, len(sums), sums_digest) != sums:
         raise RuntimeError('公开校验清单与验收记录不符')
     for path in assets:

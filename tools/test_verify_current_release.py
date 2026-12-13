@@ -78,12 +78,12 @@ class VerifyCurrentReleaseTests(unittest.TestCase):
         self.sums_url = base + 'SHA256SUMS.txt'
         self.sync_metadata()
 
-    def sync_metadata(self, runtime=None):
-        feed_bytes = json.dumps(self.feed, ensure_ascii=False, indent=2).encode('utf-8')
+    def sync_metadata(self, runtime=None, newline='\n'):
+        feed_bytes = json.dumps(self.feed, ensure_ascii=False, indent=2).replace('\n', newline).encode('utf-8')
         sums = self.digest + '  ' + self.installer.name
         if runtime is not None:
             sums += '\n' + hashlib.sha256(runtime).hexdigest() + '  runtime-win-x64.zip'
-        self.sums = sums.encode('utf-8')
+        self.sums = sums.replace('\n', newline).encode('utf-8')
         self.release['assets'] = [item for item in self.release['assets']
                                   if item['name'] not in ('latest.json', 'SHA256SUMS.txt')]
         for name, data, url in (('latest.json', feed_bytes, self.feed_url),
@@ -142,6 +142,7 @@ class VerifyCurrentReleaseTests(unittest.TestCase):
         self.http.assert_not_called()
 
     def test_wrong_local_commit_stops_before_auth(self):
+        self.git.side_effect = [b'', 'main', self.commit, self.commit, 'src/App.tsx\n']
         with self.assertRaisesRegex(RuntimeError, 'HEAD'):
             self.verifier.verify(self.installer, self.digest, 'b' * 40)
         self.auth.assert_not_called()
@@ -203,6 +204,43 @@ class VerifyCurrentReleaseTests(unittest.TestCase):
         self.release['assets'].remove(remote)
         with self.assertRaisesRegex(RuntimeError, '缺失'):
             self.verifier.verify(self.installer, self.digest, self.commit)
+
+    def test_windows_publisher_crlf_metadata_is_verified_exactly(self):
+        _, _, data = self.add_runtime()
+        self.sync_metadata(data, newline='\r\n')
+        result = self.verifier.verify(self.installer, self.digest, self.commit)
+        self.assertTrue(result['checksumsVerified'])
+        self.assertTrue(result['runtimeArchiveVerified'])
+
+    def test_metadata_variants_do_not_accept_arbitrary_whitespace(self):
+        remote = next(item for item in self.release['assets'] if item['name'] == 'latest.json')
+        invalid = json.dumps(self.feed, ensure_ascii=False, indent=2).replace('\n', '\r', 1).encode('utf-8')
+        remote.update(size=len(invalid), digest='sha256:' + hashlib.sha256(invalid).hexdigest())
+        with self.assertRaisesRegex(RuntimeError, '摘要'):
+            self.verifier.verify(self.installer, self.digest, self.commit)
+
+    def test_readonly_verifier_maintenance_keeps_original_build_commit(self):
+        head = 'b' * 40
+        self.git.side_effect = [b'', 'main', head, head,
+            'tools/verify-current-release.py\ntools/test_verify_current_release.py\n', b'', 'main', head]
+        result = self.verifier.verify(self.installer, self.digest, self.commit)
+        self.assertEqual(result['sourceCommit'], self.commit)
+        self.assertTrue(result['downloadAndFeedVerified'])
+
+    def test_readonly_maintenance_cannot_accept_application_source_changes(self):
+        head = 'b' * 40
+        self.git.side_effect = [b'', 'main', head, head, 'src/App.tsx\n']
+        with self.assertRaisesRegex(RuntimeError, 'HEAD'):
+            self.verifier.verify(self.installer, self.digest, self.commit)
+        self.auth.assert_not_called()
+        self.http.assert_not_called()
+
+    def test_publisher_still_requires_exact_head_after_verifier_maintenance(self):
+        self.git.side_effect = [b'', 'main', 'b' * 40]
+        with self.assertRaisesRegex(RuntimeError, 'HEAD'):
+            publish.preflight(self.installer, self.digest, self.commit)
+        self.auth.assert_not_called()
+        self.http.assert_not_called()
 
 
 if __name__ == '__main__':
