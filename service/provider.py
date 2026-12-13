@@ -35,6 +35,8 @@ from search import SearchRows, rank_results, search_series
 from web_search import OfficialWebSearch
 from qr_login import QrLoginManager, QrLoginError
 from series_rankings import read_series_rank_page
+from device_identity import DeviceIdentityStore, IdentityError
+from device_registration import DeviceRegistrar, CandidateValidator, IdentityWorker, REGISTRATION_PROFILE
 
 
 GENRES = {"short_play", "comic_series", "ai_series"}
@@ -411,8 +413,6 @@ class Provider:
         # outage never blocks service startup or prevents use of built-in routes.
         sdk._PLAYBACK_API_HOSTS = cached_playback_hosts(data_dir, sdk._API_HOSTS)
         account = importlib.import_module("vendor.desktop_account")
-        account.load_device()
-        sdk._hq_apply_device_identity()
         sdk.FEED_MAX_PAGES = 4
         # The category endpoint now returns an empty HTTP 200 when unsigned.
         # Verified with identical payloads: signed requests return real content.
@@ -431,6 +431,53 @@ class Provider:
             return vault.clear()
         account.clear_session = clear_session
         provider = cls(data_dir, sdk, account, web_search=OfficialWebSearch())
+        legacy_profile = {**config['base_query'], 'user-agent': config['session_headers']['user-agent']}
+        blocked = Path(__file__).resolve().parent / 'legacy-device-hashes.json'
+        try:
+            forbidden_hashes = json.loads(blocked.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            forbidden_hashes = {}
+        identity = DeviceIdentityStore(data_dir, profile=REGISTRATION_PROFILE, legacy_profile=legacy_profile,
+                                       forbidden_hashes=forbidden_hashes)
+        provider.device_identity_store = identity
+        provider.device_identity_worker = None
+        sdk.identity_loader = identity.active_identity
+        account.identity_loader = identity.active_identity
+        account.identity_runtime_available = None
+        try:
+            current = vault.load()
+            required = bool(current.get('cookie') or current.get('token'))
+            current.clear()
+            identity.prepare(require_session_validation=required)
+            validation = CandidateValidator(sdk, account, write_lock=provider._write_lock, stop=provider._closed)
+            def identity_committed():
+                provider.cache.clear()
+                provider.seasons.clear()
+                provider._last_progress.clear()
+                sdk._api_host_pref = None
+                sdk._playback_host_pref = None
+                try:
+                    from vendor import safeguards
+                    with safeguards._cache_lock:
+                        safeguards._cache.clear()
+                except Exception:
+                    pass
+            registrar = DeviceRegistrar(runtime_dir, data=data_dir / 'registration-temp')
+            account.identity_runtime_available = registrar.available()
+            if account.identity_runtime_available:
+                worker = IdentityWorker(identity, registrar, validation,
+                                        require_session_validation=required,
+                                        commit_guard=validation.commit_guard, committed=identity_committed)
+                provider.device_identity_worker = worker
+                worker.start()
+            else:
+                # Keep the durable seed pending without spending a registration
+                # reservation when the packaged encoder is incomplete.
+                registrar.close()
+        except IdentityError:
+            # UI/gateway readiness remains independent of external registration.
+            # The store's credential-free status exposes a recoverable error.
+            pass
         def refresh_playback_hosts():
             while not provider._closed.is_set():
                 try:
@@ -865,8 +912,12 @@ class Provider:
 
     def session(self, credentials=None):
         value = self.account.public_session() if credentials is None else self.account.public_session(credentials)
-        return {"loggedIn": bool(value.get("loggedIn")), "uid": str(value.get("uid") or ""),
-                "nickname": str(value.get("userName") or ""), "avatar": "", "mobile": str(value.get("mobile") or "")}
+        public = {"loggedIn": bool(value.get("loggedIn")), "uid": str(value.get("uid") or ""),
+                  "nickname": str(value.get("userName") or ""), "avatar": "", "mobile": str(value.get("mobile") or "")}
+        if (value.get("loggedIn") is False and value.get("deviceReady") is False
+                and getattr(self.account, "identity_runtime_available", None) is False):
+            public["deviceInitializationPaused"] = True
+        return public
 
     def _commit_qr_session(self, candidate, origin_identity):
         with self._write_lock:
@@ -924,12 +975,20 @@ class Provider:
             self._last_progress.clear()
         return self.session()
 
+    def _login_failure_hint(self, result, fallback):
+        # Keep upstream messages private. Only the locally detected device
+        # failure can replace the generic login error with a local hint.
+        if result.get('error_code') == 'device' and getattr(self.account, 'identity_runtime_available', None) is False:
+            return self.account.DEVICE_RUNTIME_HINT
+        return fallback
+
     def send_code(self, mobile):
         if not re.fullmatch(r"1[3-9][0-9]{9}", str(mobile)):
             raise ProviderError("INPUT_INVALID", "手机号格式不正确", 400)
         result = self._read("发送验证码", lambda: self.account.send_code(mobile))
         if not result.get("ok"):
-            raise ProviderError("SMS_SEND_FAILED", "验证码暂时无法发送，请稍后重试", 400)
+            hint = self._login_failure_hint(result, "验证码暂时无法发送，请稍后重试")
+            raise ProviderError("SMS_SEND_FAILED", hint, 400)
         return {"sent": True, "retryAfter": number(result.get("retryTime"), 60)}
 
     def _mfa_public(self, context):
@@ -1001,7 +1060,8 @@ class Provider:
                 self.account.save_mfa(context)
                 return self._mfa_public(context)
             if not result.get("ok"):
-                raise ProviderError("LOGIN_FAILED", "登录未成功，请检查验证码是否正确或已过期", 400)
+                hint = self._login_failure_hint(result, "登录未成功，请检查验证码是否正确或已过期")
+                raise ProviderError("LOGIN_FAILED", hint, 400)
             self.cache.clear()
             self._last_progress.clear()
         return self.session()
@@ -1651,6 +1711,9 @@ class Provider:
 
     def close(self):
         self._closed.set()
+        identity_worker = getattr(self, 'device_identity_worker', None)
+        if identity_worker is not None:
+            identity_worker.close()
         self.qr_login.close()
         self.seasons.clear()
         self.catalog_cache.close()

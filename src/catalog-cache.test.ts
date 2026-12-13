@@ -3,6 +3,41 @@ import type { CatalogResult } from './catalog-cache';
 const data: CatalogResult = { items: [{ id: '12345678', title: '测试剧', cover: 'https://example.com/poster.jpg', intro: '', totalEpisodes: 8, tags: [], actors: [] }], hasMore: false };
 const storage = new Map<string, string>();
 beforeEach(() => { vi.resetModules(); storage.clear(); vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) || null, setItem: (key: string, value: string) => storage.set(key, value) }); });
+describe('首屏缓存和空搜索', () => {
+  const key = '/catalog/search?q=example#account=local';
+  const sample = data.items[0];
+  const repeated = [sample, { ...sample, id: '12345679', title: '第二条' }, { ...sample, title: '重复项' }];
+  it('首屏缓存去重时保留首次出现的记录和原始游标', async () => {
+    const cache = await import('./catalog-cache');
+    cache.writeCatalog(key, { items: repeated, cursor: 'next-three', hasMore: true });
+    expect(cache.readCatalog(key)).toMatchObject({ items: repeated.slice(0, 2), cursor: 'next-three', hasMore: true });
+    expect(repeated).toHaveLength(3);
+  });
+  it('从旧版磁盘缓存恢复时也过滤重复作品且不恢复游标', async () => {
+    const publicKey = '/catalog/rank?board=hot&genre=short_play';
+    storage.set('hongguo:public-catalog-v2', JSON.stringify([{ key: publicKey, at: Date.now(), data: { items: repeated, cursor: 'old', hasMore: true } }]));
+    const cache = await import('./catalog-cache');
+    expect(cache.readCatalog(publicKey)).toMatchObject({ items: repeated.slice(0, 2), cursor: '', hasMore: false });
+  });
+  it('确认空结果只清理本账号的同一关键词', async () => {
+    const cache = await import('./catalog-cache');
+    const other = ['/catalog/search?q=other#account=local', '/catalog/search?q=example#account=other'];
+    for (const name of [key, ...other]) cache.writeCatalog(name, data);
+    cache.writeCatalog(key, { items: [], hasMore: false, cursor: '' });
+    expect(cache.readCatalog(key)).toBeNull();
+    for (const name of other) expect(cache.readCatalog(name)?.items).toEqual(data.items);
+  });
+  it('失败、警告、后台更新、过期或仍有后续页时不能清理可用缓存', async () => {
+    const cache = await import('./catalog-cache');
+    cache.writeCatalog(key, data);
+    for (const fields of [{ warning: '暂时无法补齐' }, { cached: true }, { updating: true }, { stale: true }, { cursor: 'next' }, { hasMore: true }]) {
+      cache.writeCatalog(key, { items: [], filters: { groups: [] }, ...fields });
+      expect(cache.readCatalog(key)?.items).toEqual(data.items);
+    }
+    cache.writeCatalog(key, {} as CatalogResult);
+    expect(cache.readCatalog(key)?.items).toEqual(data.items);
+  });
+});
 describe('公开片单缓存', () => {
   it('导航读取可直接呈现曾加载的真实片单，并与调用者隔离', async () => { const cache = await import('./catalog-cache'); cache.writeCatalog('/catalog/home?mode=discover', data); const first = cache.readCatalog('/catalog/home?mode=discover')!; first.items[0].title = '修改'; expect(cache.readCatalog('/catalog/home?mode=discover')?.items[0].title).toBe('测试剧'); });
   it('重启后可读取公开片单且不会保存账号秘密', async () => { const cache = await import('./catalog-cache'); cache.writeCatalog('/catalog/home?mode=discover', { ...data, token: 'credential', cookie: 'private' } as CatalogResult); expect([...storage.values()].join('')).not.toMatch(/credential|private/); vi.resetModules(); const restarted = await import('./catalog-cache'); expect(restarted.readCatalog('/catalog/home?mode=discover')?.items).toHaveLength(1); });

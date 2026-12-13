@@ -10,7 +10,7 @@ export interface Settings { theme: 'dark' | 'light' | 'system'; quality: string;
 export interface Library { history: HistoryItem[]; favorites: Series[]; historyTotal?: number; }
 export interface HistoryQuery { search?: string; period?: 'all' | 'today' | 'week' | 'month'; status?: 'all' | 'unfinished' | 'finished'; cursor?: string; limit?: number; }
 export interface HistoryPage { items: HistoryItem[]; total: number; nextCursor: string | null; }
-export interface Session { loggedIn: boolean; uid: string; nickname: string; avatar: string; mobile: string; }
+export interface Session { loggedIn: boolean; uid: string; nickname: string; avatar: string; mobile: string; deviceInitializationPaused?: boolean; }
 export interface QrLoginState {id:string;status:'waiting'|'scanned'|'verifying'|'confirmed'|'expired'|'cancelled'|'failed';expiresAt:number;pollAfter:number;message:string;imageDataUrl?:string;session?:Session;error?:{code:string;message:string};}
 export interface Comment { id: string; text: string; nickname: string; avatar: string; likes: number; time: string; }
 export interface CommentsPage { items: Comment[]; total: number; cursor: string | number; hasMore: boolean; }

@@ -1,8 +1,20 @@
 export interface MergePage<T> { items:T[]; hasMore:boolean; cursor:string; }
+/** First occurrence wins, including on first pages and restored older prefixes. */
+export function uniqueCatalogItems<T extends { id: string }>(...pages: (readonly T[])[]): T[] {
+  const seen = new Set<string>();
+  const items: T[] = [];
+  for (const page of pages) {
+    for (const item of page) {
+      if (!item?.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
+    }
+  }
+  return items;
+}
 /** Merge a resumed page with the prefix already on screen, preferring the reload's fresh cursor. */
 export function mergeContinuation<T extends {id:string}>(prefix:T[], page:MergePage<T>):MergePage<T> {
-  const ids = new Set(prefix.map(item => item.id));
-  return { items: [...prefix, ...page.items.filter(item => !ids.has(item.id))], hasMore: !!page.hasMore, cursor: page.cursor || '' };
+  return { items: uniqueCatalogItems(prefix, page.items), hasMore: !!page.hasMore, cursor: page.cursor || '' };
 }
 /** Only a live first page may hand out its continuation; cached prefixes cannot resume. */
 export function resumableCursor(cached:boolean|undefined, cursor:string|undefined) {

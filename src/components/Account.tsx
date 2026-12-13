@@ -112,7 +112,10 @@ export default function Account({ onLibrary, notify }: { onLibrary: () => Promis
           </div>
         </div>
       </> : <>
-        <div className="account-avatar">{loginMode === 'qr' ? <QrCode size={35} /> : <Smartphone size={35} />}</div><h2>登录红果账号</h2><p className="account-description">使用验证码或手机 App 扫码，同步你的追剧进度。</p>
+        <div className="account-avatar">{loginMode === 'qr' ? <QrCode size={35} /> : <Smartphone size={35} />}</div><h2>登录红果账号</h2>
+        {session?.loggedIn === false && session.deviceInitializationPaused === true && !error
+          ? <p className="inline-error" role="status">本机缺少可用组件，设备初始化已暂停。请用完整安装包覆盖更新，不要卸载或清除应用数据，以保留账号和观看记录。</p>
+          : <p className="account-description">使用验证码或手机 App 扫码，同步你的追剧进度。</p>}
         <div className="account-login-tabs" role="tablist" aria-label="选择登录方式" onKeyDown={modeKey}>
           <button id="account-login-sms" type="button" role="tab" aria-selected={loginMode === 'sms'} aria-controls="account-sms-panel" tabIndex={loginMode === 'sms' ? 0 : -1} disabled={sending || logging} onClick={() => selectLoginMode('sms')}><Smartphone size={15} />验证码登录</button>
           <button id="account-login-qr" type="button" role="tab" aria-selected={loginMode === 'qr'} aria-controls="account-qr-panel" tabIndex={loginMode === 'qr' ? 0 : -1} disabled={sending || logging} onClick={() => selectLoginMode('qr')}><QrCode size={15} />扫码登录</button>

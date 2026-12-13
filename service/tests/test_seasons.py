@@ -46,6 +46,17 @@ class FixtureSDK:
         return {"data": {sid: {"video_data": deepcopy(self.values[sid])} for sid in ids}}
 
 
+class ObservedCondition(threading.Condition):
+    """Confirm a second caller actually waited; no scheduling sleeps are needed."""
+    def __init__(self, waiting):
+        super().__init__()
+        self.waiting = waiting
+
+    def wait(self, *args, **kwargs):
+        self.waiting.set()
+        return super().wait(*args, **kwargs)
+
+
 class SeasonTests(unittest.TestCase):
     def resolver(self, values, **kwargs):
         sdk = FixtureSDK(values)
@@ -140,6 +151,67 @@ class SeasonTests(unittest.TestCase):
         self.assertFalse(overview['complete'])
         self.assertEqual(overview['source'], 'official')
         fallback.assert_called_once()
+
+    def test_cached_web_suggestions_restore_verified_seasons_across_threads_during_search_outage(self):
+        title = '墨染江湖之天下归心'
+        ids = [CURRENT, NEXT, THIRD]
+        rows = [metadata(sid, title + (str(number) + '季' if number > 1 else ''),
+                         season=number, album=ALBUM, total_episode=total,
+                         video_list=[{'vid_index': 1, 'vid': str(22000000 + number)}])
+                for number, (sid, total) in enumerate(zip(ids, (409, 225, 115)), 1)]
+        rows.extend([metadata(OTHER, '无关推荐', season=4, album='111111111', total_episode=999),
+                     metadata('56789012', title + '4季', season=4, album='111111111', total_episode=999),
+                     metadata('67890123', title + '4季', season=4, album=ALBUM, kind=2, total_episode=999)])
+        # Candidate titles/counts are deliberately wrong; only official detail
+        # album, type, season index and supplemented totals establish the family.
+        site_rows = [{'video_data': {'series_id': row['series_id'],
+                                    'series_title': title + '9季', 'episode_cnt': 999}}
+                     for row in rows]
+        offline, website_calls = [False], []
+        def transport(path, params):
+            website_calls.append((threading.get_ident(), path, params['query']))
+            if offline[0]:raise WebSearchError('fixed website outage')
+            self.assertEqual(path, '/api/search/suggestion')
+            return {'suggestionList': deepcopy(site_rows)}
+        website = OfficialWebSearch(transport)
+        warmed, errors = [], []
+        def warm_suggestions():
+            try:
+                warmed.extend(website.suggestions(title))
+            except Exception as error:
+                errors.append(error)
+        worker = threading.Thread(target=warm_suggestions)
+        worker.start()
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual([row['series_id'] for row in warmed], [row['series_id'] for row in rows])
+        offline[0] = True
+        resolver, sdk, detail = self.resolver(rows, search_fallback=website.candidates)
+        def unavailable_search(method, path, **options):
+            if method == 'GET':raise SeasonLookupError('固定手机搜索失败')
+            result = sdk._api(method, path, **options)
+            if ',' in options['body']['series_id']:
+                for sid in (NEXT, THIRD):
+                    result['data'][sid]['video_data'].pop('total_episode')
+            return result
+        sdk.api.side_effect = unavailable_search
+
+        overview = resolver.overview(CURRENT)
+
+        self.assertEqual([row['season'] for row in overview['seasons']], [1, 2, 3])
+        self.assertEqual([row['series']['id'] for row in overview['seasons']], ids)
+        self.assertEqual([row['series']['totalEpisodes'] for row in overview['seasons']], [409, 225, 115])
+        self.assertEqual(overview['source'], 'official')
+        self.assertFalse(overview['complete'])
+        self.assertIn('warning', overview)
+        self.assertEqual([call[1:] for call in website_calls], [('/api/search/suggestion', title),
+                         ('/api/search/result', title), ('/api/search/suggestion', title)])
+        self.assertNotEqual(website_calls[0][0], website_calls[1][0])
+        single_reads = [call.kwargs['body']['series_id'] for call in sdk.api.call_args_list
+                        if call.args[0] == 'POST' and ',' not in call.kwargs['body']['series_id']]
+        self.assertCountEqual(single_reads, ids)
+        detail.assert_not_called()
 
     def test_web_candidates_fill_gaps_when_mobile_discovery_only_has_first_and_sixth(self):
         resolver, sdk, _, fallback, rows, ids = self.web_family()
@@ -329,6 +401,146 @@ class SeasonTests(unittest.TestCase):
         failing[0] = False
         self.assertEqual(len(resolver.overview(ids[0], refresh=True)["seasons"]), 46)
 
+    def test_small_family_one_supplement_failure_keeps_verified_seasons_and_refresh_fills_the_gap(self):
+        ids = [str(12000000 + number) for number in range(1, 6)]
+        rows = [metadata(sid, "合成小家族" + (str(number) if number > 1 else ""), season=number,
+                         album=ALBUM, total_episode=number + 20,
+                         video_list=[{"vid_index": 1, "vid": str(22000000 + number)}])
+                for number, sid in enumerate(ids, 1)]
+        now = [100.0]
+        resolver, sdk, detail = self.resolver(rows, clock=lambda: now[0], ttl=600, empty_ttl=2)
+        failing = [True]
+        def supplement(method, path, **options):
+            requested = options.get("body", {}).get("series_id", "")
+            if method == "POST" and requested == ids[1] and failing[0]:
+                raise SeasonLookupError("固定第二季补读失败")
+            result = sdk._api(method, path, **options)
+            if method == "POST" and "," in requested:
+                for entry in result["data"].values():
+                    entry["video_data"].pop("total_episode")
+            return result
+        sdk.api.side_effect = supplement
+
+        first = resolver.overview(ids[0])
+
+        self.assertEqual([row["season"] for row in first["seasons"]], [1, 3, 4, 5])
+        self.assertFalse(first["complete"])
+        self.assertIn("warning", first)
+        self.assertLessEqual(resolver.values[ids[0]][0], now[0] + 2)
+        self.assertIsNone(resolver.resolve(ids[0])["next"])
+        detail.assert_not_called()
+        failing[0] = False
+        refreshed = resolver.overview(ids[0], refresh=True)
+        self.assertTrue(refreshed["complete"])
+        self.assertEqual([row["season"] for row in refreshed["seasons"]], [1, 2, 3, 4, 5])
+        self.assertEqual(resolver.resolve(ids[0])["next"]["id"], ids[1])
+        self.assertEqual([row["season"] for row in first["seasons"]], [1, 3, 4, 5])
+
+    def test_omitted_or_malformed_batch_candidate_cannot_erase_the_other_verified_seasons(self):
+        for malformed in (None, {"video_data": "invalid"}, {"video_data": {}}):
+            with self.subTest(malformed=malformed):
+                resolver, sdk, _ = self.resolver([
+                    metadata(CURRENT, "合成批次", season=1, album=ALBUM, total_episode=12),
+                    metadata(NEXT, "合成批次2", season=2, album=ALBUM, total_episode=22),
+                    metadata(THIRD, "合成批次3", season=3, album=ALBUM, total_episode=32)])
+                failing = [True]
+                def omitted(method, path, **options):
+                    result = sdk._api(method, path, **options)
+                    if method == "POST" and "," in options["body"]["series_id"] and failing[0]:
+                        if malformed is None:
+                            result["data"].pop(NEXT)
+                        else:
+                            result["data"][NEXT] = malformed
+                    return result
+                sdk.api.side_effect = omitted
+
+                first = resolver.overview(CURRENT)
+
+                self.assertEqual([row["season"] for row in first["seasons"]], [1, 3])
+                self.assertFalse(first["complete"])
+                self.assertIsNone(resolver.resolve(CURRENT)["next"])
+                failing[0] = False
+                self.assertEqual([row["season"] for row in resolver.overview(CURRENT, refresh=True)["seasons"]], [1, 2, 3])
+
+    def test_one_failed_metadata_batch_keeps_other_batches_and_never_skips_missing_next(self):
+        ids = [str(12000000 + number) for number in range(1, 25)]
+        resolver, sdk, _ = self.resolver([
+            metadata(sid, "合成分批" + (str(number) if number > 1 else ""), season=number,
+                     album=ALBUM, total_episode=number + 10)
+            for number, sid in enumerate(ids, 1)])
+        failed = []
+        def unavailable_batch(method, path, **options):
+            requested = options.get("body", {}).get("series_id", "").split(",")
+            if method == "POST" and len(requested) == 20:
+                failed.append(True)
+                raise SeasonLookupError("固定一个批次失败")
+            return sdk._api(method, path, **options)
+        sdk.api.side_effect = unavailable_batch
+
+        first = resolver.overview(ids[0])
+
+        self.assertEqual(failed, [True])
+        self.assertEqual([row["season"] for row in first["seasons"]], [1, 22, 23, 24])
+        self.assertFalse(first["complete"])
+        self.assertIsNone(resolver.resolve(ids[0])["next"])
+        sdk.api.side_effect = sdk._api
+        self.assertEqual(len(resolver.overview(ids[0], refresh=True)["seasons"]), 24)
+
+    def test_optional_season_count_failure_keeps_current_and_other_verified_members(self):
+        resolver, _, detail = self.resolver([
+            metadata(CURRENT, "合成详情", season=1, album=ALBUM, total_episode=12),
+            metadata(NEXT, "合成详情2", season=2, album=ALBUM),
+            metadata(THIRD, "合成详情3", season=3, album=ALBUM, total_episode=32)])
+        original = detail.side_effect
+        detail.side_effect = RuntimeError("固定单季集数失败")
+
+        first = resolver.overview(CURRENT)
+
+        self.assertEqual([row["season"] for row in first["seasons"]], [1, 3])
+        self.assertFalse(first["complete"])
+        self.assertIsNone(resolver.resolve(CURRENT)["next"])
+        detail.side_effect = original
+        self.assertEqual(len(resolver.overview(CURRENT, refresh=True)["seasons"]), 3)
+
+    def test_partial_overview_after_cached_resolve_shortens_ttl_and_invalidates_aliases(self):
+        now = [100.0]
+        resolver, _, detail = self.resolver([
+            metadata(CURRENT, "合成视图", season=1, album=ALBUM, total_episode=12),
+            metadata(NEXT, "合成视图2", season=2, album=ALBUM, total_episode=22,
+                     video_list=[{"vid_index": 1, "vid": "11111111"}]),
+            metadata(THIRD, "合成视图3", season=3, album=ALBUM)],
+            clock=lambda: now[0], ttl=600, empty_ttl=2)
+        self.assertEqual(resolver.resolve(CURRENT)["next"]["id"], NEXT)
+        detail.side_effect = RuntimeError("固定可选第三季集数失败")
+
+        overview = resolver.overview(CURRENT)
+
+        self.assertEqual([row["season"] for row in overview["seasons"]], [1, 2])
+        self.assertFalse(overview["complete"])
+        self.assertLessEqual(resolver.values[CURRENT][0], now[0] + 2)
+        self.assertNotIn(THIRD, resolver.values)
+        self.assertIsNone(resolver.resolve(NEXT)["next"])
+
+    def test_partial_refresh_still_rejects_other_albums_and_explicitly_disabled_links(self):
+        failing_id = "56789012"
+        rows = [metadata(CURRENT, "合成验证", season=1, album=ALBUM, total_episode=12),
+                metadata(NEXT, "合成验证2", season=2, album="111111111", total_episode=22),
+                metadata(THIRD, "合成验证3", season=3, album=ALBUM, total_episode=32),
+                metadata(OTHER, "合成验证2", season=2, album=ALBUM, total_episode=22),
+                metadata(failing_id, "合成验证4", season=4, album=ALBUM, total_episode=42)]
+        rows[3]["is_multi_season"] = False
+        resolver, sdk, _ = self.resolver(rows)
+        def partial(method, path, **options):
+            result = sdk._api(method, path, **options)
+            if method == "POST" and "," in options["body"]["series_id"]:
+                result["data"].pop(failing_id)
+            return result
+        sdk.api.side_effect = partial
+        overview = resolver.overview(CURRENT, refresh=True)
+        self.assertEqual([row["series"]["id"] for row in overview["seasons"]], [CURRENT, THIRD])
+        self.assertFalse(overview["complete"])
+        self.assertIsNone(resolver.resolve(CURRENT)["next"])
+
     def test_later_discovery_failure_keeps_known_seasons_partial_and_does_not_invent_a_gap(self):
         rows = [metadata(CURRENT, "春风", season=1, album=ALBUM, total_episode=12),
                 metadata(THIRD, "春风第三季", season=3, album=ALBUM, total_episode=31)]
@@ -359,6 +571,409 @@ class SeasonTests(unittest.TestCase):
         self.assertEqual(len(candidates), 128)
         self.assertFalse(candidates.complete)
         self.assertEqual(sdk.api.call_count, 1)
+
+    def concurrent_season_calls(self, calls, *, fail=False):
+        resolver, sdk, _ = self.resolver([
+            metadata(CURRENT, "合成并发", season=1, album=ALBUM, total_episode=12,
+                     video_list=[{"vid_index": 1, "vid": "11111111"}]),
+            metadata(NEXT, "合成并发2", season=2, album=ALBUM, total_episode=22,
+                     video_list=[{"vid_index": 1, "vid": "22222222"}])])
+        started, waiting, release = threading.Event(), threading.Event(), threading.Event()
+        resolver.condition = ObservedCondition(waiting)
+        original = sdk._api
+        failure = SeasonLookupError("固定并发搜索失败")
+        def delayed(method, path, **options):
+            if method == "GET":
+                started.set()
+                if not release.wait(timeout=3):
+                    raise AssertionError("concurrent caller was not released")
+                if fail:
+                    raise failure
+            return original(method, path, **options)
+        sdk.api.side_effect = delayed
+        results, errors = [], []
+        def invoke(operation, refresh):
+            try:
+                results.append(getattr(resolver, operation)(CURRENT, refresh=refresh))
+            except Exception as error:
+                errors.append(error)
+        threads = [threading.Thread(target=invoke, args=call) for call in calls]
+        try:
+            threads[0].start()
+            self.assertTrue(started.wait(timeout=3))
+            threads[1].start()
+            self.assertTrue(waiting.wait(timeout=3))
+        finally:
+            release.set()
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(timeout=3)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        searches = [call for call in sdk.api.call_args_list if call.args[0] == "GET"]
+        self.assertEqual(len(searches), 1)
+        if fail:
+            self.assertEqual(results, [])
+            self.assertEqual(errors, [failure, failure])
+            self.assertFalse(resolver.values)
+            sdk.api.side_effect = sdk._api
+            self.assertEqual(len(resolver.overview(CURRENT)["seasons"]), 2)
+        else:
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(sdk.api.call_count, 3)
+        self.assertFalse(resolver.running)
+        return results
+
+    def test_parallel_refreshes_share_one_discovery_and_return_independent_results(self):
+        results = self.concurrent_season_calls([("overview", True), ("overview", True)])
+        results[0]["seasons"].clear()
+        self.assertEqual(len(results[1]["seasons"]), 2)
+
+    def test_refresh_and_ordinary_lookup_join_the_same_inflight_discovery(self):
+        for calls in ([("overview", False), ("overview", True)],
+                      [("overview", True), ("overview", False)],
+                      [("resolve", False), ("overview", True)],
+                      [("overview", True), ("resolve", True)]):
+            with self.subTest(calls=calls):
+                self.concurrent_season_calls(calls)
+
+    def test_parallel_refresh_failure_is_shared_and_the_next_call_can_retry(self):
+        self.concurrent_season_calls([("overview", True), ("overview", True)], fail=True)
+
+    def test_older_family_lookup_cannot_restore_a_member_rejected_by_a_newer_alias_refresh(self):
+        for capacity in (1, 128):
+            for operation, refresh in (("overview", True), ("resolve", False)):
+                with self.subTest(capacity=capacity, operation=operation):
+                    rows = [metadata(CURRENT, "合成快照顺序", season=1, album=ALBUM, total_episode=12,
+                                     video_list=[{"vid_index": 1, "vid": "11111111"}]),
+                            metadata(NEXT, "合成快照顺序2", season=2, album=ALBUM, total_episode=22,
+                                     video_list=[{"vid_index": 1, "vid": "22222222"}]),
+                            metadata(THIRD, "合成快照顺序3", season=3, album=ALBUM, total_episode=32,
+                                     video_list=[{"vid_index": 1, "vid": "33333333"}])]
+                    resolver, sdk, _ = self.resolver(rows, capacity=capacity)
+                    resolver.overview(CURRENT)
+                    ready, release = threading.Event(), threading.Event()
+                    results, errors = [], []
+                    def delayed_read(_label, load):
+                        result = load()
+                        if threading.current_thread() is older:
+                            ready.set()
+                            if not release.wait(timeout=3):
+                                raise AssertionError("older family lookup was not released")
+                        return result
+                    resolver.read = delayed_read
+                    def lookup():
+                        try:
+                            results.append(getattr(resolver, operation)(CURRENT, refresh=refresh))
+                        except Exception as error:
+                            errors.append(error)
+                    older = threading.Thread(target=lookup)
+                    try:
+                        older.start()
+                        self.assertTrue(ready.wait(timeout=3))
+                        sdk.values[NEXT]["is_multi_season"] = False
+                        newer = resolver.overview(THIRD, refresh=True)
+                        self.assertEqual([row["season"] for row in newer["seasons"]], [1, 3])
+                    finally:
+                        release.set()
+                        older.join(timeout=3)
+                    self.assertFalse(older.is_alive())
+                    self.assertEqual(errors, [])
+                    self.assertEqual(len(results), 1)
+                    calls = sdk.api.call_count
+
+                    cached = resolver.overview(THIRD)
+
+                    self.assertEqual([row["season"] for row in cached["seasons"]], [1, 3])
+                    self.assertEqual(sdk.api.call_count, calls)
+                    self.assertNotIn(NEXT, resolver.values)
+                    if capacity > 1:
+                        self.assertIsNone(resolver.resolve(CURRENT)["next"])
+                    self.assertFalse(resolver.running)
+
+    def test_unidentified_older_family_read_cannot_publish_after_newer_family_is_evicted(self):
+        rows = [metadata(CURRENT, "合成未知顺序", season=1, album=ALBUM, total_episode=12),
+                metadata(NEXT, "合成未知顺序2", season=2, album=ALBUM, total_episode=22),
+                metadata(THIRD, "合成未知顺序3", season=3, album=ALBUM, total_episode=32),
+                metadata(OTHER, "另一合成家族", total_episode=9)]
+        resolver, sdk, _ = self.resolver(rows, capacity=1)
+        ready, release = threading.Event(), threading.Event()
+        results, errors = [], []
+        def delayed(method, path, **options):
+            value = sdk._api(method, path, **options)
+            if threading.current_thread() is older and method == "POST" and options["body"]["series_id"] == CURRENT:
+                ready.set()
+                if not release.wait(timeout=3):raise AssertionError("unidentified read was not released")
+            return value
+        sdk.api.side_effect = delayed
+        def lookup():
+            try:results.append(resolver.overview(CURRENT))
+            except Exception as error:errors.append(error)
+        older = threading.Thread(target=lookup)
+        try:
+            older.start();self.assertTrue(ready.wait(timeout=3))
+            sdk.values[NEXT]["is_multi_season"] = False
+            self.assertEqual([row["season"] for row in resolver.overview(THIRD, refresh=True)["seasons"]], [1, 3])
+            resolver.overview(OTHER)
+            self.assertEqual(list(resolver.values), [OTHER])
+        finally:
+            release.set();older.join(timeout=3)
+        self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+        self.assertEqual(len(results),1)
+        self.assertEqual(list(resolver.values),[OTHER])
+        self.assertFalse(resolver.running)
+
+    def test_unrelated_family_completion_does_not_suppress_pending_family_cache(self):
+        resolver, sdk, _ = self.resolver([
+            metadata(CURRENT, "合成并行家族", season=1, album=ALBUM, total_episode=12),
+            metadata(NEXT, "合成并行家族2", season=2, album=ALBUM, total_episode=22),
+            metadata(OTHER, "另一合成家族", total_episode=9)])
+        ready, release = threading.Event(), threading.Event()
+        errors=[]
+        def delayed(method, path, **options):
+            value=sdk._api(method,path,**options)
+            if threading.current_thread() is older and method=="POST" and options["body"]["series_id"]==CURRENT:
+                ready.set()
+                if not release.wait(timeout=3):raise AssertionError("parallel read was not released")
+            return value
+        sdk.api.side_effect=delayed
+        def lookup():
+            try:resolver.overview(CURRENT)
+            except Exception as error:errors.append(error)
+        older=threading.Thread(target=lookup)
+        try:
+            older.start();self.assertTrue(ready.wait(timeout=3))
+            resolver.overview(OTHER)
+        finally:
+            release.set();older.join(timeout=3)
+        self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+        calls=sdk.api.call_count
+        self.assertEqual(len(resolver.overview(CURRENT)["seasons"]),2)
+        self.assertEqual(sdk.api.call_count,calls)
+        self.assertIn(OTHER,resolver.values)
+        self.assertFalse(resolver.running)
+
+    def test_later_family_refresh_can_replace_an_older_published_snapshot(self):
+        resolver,sdk,_=self.resolver([
+            metadata(CURRENT,"合成先后刷新",season=1,album=ALBUM,total_episode=12),
+            metadata(NEXT,"合成先后刷新2",season=2,album=ALBUM,total_episode=22),
+            metadata(THIRD,"合成先后刷新3",season=3,album=ALBUM,total_episode=32)])
+        self.assertEqual(len(resolver.overview(CURRENT)["seasons"]),3)
+        sdk.values[NEXT]["is_multi_season"]=False
+        self.assertEqual([row["season"] for row in resolver.overview(THIRD,refresh=True)["seasons"]],[1,3])
+        sdk.values[NEXT]["is_multi_season"]=True
+        self.assertEqual(len(resolver.overview(CURRENT,refresh=True)["seasons"]),3)
+        calls=sdk.api.call_count
+        self.assertEqual(len(resolver.overview(THIRD)["seasons"]),3)
+        self.assertEqual(sdk.api.call_count,calls)
+
+    def test_cleared_family_cache_cannot_be_repopulated_by_an_already_pending_read(self):
+        resolver,sdk,_=self.resolver([
+            metadata(CURRENT,"合成清理顺序",season=1,album=ALBUM,total_episode=12),
+            metadata(NEXT,"合成清理顺序2",season=2,album=ALBUM,total_episode=22)])
+        ready,release=threading.Event(),threading.Event()
+        errors=[]
+        def delayed_read(_label,load):
+            result=load()
+            if threading.current_thread() is older:
+                ready.set()
+                if not release.wait(timeout=3):raise AssertionError("cleared read was not released")
+            return result
+        resolver.read=delayed_read
+        def lookup():
+            try:resolver.overview(CURRENT)
+            except Exception as error:errors.append(error)
+        older=threading.Thread(target=lookup)
+        try:
+            older.start();self.assertTrue(ready.wait(timeout=3))
+            resolver.clear()
+        finally:
+            release.set();older.join(timeout=3)
+        self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+        self.assertFalse(resolver.values);self.assertFalse(resolver.running)
+        resolver.overview(CURRENT)
+        self.assertIn(CURRENT,resolver.values)
+
+    def test_partial_refresh_retains_previously_verified_members_and_adds_new_ones(self):
+        now = [100.0]
+        rows = [metadata(CURRENT, "合成保留", season=1, album=ALBUM, total_episode=12),
+                metadata(NEXT, "合成保留2", season=2, album=ALBUM, total_episode=22),
+                metadata(THIRD, "合成保留3", season=3, album=ALBUM, total_episode=32),
+                metadata(OTHER, "合成保留4", season=4, album=ALBUM, total_episode=42)]
+        resolver, sdk, _ = self.resolver(rows, clock=lambda: now[0], empty_ttl=2)
+        sdk.search_rows = rows[:3]
+        first = resolver.overview(CURRENT)
+        def partial(method, path, **options):
+            if method == "GET":
+                if options["extra_query"]["offset"] != "0":
+                    raise SeasonLookupError("固定刷新后页失败")
+                return {"search_tabs": [{"tab_type": 29, "data": [rows[0], rows[2], rows[3]],
+                                         "has_more": True, "next_offset": 3}]}
+            return sdk._api(method, path, **options)
+        sdk.api.side_effect = partial
+
+        refreshed = resolver.overview(CURRENT, refresh=True)
+
+        self.assertEqual([row["season"] for row in refreshed["seasons"]], [1, 2, 3, 4])
+        self.assertFalse(refreshed["complete"])
+        self.assertLessEqual(resolver.values[CURRENT][0], now[0] + 2)
+        self.assertEqual([row["season"] for row in first["seasons"]], [1, 2, 3])
+        self.assertEqual(resolver.resolve(CURRENT)["next"]["id"], NEXT)
+        sdk.api.side_effect = sdk._api
+        self.assertTrue(resolver.overview(CURRENT, refresh=True)["complete"])
+
+    def test_partial_refresh_does_not_restore_members_rejected_by_fresh_identity(self):
+        rows = [metadata(CURRENT, "合成失效", season=1, album=ALBUM, total_episode=12),
+                metadata(NEXT, "合成失效2", season=2, album=ALBUM, total_episode=22),
+                metadata(THIRD, "合成失效3", season=3, album=ALBUM, total_episode=32)]
+        resolver, sdk, _ = self.resolver(rows)
+        resolver.overview(CURRENT)
+        sdk.values[NEXT]["related_album_id"] = "111111111"
+        def partial(method, path, **options):
+            result = sdk._api(method, path, **options)
+            if method == "POST" and "," in options["body"]["series_id"]:
+                result["data"].pop(THIRD)
+            return result
+        sdk.api.side_effect = partial
+
+        refreshed = resolver.overview(CURRENT, refresh=True)
+
+        self.assertEqual([row["season"] for row in refreshed["seasons"]], [1, 3])
+        self.assertFalse(refreshed["complete"])
+        self.assertIsNone(resolver.resolve(CURRENT)["next"])
+        self.assertNotIn(NEXT, resolver.values)
+
+    def test_partial_refresh_does_not_merge_a_changed_current_album_or_title_family(self):
+        for official in (True, False):
+            with self.subTest(official=official):
+                album = ALBUM if official else ""
+                rows = [metadata(CURRENT, "合成旧族", season=1, album=album, total_episode=12),
+                        metadata(NEXT, "合成旧族2", season=2, album=album, total_episode=22)]
+                resolver, sdk, _ = self.resolver(rows)
+                resolver.overview(CURRENT)
+                sdk.values[CURRENT]["series_title"] = "合成新族"
+                if official:
+                    sdk.values[CURRENT]["related_album_id"] = "111111111"
+                def partial(method, path, **options):
+                    if method == "GET":
+                        if options["extra_query"]["offset"] != "0":
+                            raise SeasonLookupError("固定新族后页失败")
+                        return {"search_tabs": [{"tab_type": 29, "data": [sdk.values[CURRENT]],
+                                                 "has_more": True, "next_offset": 1}]}
+                    return sdk._api(method, path, **options)
+                sdk.api.side_effect = partial
+
+                refreshed = resolver.overview(CURRENT, refresh=True)
+
+                self.assertEqual([row["series"]["id"] for row in refreshed["seasons"]], [CURRENT])
+                self.assertFalse(refreshed["complete"])
+
+    def test_partial_refresh_keeps_same_title_cast_family_but_not_a_changed_cast(self):
+        for actors in (("甲", "乙"), ("丙", "丁")):
+            with self.subTest(actors=actors):
+                rows = [metadata(CURRENT, "合成演员", total_episode=12),
+                        metadata(NEXT, "合成演员2", total_episode=22)]
+                resolver, sdk, _ = self.resolver(rows)
+                resolver.overview(CURRENT)
+                sdk.values[CURRENT]["celebrities"] = [{"nickname": name} for name in actors]
+                def partial(method, path, **options):
+                    if method == "GET":
+                        if options["extra_query"]["offset"] != "0":
+                            raise SeasonLookupError("固定演员后页失败")
+                        return {"search_tabs": [{"tab_type": 29, "data": [sdk.values[CURRENT]],
+                                                 "has_more": True, "next_offset": 1}]}
+                    return sdk._api(method, path, **options)
+                sdk.api.side_effect = partial
+
+                refreshed = resolver.overview(CURRENT, refresh=True)
+
+                expected = [CURRENT, NEXT] if actors == ("甲", "乙") else [CURRENT]
+                self.assertEqual([row["series"]["id"] for row in refreshed["seasons"]], expected)
+                self.assertFalse(refreshed["complete"])
+
+    def test_repeated_partial_refresh_does_not_extend_missing_members_verification_ttl(self):
+        now = [100.0]
+        rows = [metadata(CURRENT, "合成期限", season=1, album=ALBUM, total_episode=12),
+                metadata(NEXT, "合成期限2", season=2, album=ALBUM, total_episode=22),
+                metadata(THIRD, "合成期限3", season=3, album=ALBUM, total_episode=32)]
+        resolver, sdk, _ = self.resolver(rows, clock=lambda: now[0], ttl=10, empty_ttl=2)
+        resolver.overview(CURRENT)
+        def partial(method, path, **options):
+            if method == "GET":
+                if options["extra_query"]["offset"] != "0":
+                    raise SeasonLookupError("固定期限后页失败")
+                return {"search_tabs": [{"tab_type": 29, "data": [rows[0], rows[2]],
+                                         "has_more": True, "next_offset": 2}]}
+            return sdk._api(method, path, **options)
+        sdk.api.side_effect = partial
+        for instant in (101.0, 103.0, 105.0, 107.0, 109.0):
+            now[0] = instant
+            refreshed = resolver.overview(CURRENT, refresh=True)
+            self.assertEqual([row["season"] for row in refreshed["seasons"]], [1, 2, 3])
+            self.assertFalse(refreshed["complete"])
+        self.assertLessEqual(resolver.values[CURRENT][0], 110.0)
+        now[0] = 110.1
+        self.assertEqual([row["season"] for row in resolver.overview(CURRENT)["seasons"]], [1, 3])
+
+    def test_fresh_negative_metadata_invalidates_an_old_member_even_when_supplement_fails(self):
+        for change in ({"is_multi_season": False}, {"related_album_id": "111111111"},
+                       {"content_type": 2}):
+            with self.subTest(change=change):
+                rows = [metadata(CURRENT, "合成否定", season=1, album=ALBUM, total_episode=12),
+                        metadata(NEXT, "合成否定2", season=2, album=ALBUM, total_episode=22),
+                        metadata(THIRD, "合成否定3", season=3, album=ALBUM, total_episode=32)]
+                resolver, sdk, _ = self.resolver(rows)
+                resolver.overview(CURRENT)
+                def changed(method, path, **options):
+                    if method == "POST" and options["body"]["series_id"] == NEXT:
+                        raise SeasonLookupError("固定否定补读失败")
+                    result = sdk._api(method, path, **options)
+                    if method == "POST" and "," in options["body"]["series_id"]:
+                        result["data"][NEXT]["video_data"].pop("total_episode")
+                        result["data"][NEXT]["video_data"].update(change)
+                        # A separate unavailable candidate makes this refresh partial.
+                        result["data"].pop(THIRD)
+                    return result
+                sdk.api.side_effect = changed
+
+                refreshed = resolver.overview(CURRENT, refresh=True)
+
+                self.assertEqual([row["season"] for row in refreshed["seasons"]], [1, 3])
+                self.assertFalse(refreshed["complete"])
+                self.assertIsNone(resolver.resolve(CURRENT)["next"])
+                self.assertNotIn(NEXT, resolver.values)
+
+    def test_invalid_video_identity_is_not_a_verified_current_or_candidate(self):
+        for changes in ({"series_id": OTHER}, {"series_title": ""}):
+            with self.subTest(changes=changes):
+                rows = [metadata(CURRENT, "合成身份", season=1, album=ALBUM, total_episode=12),
+                        metadata(NEXT, "合成身份2", season=2, album=ALBUM, total_episode=22),
+                        metadata(THIRD, "合成身份3", season=3, album=ALBUM, total_episode=32)]
+                resolver, sdk, _ = self.resolver(rows)
+                def malformed(method, path, **options):
+                    result = sdk._api(method, path, **options)
+                    if method == "POST" and "," in options["body"]["series_id"]:
+                        result["data"][NEXT]["video_data"].update(changes)
+                    return result
+                sdk.api.side_effect = malformed
+                first = resolver.overview(CURRENT)
+                self.assertEqual([row["season"] for row in first["seasons"]], [1, 3])
+                self.assertFalse(first["complete"])
+                self.assertIsNone(resolver.resolve(CURRENT)["next"])
+
+    def test_failed_refresh_keeps_the_previous_successful_cache(self):
+        resolver, sdk, _ = self.resolver([
+            metadata(CURRENT, "合成失败保留", season=1, album=ALBUM, total_episode=12),
+            metadata(NEXT, "合成失败保留2", season=2, album=ALBUM, total_episode=22)])
+        first = resolver.overview(CURRENT)
+        original_entry = deepcopy(resolver.values[CURRENT])
+        sdk.api.side_effect = SeasonLookupError("固定刷新失败")
+        with self.assertRaises(SeasonLookupError):
+            resolver.overview(CURRENT, refresh=True)
+        self.assertEqual(resolver.values[CURRENT], original_entry)
+        count = sdk.api.call_count
+        self.assertEqual(resolver.overview(CURRENT), first)
+        self.assertEqual(sdk.api.call_count, count)
 
     def test_chinese_numeric_and_bracket_markers(self):
         for first, second in (("长相思第一季", "长相思第二季"), ("长相思第1季", "长相思第2季"),

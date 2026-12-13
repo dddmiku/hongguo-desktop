@@ -58,6 +58,7 @@ button,a,input { touch-action:manipulation; }
 .window-buttons button:hover { background:var(--surface); color:var(--text); }
 .window-buttons .window-close:hover { background:#d64863; color:#fff; }
 .content-scroll { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; }
+.content-scroll[hidden] { display:none; }
 .catalog-page,.library-page,.account-page,.settings-page { padding:34px 37px 55px; max-width:1760px; margin:0 auto; }
 .playback-page { padding:27px 35px 40px; max-width:1760px; margin:0 auto; }
 .detail-episodes .episode-grid { max-height:none; }

@@ -8,6 +8,8 @@ ROOT=Path(__file__).resolve().parents[2]
 def functions(file,names,namespace):
     tree=ast.parse(file.read_text(encoding='utf-8'))
     names=set(names)
+    if names & {'_api_once', 'build_url'}:
+        names.update({'identity_snapshot', 'identity_query'})
     if 'get_video_tracks' in names:
         # Preserve actual snapshot/order behavior; only transport and identity
         # are synthetic. Do not replace a new production helper with a no-op.
@@ -30,7 +32,7 @@ class SigningTests(unittest.TestCase):
         self.namespace=functions(ROOT/'service/vendor/hongguo.py',{'sign','_api_once'},{
             'base64':base64,'gzip':gzip,'hashlib':hashlib,'json':json,'time':time,
             'SIGN_SERVERS':['http://127.0.0.1:1'],'_next_sign_server':lambda:'http://127.0.0.1:1',
-            '_sign_session':lambda:self.adapter,'build_url':lambda *args:'https://reading.snssdk.com/fixture',
+            '_sign_session':lambda:self.adapter,'build_url':lambda *args, **kwargs:'https://reading.snssdk.com/fixture',
             'CFG':{'session_headers':{}},'_pool':None,'session_loader':None,'http_request':self.http,
             'SG':types.SimpleNamespace(throttle=Mock(),check_response=Mock()),
             'RiskControlError':type('RiskControlError',(Exception,),{}),'AuthExpiredError':type('AuthExpiredError',(Exception,),{})})
@@ -225,8 +227,10 @@ class PassportSigningTests(unittest.TestCase):
     def test_form_body_is_signed_with_its_actual_digest(self):
         signer=Mock(return_value={});http=Mock(return_value=object())
         namespace=functions(ROOT/'service/vendor/desktop_account.py',{'_call'},{
-            'H':types.SimpleNamespace(build_url=lambda *args:'https://reading.snssdk.com/fixture',sign=signer,http_request=http),
-            'passport_query':lambda:{},'_headers':lambda session:{},'PASSPORT_UA':'synthetic-user-agent',
+            'H':types.SimpleNamespace(build_url=lambda *args, **kwargs:'https://reading.snssdk.com/fixture',sign=signer,http_request=http,
+                                     identity_snapshot=lambda:{}),
+            'passport_query':lambda snapshot=None:{},'_headers':lambda session:{},'PASSPORT_UA':'synthetic-user-agent',
+            'PASSPORT_BODY_FIELDS':set(),
             'hashlib':hashlib,'time':time,'re':re,'os':types.SimpleNamespace(environ={})})
         namespace['_call']('POST','/fixture',form='field=fixture',passport=True)
         sent=http.call_args.kwargs

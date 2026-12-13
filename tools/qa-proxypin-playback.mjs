@@ -1,9 +1,11 @@
 // Run with ProxyPin already configured/recording; this harness never controls it.
 // QA_ELECTRON_EXE may select an unpacked or installed EXE. Otherwise use the source app.
 // QA_PROXY_TRANSITION=enable-after-first waits for an external controller after first decode.
-// No existing profile is read, no media is mocked, and no screenshots/URLs are recorded.
+// Reuse one explicitly owned anonymous QA identity, never a user's profile or a device pool.
+// No media is mocked, and no screenshots/URLs are recorded.
 import {quietElectron as electron} from './quiet-electron.mjs';
 import {execFile} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {lstat,mkdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -11,7 +13,7 @@ import {promisify} from 'node:util';
 
 const root=fileURLToPath(new URL('..',import.meta.url));
 const out=path.join(root,'_work','pc-proxypin','ui-playback');
-const run=path.join(out,'run'),profile=path.join(run,'profile');
+const run=path.join(out,'run'),qaInstall=path.join(root,'_work','live-pc'),profile=path.join(qaInstall,'data');
 const ownerKind='proxypin-playback-qa-v1',owner=path.join(run,'qa-owner.json');
 const executable=process.env.QA_ELECTRON_EXE;
 const transitionMode=process.env.QA_PROXY_TRANSITION||'';
@@ -24,6 +26,8 @@ const safeError=error=>errorNames.has(error?.name)?error.name:'other';
 let instance,page,stage='prepare',version=null,proxyBefore=null,pageErrorCount=0,ownedRun=false;
 let cacheDisabled=false,coldProfileVerified=false;
 let initialFrames=null,switchedFrames=null,freshFrames=null,failureState=null;
+let identityBefore=null,identityPreserved=false,requestEvidence=[];
+let catalogBaseline=null,catalogReturn=null,catalogPagesLoaded=0;
 let transitionReadyWritten=false,transitionAcknowledged=false,proxyAfterTransition=null;
 const proxyEvidence={startFingerprintRecorded:false,endFingerprintRecorded:false,
   unchangedBeforeTransition:null,changedAtAcknowledgement:null,changedAtEnd:null,stableAfterAcknowledgement:null};
@@ -55,6 +59,110 @@ async function ownedRunExists(){
 async function removeOwnedRun(){
   const resolved=await ownedRunExists();
   if(resolved)await rm(resolved,{recursive:true,force:true,maxRetries:3,retryDelay:200});
+}
+
+async function ownedIdentitySnapshot(){
+  const marker=path.join(qaInstall,'owner.json'),device=path.join(profile,'desktop-device.json');
+  const [installInfo,profileInfo,markerInfo,deviceInfo]=await Promise.all(
+    [qaInstall,profile,marker,device].map(file=>lstat(file)));
+  if(!installInfo.isDirectory()||installInfo.isSymbolicLink()||!profileInfo.isDirectory()||profileInfo.isSymbolicLink()||
+     !markerInfo.isFile()||markerInfo.isSymbolicLink()||markerInfo.size>256||
+     !deviceInfo.isFile()||deviceInfo.isSymbolicLink()||deviceInfo.size>65536||
+     path.dirname(await realpath(profile))!==await realpath(qaInstall)||
+     JSON.parse(await readFile(marker,'utf8')).kind!=='hongguo-pc-live-readonly-v1')
+    throw new Error('Durable QA installation ownership check failed');
+  const value=JSON.parse(await readFile(device,'utf8')),state=value.identity_state;
+  if(state?.phase!=='committed'||value.registered!==true||value.source!=='independent'||
+     !Number.isSafeInteger(state.registration_attempts))throw new Error('A committed durable QA identity is required');
+  // The fingerprint stays in memory; reports contain equality and attempt counts only.
+  return {fingerprint:createHash('sha256').update(JSON.stringify(
+    [value.device_id,value.iid,value.cdid,state.seed?.installation_id])).digest('hex'),
+    attempts:state.registration_attempts};
+}
+
+async function installCatalogObserver(){
+  await instance.evaluate(({ipcMain})=>{
+    const original=ipcMain._invokeHandlers.get('api:request');
+    if(typeof original!=='function'||globalThis.__proxyCatalogAudit)throw new Error('Catalog observation could not be installed');
+    const audit=globalThis.__proxyCatalogAudit=[];
+    ipcMain.removeHandler('api:request');
+    ipcMain.handle('api:request',function(...args){
+      const route=args[1],pathname=typeof route==='string'?route.split('?')[0]:'';
+      const kind=['/catalog/home','/catalog/filters','/catalog/browse','/catalog/rank','/catalog/search'].includes(pathname)
+        ?pathname:null;
+      const row=kind?{kind,settled:false,ok:false,itemCount:0,filterGroupCount:0,warning:false,errorKind:null}:null;
+      if(row)audit.push(row);
+      // Do not retain query strings, headers, response bodies or exception text.
+      const result=Reflect.apply(original,this,args);
+      if(row)Promise.resolve(result).then(value=>Object.assign(row,{settled:true,ok:true,
+        itemCount:Array.isArray(value?.items)?value.items.length:0,
+        filterGroupCount:Array.isArray(value?.filters?.groups)?value.filters.groups.length:0,warning:!!value?.warning}),
+      error=>Object.assign(row,{settled:true,errorKind:/IDENTITY_NOT_COMMITTED|设备.*(?:初始化|准备)/.test(String(error?.message||''))
+        ?'identity-pending':/timeout|超时/i.test(String(error?.message||''))?'timeout':'content-failure'}));
+      return result;
+    });
+  });
+}
+
+async function clearOwnedAnonymousData(){
+  const heading=page.locator('.player-heading');
+  if(await heading.count()){
+    await heading.getByRole('button',{name:'返回',exact:true}).click();
+    await page.locator('.playback-page').waitFor({state:'detached',timeout:15000});
+  }
+  return page.evaluate(async()=>{
+    if((await window.hongguo.request('/account/session')).loggedIn!==false)return false;
+    // Closing the real player flushes progress and releases its media sessions.
+    const deadline=Date.now()+10000;
+    while(Date.now()<deadline){
+      await new Promise(resolve=>setTimeout(resolve,500));
+      const library=await window.hongguo.getLibrary();
+      if(library.favorites.length)return false; // Never perform a cloud favorite write in this harness.
+      for(const item of library.history)await window.hongguo.removeHistory(item.series.id);
+      const cache=await window.hongguo.request('/media/cache/clear',{method:'POST'});
+      if((await window.hongguo.getLibrary()).history.length===0&&cache.active===0&&cache.entries===0)return true;
+    }
+    return false;
+  });
+}
+
+async function captureCatalogBaseline(){
+  const state=await page.evaluate(async()=>{
+    const node=document.querySelector('.catalog-browse'),scroll=node?.closest('.content-scroll');
+    if(!node||!scroll)throw new Error('Catalog baseline is absent');
+    scroll.scrollTop=Math.min(450,scroll.scrollHeight-scroll.clientHeight);
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    const ids=Array.from(node.querySelectorAll('.series-card'),card=>card.dataset.seriesId);
+    const filters=Array.from(node.querySelectorAll('[aria-pressed=true],[aria-selected=true]'),button=>button.textContent);
+    globalThis.__proxyCatalogBaseline={node,scroll,ids,filters,top:scroll.scrollTop};
+    return{itemsCount:ids.length,scrollBefore:scroll.scrollTop,unique:ids.length===new Set(ids).size};
+  });
+  const requestsBefore=await instance.evaluate(()=>globalThis.__proxyCatalogAudit.filter(
+    row=>['/catalog/browse','/catalog/filters'].includes(row.kind)).length);
+  catalogBaseline={...state,requestsBefore};
+  check('real paginated catalog is unique and scrolled',state.unique&&state.itemsCount>0&&state.scrollBefore>0,
+    {itemsCount:state.itemsCount,catalogPagesLoaded,scrollBefore:state.scrollBefore});
+}
+
+async function verifyCatalogReturn(){
+  await page.locator('.player-heading').getByRole('button',{name:'返回',exact:true}).click();
+  await page.locator('.playback-page').waitFor({state:'detached',timeout:15000});
+  await page.locator('.catalog-browse').waitFor({state:'visible'});
+  catalogReturn=await page.evaluate(async()=>{
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    const before=globalThis.__proxyCatalogBaseline,node=document.querySelector('.catalog-browse');
+    const ids=Array.from(node.querySelectorAll('.series-card'),card=>card.dataset.seriesId);
+    const filters=Array.from(node.querySelectorAll('[aria-pressed=true],[aria-selected=true]'),button=>button.textContent);
+    return{sameComponent:node===before.node,sameItems:JSON.stringify(ids)===JSON.stringify(before.ids),
+      sameFilters:JSON.stringify(filters)===JSON.stringify(before.filters),itemsCount:ids.length,
+      scrollAfter:before.scroll.scrollTop,scrollPreserved:Math.abs(before.scroll.scrollTop-before.top)<=1};
+  });
+  const requestsAfter=await instance.evaluate(()=>globalThis.__proxyCatalogAudit.filter(
+    row=>['/catalog/browse','/catalog/filters'].includes(row.kind)).length);
+  catalogReturn.requestsAfter=requestsAfter;
+  catalogReturn.noReload=requestsAfter===catalogBaseline.requestsBefore;
+  check('exit playback retains real paginated catalog without reloading',catalogReturn.sameComponent&&
+    catalogReturn.sameItems&&catalogReturn.sameFilters&&catalogReturn.scrollPreserved&&catalogReturn.noReload,catalogReturn);
 }
 
 // Read-only fingerprint: no proxy addresses, bypass entries or PAC contents leave PowerShell.
@@ -280,8 +388,8 @@ try{
   // A live/leftover run is preserved: the caller must resolve it before rerunning.
   // This avoids deleting data belonging to another concurrent QA process.
   if(await ownedRunExists())throw new Error('An owned QA run already exists');
+  identityBefore=await ownedIdentitySnapshot();
   await mkdir(run);ownedRun=true;await writeFile(owner,JSON.stringify({kind:ownerKind}));
-  await mkdir(profile);
   if(controlledTransition)await prepareTransitionMarkers();
   proxyBefore=await proxyFingerprint();
   proxyEvidence.startFingerprintRecorded=proxyBefore!==null;
@@ -313,6 +421,9 @@ try{
     muted:webContents.getAllWebContents().every(contents=>contents.isAudioMuted())}));
   version=/^\d+\.\d+\.\d+(?:[-.][A-Za-z0-9]+)*$/.test(native.version)?native.version:null;
   check('isolated hidden silent instance',path.resolve(native.profile)===path.resolve(profile)&&native.hidden&&native.muted);
+  check('one committed QA identity reused',identityBefore.attempts===1,{registrationAttempts:identityBefore.attempts});
+  await installCatalogObserver();
+  check('owned anonymous media and history are cold',await clearOwnedAnonymousData());
   const before=await page.evaluate(async()=>{
     const [health,session,library,cache]=await Promise.all([window.hongguo.request('/health'),
       window.hongguo.request('/account/session'),window.hongguo.getLibrary(),window.hongguo.request('/media/cache')]);
@@ -329,6 +440,21 @@ try{
   stage='catalog';
   await page.getByRole('navigation',{name:'主导航'}).getByRole('button',{name:'探索片库',exact:true}).click();
   await page.locator('.catalog-browse .series-card .series-poster-button').first().waitFor({timeout:120000});
+  // Restored disk items appear before the live first page has settled. Do not
+  // mistake that legitimate in-flight refresh for a reload on player exit.
+  await page.waitForFunction(()=>document.querySelector('.catalog-browse .refresh-button')?.disabled===false,
+    undefined,{timeout:120000});
+  catalogPagesLoaded=1;
+  for(let continuation=0;continuation<2;continuation++){
+    const more=page.locator('.catalog-browse').getByRole('button',{name:'加载更多故事',exact:true});
+    if(!await more.count())break;
+    const count=await page.locator('.catalog-browse .series-card').count();
+    await more.click();
+    await page.waitForFunction(previous=>document.querySelectorAll('.catalog-browse .series-card').length>previous||
+      !document.querySelector('.catalog-browse .load-more')||!!document.querySelector('.catalog-browse .catalog-warning'),count,
+      {timeout:120000});
+    catalogPagesLoaded++;
+  }
   const catalogCount=await page.locator('.catalog-browse .series-card').count();
   check('live catalog is available without search',catalogCount>0);
   let target=null,candidatesExamined=0;
@@ -344,6 +470,7 @@ try{
       const indices=await episodeButtons.evaluateAll(buttons=>buttons.slice(0,2).map(button=>Number(button.textContent.trim())));
       if(/^\d+$/.test(series||'')&&indices.every(value=>Number.isSafeInteger(value)&&value>0)&&indices[1]>indices[0]){
         target={series,episode:indices[0],next:indices[1]};
+        await captureCatalogBaseline();
         stage='first-playback';await episodeButtons.first().click();break;
       }
     }
@@ -363,6 +490,7 @@ try{
   check('no renderer exceptions',pageErrorCount===0,{pageErrorCount});
   const after=await page.evaluate(async()=>({anonymous:(await window.hongguo.request('/account/session')).loggedIn===false}));
   check('instance remains anonymous',after.anonymous);
+  stage='catalog-return';await verifyCatalogReturn();
 }catch(error){
   checks.push({name:'playback QA interrupted',ok:false,stage,errorType:safeError(error)});
   console.log(JSON.stringify(checks.at(-1)));process.exitCode=1;
@@ -373,8 +501,19 @@ try{
       startupCover:!!document.querySelector('.player-startup-cover,.playback-placeholder'),
       buffering:!!document.querySelector('.player-status,.player-recovery-status'),videoPresent:!!video,
       decodedDimensions:!!video&&video.videoWidth>0&&video.videoHeight>0,
-      paused:video?.paused??null,documentVisible:!document.hidden};
+      paused:video?.paused??null,documentVisible:!document.hidden,
+      browsePresent:!!document.querySelector('.catalog-browse'),
+      browseCards:document.querySelectorAll('.catalog-browse .series-card').length,
+      browseSkeletons:document.querySelectorAll('.catalog-browse .card-skeleton').length,
+      browseFailure:!!document.querySelector('.catalog-browse .error-state'),
+      browseEmpty:!!document.querySelector('.catalog-browse .empty-state'),
+      filterGroups:document.querySelectorAll('.catalog-browse .category-row').length};
   }).catch(()=>null);
+  if(instance)requestEvidence=await instance.evaluate(()=>globalThis.__proxyCatalogAudit||[]).catch(()=>[]);
+  if(page&&ownedRun){
+    const cleared=await clearOwnedAnonymousData().catch(()=>false);
+    checks.push({name:'owned anonymous media and history cleared',ok:cleared});if(!cleared)process.exitCode=1;
+  }
   let closed=!instance;
   if(instance){
     await instance.evaluate(({app})=>app.quit()).catch(()=>{});
@@ -400,8 +539,14 @@ try{
   }catch(error){checks.push({name:'proxy preservation check',ok:false,errorType:safeError(error)});process.exitCode=1;}
   let removed=!ownedRun;
   if(ownedRun&&closed){try{await removeOwnedRun();removed=true;}catch{}}
-  checks.push({name:'anonymous profile media and history removed',ok:removed});
+  checks.push({name:'owned transient directory removed',ok:removed});
   if(!removed)process.exitCode=1;
+  if(identityBefore){
+    const after=await ownedIdentitySnapshot().catch(()=>null);
+    identityPreserved=!!after&&after.fingerprint===identityBefore.fingerprint&&after.attempts===identityBefore.attempts;
+    checks.push({name:'durable QA identity retained without re-registration',ok:identityPreserved});
+    if(!identityPreserved)process.exitCode=1;
+  }
   if(controlledTransition&&ownedRun){
     try{
       await prepareTransitionMarkers();
@@ -416,6 +561,7 @@ try{
     futureEpisodeMayBePrefetched:true,newUpstreamAfterTransitionVerified:false,
     freshMediaEvidence,newUncachedMediaSessionAfterTransitionVerified:!!freshMediaEvidence?.firstUncreatedEpisodeAfterTransitionDecoded,
     manualPlaybackRetries:0,syntheticSeeks:0,proxyControlActions:0,captureControlActions:0,
-    screenshots:false,traces:false,checks,resources,pageErrorCount,initialFrames,switchedFrames,freshFrames,failureState},null,2));
+    screenshots:false,traces:false,identityPreserved,requestEvidence,checks,resources,pageErrorCount,
+    catalogPagesLoaded,catalogBaseline,catalogReturn,initialFrames,switchedFrames,freshFrames,failureState},null,2));
   console.log(JSON.stringify({completed:!process.exitCode,report:'_work/pc-proxypin/ui-playback/result.json'}));
 }

@@ -1,4 +1,5 @@
 import type { Series } from '../shared/contracts';
+import { uniqueCatalogItems } from './catalog-pagination';
 
 export interface CatalogFilterOption { id: string; name: string; }
 export interface CatalogFilterGroup { type: string; name?: string; items: CatalogFilterOption[]; }
@@ -11,6 +12,12 @@ const MAX_MEMORY_ITEMS = 1000, MAX_DISK_ITEMS = 160;
 let loaded = false;
 const persistable = (key: string) => !key.includes('mode=recommend') && !key.startsWith('/catalog/search');
 
+/** A transient or partial response cannot invalidate a previously successful search. */
+export function isConfirmedEmptySearch(data: CatalogResult) {
+  return Array.isArray(data.items) && data.items.length === 0 &&
+    !data.warning && !data.cached && !data.updating && !data.stale && !data.hasMore && !data.cursor;
+}
+
 function series(value: Series): Series | null {
   if (!value || !/^\d+$/.test(String(value.id))) return null;
   const text = (value: unknown, max = 300) => typeof value === 'string' ? value.slice(0, max) : '';
@@ -21,7 +28,7 @@ function clean(data: CatalogResult, continuation = true): CatalogResult {
   const options = (rows: unknown) => Array.isArray(rows) ? rows.slice(0, 160).filter(row => row && typeof row.id === 'string' && typeof row.name === 'string').map(row => ({ id: row.id.slice(0, 80), name: row.name.slice(0, 80) })) : [];
   const groups = (rows: CatalogFilterGroup[] = []) => rows.slice(0, 20).filter(f => typeof f.type === 'string').map(f => ({ type: f.type.slice(0, 80), name: typeof f.name === 'string' ? f.name.slice(0, 80) : undefined, items: options(f.items) }));
   const filters: CatalogFilters | undefined = data.filters ? Array.isArray(data.filters) ? groups(data.filters) : { themeOptions: options(data.filters.themeOptions), themes: Array.isArray(data.filters.themes) ? data.filters.themes.filter(s => typeof s === 'string').slice(0, 80).map(s => s.slice(0, 80)) : [], groups: groups(data.filters.groups) } : undefined;
-  return { items: (data.items || []).map(series).filter((item): item is Series => !!item),
+  return { items: uniqueCatalogItems((data.items || []).map(series).filter((item): item is Series => !!item)),
     // Pagination tokens are server-bound and expire; a restored prefix must not
     // pretend to own them. An in-memory page keeps its live continuation.
     ...(continuation ? { hasMore: !!data.hasMore, cursor: typeof data.cursor === 'string' ? data.cursor.slice(0, 1024) : '' } : { hasMore: false, cursor: '' }),
@@ -46,7 +53,14 @@ export function readCatalog(key: string): CatalogResult | null {
   return structuredClone({ ...entry.data, cached: true, updatedAt: entry.data.updatedAt || entry.at / 1000 });
 }
 export function writeCatalog(key: string, data: CatalogResult) {
-  load(); if (!Array.isArray(data.items) || !data.items.length && !data.filters) return;
+  load();
+  if (!Array.isArray(data.items)) return;
+  if (!data.items.length && key.startsWith('/catalog/search?')) {
+    // Searches live only in memory, scoped by the full query and account key.
+    if (isConfirmedEmptySearch(data)) memory.delete(key);
+    return;
+  }
+  if (!data.items.length && !data.filters) return;
   // A cursor belongs to the entire loaded prefix. Never cache a truncated
   // prefix with a later cursor: restoring it would permanently skip results.
   if (data.items.length > MAX_MEMORY_ITEMS) memory.delete(key);

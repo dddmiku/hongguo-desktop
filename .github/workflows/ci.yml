@@ -70,9 +70,21 @@ jobs:
         run: python tools/bootstrap-runtime.py --check
       - name: Build Windows installer
         run: npm run package
+      - name: Verify packaged runtime and select the exact installer
+        id: installer
+        shell: python {0}
+        run: |
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('tools').resolve()))
+          import publish
+          installer = publish.verified_ci_installer()
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('path=' + installer.relative_to(publish.ROOT).as_posix(), file=output)
       - uses: actions/upload-artifact@v4
         with:
           name: hongguo-windows-x64-installer
-          path: release/hongguo-*-setup.exe
+          path: ${{ steps.installer.outputs.path }}
           if-no-files-found: error
           retention-days: 14

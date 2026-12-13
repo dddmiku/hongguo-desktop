@@ -23,6 +23,8 @@ class GitHub:
         self.hidden_draft = False
         self.main_sha = "b" * 40
         self.tag_sha = "a" * 40
+        self.tag_type = "commit"
+        self.tag_target = None
 
     def request(self, method, url, secret=None, data=None, raw=None, content_type=None):
         self.calls.append((method, url, copy.deepcopy(data)))
@@ -38,7 +40,9 @@ class GitHub:
         if method == "GET" and url.endswith("/branches/main"):
             return 200, {"commit": {"sha": self.main_sha}}
         if method == "GET" and "/git/ref/tags/" in url:
-            return 200, {"object": {"sha": self.tag_sha, "type": "commit"}}
+            return 200, {"object": {"sha": self.tag_sha, "type": self.tag_type}}
+        if method == "GET" and "/git/tags/" in url:
+            return 200, {"object": {"sha": self.tag_target, "type": "commit"}}
         if method == "PATCH" and "/git/refs/tags/" in url:
             self.tag_sha = data["sha"]
             return 200, {"object": {"sha": self.tag_sha, "type": "commit"}}
@@ -99,6 +103,181 @@ class PublishTests(unittest.TestCase):
         with patch.object(P, "request", side_effect=github.request):
             return P.make_release(P.REPO, [self.asset], "new notes", "fixture", version="1.1.0")
 
+    def candidate(self, asset=None):
+        asset = asset or self.asset
+        return {"installer": asset, "sha256": hashlib.sha256(asset.read_bytes()).hexdigest(),
+                "source_commit": "a" * 40}
+
+    def local_release(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs/release-notes.md").write_text("红果桌面 1.1.0 · 测试\n", encoding="utf-8")
+        (self.root / "runtime-manifest.json").write_text(json.dumps({"version": "1.0.0"}), encoding="utf-8")
+        old = self.root / "release" / self.asset.name
+        old.parent.mkdir()
+        old.write_bytes(b"old build")
+        return old
+
+    def archive_fixture(self, identity=b'{"registered":false}', missing=()):
+        def archive(operation, kind, path, *members, stdout=None):
+            if kind == "nsis":
+                self.assertEqual(path, self.asset)
+                if operation == "x":
+                    stdout.write(b"inner")
+                    return None
+                return b"Path = $PLUGINSDIR\\app-64.7z\r\nSize = 5\r\n\r\n"
+            self.assertEqual(kind, "7z")
+            self.assertEqual(path.read_bytes(), b"inner")
+            if operation == "x":
+                self.assertEqual(members, (P.BUNDLED_DEVICE,))
+                return identity
+            return b"".join(
+                ("Path = %s\r\nSize = %d\r\n\r\n" % (name, len(identity) if name == P.BUNDLED_DEVICE else 1)).encode()
+                for name in members if name not in missing)
+        return patch.object(P, "_archive", side_effect=archive)
+
+    def test_installer_gate_reads_nested_payload_and_cleans_staging(self):
+        with patch.object(P, "ROOT", self.root), self.archive_fixture() as archive:
+            P.verify_installer(self.asset)
+            self.assertEqual(archive.call_count, 4)
+            self.assertFalse(any((self.root / "_work").iterdir()))
+
+    def test_gate_refuses_shared_or_invalid_bundled_identity_before_credentials(self):
+        self.local_release()
+        for identity in (b'{"registered":true}', b'{"registered":false,"iid":null}', b'[]', b'{',
+                         b'{"registered":false,"source":{"install_id":null}}',
+                         b'{"registered":true,"registered":false}',
+                         b'{"registered":false,"source":"unreviewed data"}',
+                         b'{"registered":false,"source":"old","source":"per-install-registration-required"}'):
+            with self.subTest(identity=identity), patch.object(P, "ROOT", self.root), \
+                 patch.object(P, "VERSION", "1.1.0"), self.archive_fixture(identity), \
+                 patch.object(P, "token") as credentials, patch.object(P, "request") as request, \
+                 self.assertRaisesRegex(RuntimeError, "设备配置"):
+                P.publish(**self.candidate())
+            credentials.assert_not_called()
+            request.assert_not_called()
+            self.assertFalse(any((self.root / "_work").iterdir()))
+
+    def test_gate_accepts_explicit_empty_configuration(self):
+        with patch.object(P, "ROOT", self.root), self.archive_fixture(
+                b'{"registered":false,"source":"per-install-registration-required"}'):
+            P.verify_installer(self.asset)
+
+    def test_gate_rechecks_approved_bytes_after_archive_inspection(self):
+        self.local_release()
+        expected = self.candidate()
+
+        def replace_installer(path):
+            path.write_bytes(b"x" * path.stat().st_size)
+
+        with patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), \
+             patch.object(P, "token") as credentials, patch.object(P, "request") as request, \
+             patch.object(P, "verify_installer", side_effect=replace_installer), \
+             patch.object(P.subprocess, "check_output", side_effect=[b"", "main", "a" * 40]), \
+             patch.object(P, "make_release") as make, self.assertRaisesRegex(RuntimeError, "摘要与验收记录不符"):
+            P.publish(**expected)
+        credentials.assert_not_called()
+        request.assert_not_called()
+        make.assert_not_called()
+        self.assertFalse((self.root / "latest.json").exists())
+
+    def test_gate_refuses_each_missing_runtime_even_with_complete_unpacked_directory(self):
+        self.local_release()
+        for name in P.REQUIRED_RESOURCES:
+            sibling = self.root / "win-unpacked" / name
+            sibling.parent.mkdir(parents=True, exist_ok=True)
+            sibling.write_bytes(b"present outside of the installer")
+        for name in P.REQUIRED_RESOURCES:
+            with self.subTest(name=name), patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), \
+                 self.archive_fixture(missing=[name]), patch.object(P, "token") as credentials, \
+                 patch.object(P, "request") as request, self.assertRaisesRegex(RuntimeError, "运行时"):
+                P.push_source(**self.candidate())
+            credentials.assert_not_called()
+            request.assert_not_called()
+            self.assertFalse(any((self.root / "_work").iterdir()))
+
+    def test_release_never_falls_back_to_same_version_installer(self):
+        old = self.local_release()
+        with patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), \
+             patch.object(P, "make_release") as make, patch.object(P.subprocess, "check_output") as git:
+            with self.assertRaisesRegex(RuntimeError, "--installer"):
+                P.publish("fixture")
+            for changes in ({"installer": old}, {"installer": self.root / "missing" / old.name},
+                            {"installer": self.root / "hongguo-1.0.0-setup.exe"}, {"sha256": ""},
+                            {"source_commit": "main"}):
+                with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                    P.publish("fixture", **{**self.candidate(), **changes})
+        git.assert_not_called()
+        make.assert_not_called()
+        self.assertFalse((old.parent / "latest.json").exists())
+
+    def test_cli_rejects_dirty_wrong_branch_or_wrong_head_before_credentials_and_writes(self):
+        self.local_release()
+        with patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), self.archive_fixture(), \
+             patch.object(P, "token") as credentials, patch.object(P, "request") as request, \
+             patch.object(P.subprocess, "run") as run, patch.object(P.subprocess, "check_output") as git:
+            for action in ("push", "release"):
+                for replies in ([b"?? unknown\n"], [b" M file\n"], [b"M  file\n"],
+                                [b"", "feature"], [b"", "main", "b" * 40]):
+                    git.side_effect = replies
+                    with self.subTest(action=action, replies=replies), self.assertRaises(RuntimeError):
+                        P.main([action, "--installer", str(self.asset), "--sha256", self.candidate()["sha256"],
+                                "--source-commit", "a" * 40])
+                    self.assertIn("--untracked-files=all", git.call_args_list[0].args[0])
+                    git.reset_mock()
+        credentials.assert_not_called()
+        request.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse((self.root / "latest.json").exists())
+
+    def test_check_is_offline_and_push_only_sends_verified_commit(self):
+        self.local_release()
+        with patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), self.archive_fixture(), \
+             patch.object(P, "token") as credentials, patch.object(P, "request") as request, \
+             patch.object(P, "git_auth_env"), patch.object(P, "proxy", return_value=None), \
+             patch.object(P.subprocess, "run") as run, patch.object(P.subprocess, "check_output") as git:
+            git.side_effect = [b"", "main", "a" * 40] * 2
+            P.main(["check", "--installer", str(self.asset), "--sha256", self.candidate()["sha256"],
+                    "--source-commit", "a" * 40])
+            credentials.assert_not_called()
+            request.assert_not_called()
+            run.assert_not_called()
+            P.push_source("fixture", **self.candidate())
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertIn("push", args)
+            self.assertIn("a" * 40 + ":refs/heads/main", args)
+            self.assertFalse({"init", "add", "commit", "--force"}.intersection(args))
+        self.assertFalse((self.root / "latest.json").exists())
+
+    def test_wrong_installer_digest_cannot_reach_credentials_or_push(self):
+        old = self.local_release()
+        with patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), \
+             patch.object(P, "token") as credentials, patch.object(P, "request") as request, \
+             patch.object(P.subprocess, "run") as run, patch.object(P.subprocess, "check_output") as git:
+            for action in ("check", "push", "release"):
+                with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, "摘要与验收记录不符"):
+                    P.main([action, "--installer", str(old), "--sha256", self.candidate()["sha256"],
+                            "--source-commit", "a" * 40])
+        git.assert_not_called()
+        run.assert_not_called()
+        credentials.assert_not_called()
+        request.assert_not_called()
+
+    def test_installer_replaced_during_upload_does_not_reach_network(self):
+        github = GitHub(self.release())
+        approved = self.candidate()["sha256"]
+
+        def replace_during_lookup(*args, **kwargs):
+            self.asset.write_bytes(b"x" * self.asset.stat().st_size)
+            return github.request(*args, **kwargs)
+
+        with patch.object(P, "request", side_effect=replace_during_lookup), \
+             self.assertRaisesRegex(RuntimeError, "预检后发布资产已变化"):
+            P.make_release(P.REPO, [self.asset], "notes", "fixture", version="1.1.0",
+                           expected_digests={self.asset.name: approved})
+        self.assertTrue(all(method == "GET" for method, _, _ in github.calls))
+        self.assertTrue(github.release["draft"])
+
     def test_transient_read_connection_failure_is_retried(self):
         response = MagicMock(); response.__enter__.return_value = response
         response.status = 200; response.read.return_value = b'{"ok":true}'
@@ -148,7 +327,7 @@ class PublishTests(unittest.TestCase):
         with patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), \
              patch.object(P, "make_release") as make:
             with self.assertRaisesRegex(RuntimeError, "摘要与清单不符"):
-                P.publish("fixture")
+                P.publish("fixture", **self.candidate(release_dir / self.asset.name))
         make.assert_not_called()
 
     def test_new_release_is_verified_before_publication(self):
@@ -178,8 +357,32 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(github.tag_sha, github.main_sha)
         self.assertEqual(github.release["target_commitish"], github.main_sha)
 
-    def test_unpushed_source_cannot_publish_draft(self):
+    def test_correct_annotated_draft_tag_is_preserved(self):
         github = GitHub(self.release(assets=[self.remote_asset()]))
+        github.tag_type = "tag"
+        github.tag_sha = "c" * 40
+        github.tag_target = github.main_sha
+        with patch.object(P, "request", side_effect=github.request):
+            P.make_release(P.REPO, [self.asset], "notes", "fixture", version="1.1.0",
+                           source_commit=github.main_sha)
+        self.assertEqual(github.tag_sha, "c" * 40)
+        self.assertFalse(any(method == "PATCH" and "/git/refs/tags/" in url
+                             for method, url, _ in github.calls))
+        self.assertFalse(github.release["draft"])
+
+    def test_wrong_annotated_draft_tag_is_not_rewritten(self):
+        github = GitHub(self.release(assets=[self.remote_asset()]))
+        github.tag_type = "tag"
+        github.tag_sha = "c" * 40
+        github.tag_target = "d" * 40
+        with patch.object(P, "request", side_effect=github.request), self.assertRaises(RuntimeError):
+            P.make_release(P.REPO, [self.asset], "notes", "fixture", version="1.1.0",
+                           source_commit=github.main_sha)
+        self.assertTrue(github.release["draft"])
+        self.assertFalse(any(method == "PATCH" for method, _, _ in github.calls))
+
+    def test_unpushed_source_cannot_publish_draft(self):
+        github = GitHub(self.release(assets=[self.remote_asset(False)]))
         with patch.object(P, "request", side_effect=github.request), self.assertRaisesRegex(RuntimeError, "尚未推送"):
             P.make_release(P.REPO, [self.asset], "notes", "fixture", version="1.1.0", source_commit="c" * 40)
         self.assertTrue(github.release["draft"])
@@ -192,6 +395,63 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(len([asset for asset in github.release["assets"] if asset["name"] == self.asset.name]), 1)
         self.assertIn(other, github.release["assets"])
         self.assertTrue(any(method == "DELETE" and url.endswith("/11") for method, url, _ in github.calls))
+
+    def test_stale_draft_deliverables_block_before_upload_or_replacement(self):
+        for name in ("old.EXE", "old.APK", "old.msi", "other.zip", "build.TAR.GZ", "old.7z",
+                     "old.exe.blockmap", "latest-old.json", "latest.yml", "updates.YAML",
+                     "SHA256SUMS.txt", "legacy-SHA256SUMS.txt", "old.exe.sha512", "checksums.txt"):
+            with self.subTest(name=name):
+                draft = self.release(assets=[self.remote_asset(False), {"id": 12, "name": name}])
+                github = GitHub(draft)
+                with self.assertRaisesRegex(RuntimeError, "额外"):
+                    self.run_release(github)
+                self.assertEqual(github.release, draft)
+                self.assertTrue(all(method == "GET" for method, _, _ in github.calls))
+
+    def test_stale_draft_deliverable_added_after_upload_blocks_publication(self):
+        github = GitHub(self.release())
+
+        def respond(method, url, *args, **kwargs):
+            result = github.request(method, url, *args, **kwargs)
+            if method == "POST" and "?name=" in url:
+                github.release["assets"].append({"name": "legacy-latest.json"})
+            return result
+
+        with patch.object(P, "request", side_effect=respond), self.assertRaisesRegex(RuntimeError, "额外"):
+            P.make_release(P.REPO, [self.asset], "notes", "fixture", version="1.1.0")
+        self.assertTrue(github.release["draft"])
+        self.assertFalse(any(method in ("DELETE", "PATCH") for method, _, _ in github.calls))
+
+    def test_ci_verifies_only_exact_current_installer_before_selecting_it(self):
+        release = self.root / "release"
+        release.mkdir()
+        (release / "hongguo-1.0.0-setup.exe").write_bytes(b"old installer")
+        installer = release / self.asset.name
+        with patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), \
+             patch.object(P, "verify_installer") as verify:
+            with self.assertRaisesRegex(RuntimeError, "安装包"):
+                P.verified_ci_installer()
+            verify.assert_not_called()
+            installer.write_bytes(b"current installer")
+            verify.side_effect = RuntimeError("缺件")
+            with self.assertRaisesRegex(RuntimeError, "缺件"):
+                P.verified_ci_installer()
+            verify.assert_called_once_with(installer)
+            verify.reset_mock()
+            verify.side_effect = None
+            self.assertEqual(P.verified_ci_installer(), installer)
+            verify.assert_called_once_with(installer)
+
+    def test_packaged_runtime_requires_every_domestic_dependency_and_provenance(self):
+        names = (r"resources\runtime\sign\domestic-sign.jar",
+                 r"resources\runtime\capture\domestic\libmetasec_ml.so",
+                 r"resources\runtime\capture\domestic\libc++_shared.so",
+                 r"resources\runtime\capture\domestic\sdk-metadata.bin",
+                 r"resources\runtime\licenses\registration-encoder.json")
+        for name in names:
+            with self.subTest(resource=name), patch.object(P, "ROOT", self.root), \
+                 self.archive_fixture(missing=(name,)), self.assertRaisesRegex(RuntimeError, "必需运行时"):
+                P.verify_installer(self.asset)
 
     def test_public_version_is_never_modified(self):
         github = GitHub(self.release(draft=False, assets=[self.remote_asset(False)]))
@@ -252,7 +512,7 @@ class PublishTests(unittest.TestCase):
     def test_pc_release_is_independent_of_retired_repository_and_tv(self):
         release_dir = self.root / "release"
         release_dir.mkdir()
-        (release_dir / "hongguo-1.1.0-setup.exe").write_bytes(self.asset.read_bytes())
+        (release_dir / self.asset.name).write_bytes(b"old build")
         (self.root / "docs").mkdir()
         current_notes = "红果桌面 1.1.0 · 2026-11-18 · 评论加载修复\n\n- 修复当前版本评论加载。\n\n下载 hongguo-1.1.0-setup.exe 覆盖安装。"
         old_notes = "红果桌面 1.0.0 · 2026-11-16 · 播放优化\n\n- 旧版本播放调整。\n\n下载 hongguo-1.0.0-setup.exe 覆盖安装。"
@@ -262,8 +522,13 @@ class PublishTests(unittest.TestCase):
         previous = {"version": "1.9.10", "platforms": {"android-tv": tv, "windows-x86_64": {"version": "1.9.10"}}}
         old = copy.deepcopy(previous)
         with patch.object(P, "ROOT", self.root), patch.object(P, "VERSION", "1.1.0"), patch.object(P, "legacy_feed", return_value=previous), patch.object(P, "make_release") as make:
-            with patch.object(P.subprocess,"check_output",side_effect=[b"", "a"*40]):P.publish("fixture")
-        feed = json.loads((release_dir / "latest.json").read_text(encoding="utf-8"))
+            with patch.object(P.subprocess, "check_output", side_effect=[b"", "main", "a" * 40]), self.archive_fixture():
+                P.publish("fixture", **self.candidate())
+        feed = json.loads((self.root / "latest.json").read_text(encoding="utf-8"))
+        self.assertFalse((release_dir / "latest.json").exists())
+        self.assertEqual(make.call_args.args[1][0], self.asset)
+        self.assertEqual(feed["sha256"], self.candidate()["sha256"])
+        self.assertEqual(make.call_args.kwargs["source_commit"], self.candidate()["source_commit"])
         self.assertEqual(set(feed["platforms"]),{"windows-x86_64"})
         self.assertEqual(feed["version"], "1.1.0")
         self.assertEqual(feed["notes"].strip(), current_notes)

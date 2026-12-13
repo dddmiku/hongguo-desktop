@@ -162,7 +162,8 @@ def _needs_identity_detail(current, candidate):
 
 def _metadata(sid, raw, *, from_batch=False):
     """Whitelist structural identity fields from the raw mobile response."""
-    if not isinstance(raw, dict) or not raw:
+    if (not isinstance(raw, dict) or not raw or not str(raw.get("series_title") or raw.get("title") or "").strip()
+            or raw.get("series_id") not in (None, "") and str(raw["series_id"]) != sid):
         raise SeasonLookupError("剧集季信息暂时不可用")
     episodes = [row for name in ("video_list", "video_list_unique")
                 for row in (raw[name] if isinstance(raw.get(name), list) else []) if isinstance(row, dict)]
@@ -200,9 +201,9 @@ def _metadata(sid, raw, *, from_batch=False):
 class SeasonResolver:
     """Read-only overview and next-season discovery share one candidate snapshot.
 
-    Found results live for ten minutes, empty/ambiguous results for two minutes.
-    Exceptions propagate through the injected provider read boundary and are
-    never cached. A refresh explicitly bypasses successful cached resolutions.
+    Found results live for ten minutes, partial/empty results for two minutes.
+    Mandatory-read failures propagate without replacing successful snapshots.
+    Refresh callers bypass cached results and join any lookup already in flight.
     """
     def __init__(self, sdk, detail, read, *, capacity=128, ttl=600, empty_ttl=120, clock=time.monotonic,
                  search_fallback=None):
@@ -213,12 +214,15 @@ class SeasonResolver:
         self.empty_ttl = max(1, min(self.ttl, float(empty_ttl)))
         self.clock = clock
         self.values = OrderedDict()
-        self.running = set()
+        self.running = {}
+        self._sequence = 0
         self.condition = threading.Condition()
 
     def clear(self):
         with self.condition:
             self.values.clear()
+            for flight in self.running.values():
+                flight["superseded"] = True
 
     def resolve(self, series_id, *, refresh=False):
         return self._lookup(series_id, "resolve", "查找下一季", self._resolve, refresh)
@@ -231,10 +235,22 @@ class SeasonResolver:
         if not _ID.fullmatch(sid):
             raise ValueError("剧集标识不正确")
         with self.condition:
+            joined = None
             while sid in self.running:
-                self.condition.wait(timeout=30)
+                joined = self.running[sid]
+                while not joined["done"]:
+                    self.condition.wait(timeout=30)
+                if joined.get("error") is not None:
+                    raise joined["error"]
+                if operation in joined["bundle"]["results"]:
+                    return deepcopy(joined["bundle"]["results"][operation])
             entry = self.values.get(sid)
-            if not refresh and entry and entry[0] > self.clock():
+            if joined is not None:
+                # Even refresh callers consume the discovery they joined. Its
+                # result survives cache eviction until all waiters have read it.
+                bundle = deepcopy(joined["bundle"])
+                deadline = joined["deadline"]
+            elif not refresh and entry and entry[0] > self.clock():
                 self.values.move_to_end(sid)
                 if operation in entry[1]["results"]:
                     return deepcopy(entry[1]["results"][operation])
@@ -243,24 +259,53 @@ class SeasonResolver:
             else:
                 bundle = None
                 deadline = None
-            self.running.add(sid)
+            new_snapshot = bundle is None
+            previous = deepcopy(entry[1]) if entry is not None else None
+            if new_snapshot:
+                self._sequence += 1
+                generation = self._sequence
+            else:
+                generation = bundle["_generation"]
+            flight = {"done": False, "generation": generation, "working": bundle,
+                      "previous": previous, "pending_families": [],
+                      "superseded": bool(joined and joined.get("superseded"))}
+            self.running[sid] = flight
         try:
             def load():
                 nonlocal bundle
                 if bundle is None:
-                    bundle = self._collect(sid)
-                return build(sid, bundle)
+                    bundle = self._collect(sid, previous=previous, flight=flight)
+                    bundle["_generation"] = generation
+                result = build(sid, bundle)
+                if self._retain_members(bundle, previous):
+                    result = build(sid, bundle)
+                return result
             result = self.read(label, load)
             bundle["results"][operation] = deepcopy(result)
+            members_changed = previous is not None and {
+                (number, member["id"]) for number, member in previous["members"]} != {
+                (number, member["id"]) for number, member in bundle["members"]}
             with self.condition:
                 now = self.clock()
+                # Views filled from an older cached family retain that family's
+                # generation. They cannot overwrite a refresh from another sid.
+                flight["superseded"] = flight["superseded"] or any(
+                    cached[1]["_generation"] > generation and self._related_snapshot(cached[1], bundle, previous)
+                    for cached in self.values.values())
                 for key in list(self.values):
-                    if self.values[key][0] <= now:
+                    cached = self.values[key]
+                    if (cached[0] <= now or not flight["superseded"] and (new_snapshot or members_changed) and
+                            (self._same_family(cached[1], bundle) or previous is not None
+                             and self._same_family(cached[1], previous))):
                         self.values.pop(key)
                 duration = self.ttl if bundle.get("complete", True) and any(
                     value["status"] == "found" for value in bundle["results"].values()) else self.empty_ttl
-                expires = deadline if deadline is not None else now + duration
-                if expires > now:
+                expires = min(deadline, now + duration) if deadline is not None else now + duration
+                if bundle.get("verified_until"):
+                    expires = min(expires, *(bundle["verified_until"][member["id"]]
+                                            for _, member in bundle["members"]))
+                if expires > now and not flight["superseded"]:
+                    self._supersede_older_flights(flight, bundle, previous)
                     official = _official(bundle["current"])
                     if official and not bundle["ambiguous"]:
                         # A verified public album snapshot can be viewed from any
@@ -280,26 +325,91 @@ class SeasonResolver:
                     self.values.move_to_end(sid)
                 while len(self.values) > self.capacity:
                     self.values.popitem(last=False)
+                flight.update(bundle=bundle, deadline=expires)
             return result
+        except Exception as error:
+            flight["error"] = error
+            raise
         finally:
             with self.condition:
-                self.running.discard(sid)
+                flight["done"] = True
+                self.running.pop(sid, None)
                 self.condition.notify_all()
 
-    def _details(self, ids):
+    def _track_snapshot(self, flight, bundle):
+        if flight is None:
+            return
+        with self.condition:
+            flight["working"] = bundle
+            if any(self._related_snapshot(newer, bundle, flight["previous"])
+                   for newer in flight["pending_families"]):
+                flight["superseded"] = True
+            flight["pending_families"].clear()
+
+    def _supersede_older_flights(self, flight, bundle, previous):
+        # Keep publication order in the active flights themselves. No historical
+        # family/generation map survives cache eviction. A mandatory detail read
+        # may still be pending, so retain bounded structural family identities
+        # until its response identifies that flight's family.
+        families = [self._family_identity(bundle)]
+        if previous is not None and not self._same_family(bundle, previous):
+            families.append(self._family_identity(previous))
+        for other in self.running.values():
+            if other is flight or other["generation"] >= flight["generation"] or other["superseded"]:
+                continue
+            for family in families:
+                if self._related_snapshot(family, other["working"], other["previous"]):
+                    other["superseded"] = True
+                    other["pending_families"].clear()
+                    break
+                if other["working"] is None:
+                    pending = other["pending_families"]
+                    if len(pending) >= 256:
+                        # An indefinitely stalled, unidentified read must not
+                        # turn completed publications into an unbounded journal.
+                        other["superseded"] = True
+                        pending.clear()
+                        break
+                    pending.append(family)
+
+    @staticmethod
+    def _family_identity(bundle):
+        keys = ("title", "related_album_id", "season_index", "is_multi_season",
+                "content_type", "genre", "ai_usage_type", "celebrities", "actors")
+        return {"current": {key: deepcopy(bundle["current"][key])
+                            for key in keys if key in bundle["current"]}}
+
+    def _related_snapshot(self, candidate, bundle, previous):
+        return (bundle is not None and self._same_family(candidate, bundle)
+                or previous is not None and self._same_family(candidate, previous))
+
+    def _details(self, ids, *, errors=None):
+        # The current series is mandatory. Discovery candidates are optional:
+        # callers supplying an error map can retain every successful batch/row.
         result = {}
         ids = list(dict.fromkeys(ids))
         for start in range(0, len(ids), 20):
             batch = ids[start:start + 20]
-            raw = self.sdk.api("POST", "/novel/player/multi_video_detail/v1/",
-                               body=self.sdk._episodes_body(",".join(batch)))
-            data = raw.get("data") if isinstance(raw, dict) else None
-            if not isinstance(data, dict):
-                raise SeasonLookupError("剧集季信息暂时不可用")
+            try:
+                raw = self.sdk.api("POST", "/novel/player/multi_video_detail/v1/",
+                                   body=self.sdk._episodes_body(",".join(batch)))
+                data = raw.get("data") if isinstance(raw, dict) else None
+                if not isinstance(data, dict):
+                    raise SeasonLookupError("剧集季信息暂时不可用")
+            except Exception as error:
+                if errors is None:
+                    raise
+                errors.update((sid, error) for sid in batch)
+                continue
             for sid in batch:
-                entry = data.get(sid)
-                video = entry.get("video_data") if isinstance(entry, dict) else None
-                result[sid] = _metadata(sid, video, from_batch=len(batch) > 1)
+                try:
+                    entry = data.get(sid)
+                    video = entry.get("video_data") if isinstance(entry, dict) else None
+                    result[sid] = _metadata(sid, video, from_batch=len(batch) > 1)
+                except Exception as error:
+                    if errors is None:
+                        raise
+                    errors[sid] = error
         return result
 
     def _search(self, query):
@@ -448,14 +558,57 @@ class SeasonResolver:
         return {"seriesId": sid, "status": status, "season": index, "nextSeason": next_index,
                 "next": next_series, "source": source, "firstEpisode": first_episode}
 
-    def _collect(self, sid):
+    @staticmethod
+    def _same_family(left, right):
+        before, current = left["current"], right["current"]
+        old_title, title = parse_season_title(before["title"]), parse_season_title(current["title"])
+        if not old_title.safe or not title.safe:
+            return False
+        old_official, official = _official(before), _official(current)
+        if old_official or official:
+            return bool(old_official and official and old_official[0] == official[0]
+                        and _same_kind(before, current, require_known=False))
+        return (_base_key(old_title.base) == _base_key(title.base)
+                and _same_kind(before, current, require_known=True) and _same_cast(before, current))
+
+    def _retain_members(self, bundle, previous):
+        if (not previous or bundle.get("complete", True) or not self._same_family(previous, bundle)):
+            return False
+        present = {member["id"] for _, member in bundle["members"]}
+        rejected = bundle.get("rejected", set())
+        deadlines = bundle.setdefault("verified_until", {})
+        retained = False
+        for number, member in previous["members"]:
+            target = member["id"]
+            expires = previous.get("verified_until", {}).get(target, 0)
+            if target in present or target in rejected or expires <= self.clock():
+                continue
+            if not member["series"]["totalEpisodes"] and target not in previous["details"]:
+                continue
+            if len(bundle["members"]) >= 129:
+                break
+            bundle["members"].append((number, deepcopy(member)))
+            deadlines[target] = expires
+            if target in previous["details"]:
+                bundle["details"][target] = deepcopy(previous["details"][target])
+            present.add(target)
+            retained = True
+        if retained:
+            bundle["members"].sort(key=lambda item: item[0])
+            indexes = [number for number, _ in bundle["members"]]
+            bundle["ambiguous"] = len(indexes) != len(set(indexes))
+        return retained
+
+    def _collect(self, sid, *, previous=None, flight=None):
         current = self._details([sid])[sid]
         title = parse_season_title(current["title"])
         official = _official(current)
         index = official[1] if official else title.index
         bundle = {"current": current, "index": index, "safe": title.safe,
                   "source": "official" if official else "title", "members": [(index, current)],
-                  "ambiguous": False, "details": {}, "results": {}, "complete": True}
+                  "ambiguous": False, "details": {}, "results": {}, "complete": True,
+                  "verified_until": {sid: self.clock() + self.ttl}}
+        self._track_snapshot(flight, bundle)
         if not title.safe or not 1 <= len(title.base) <= 80:
             return bundle
         search = self._search(title.base)
@@ -466,7 +619,8 @@ class SeasonResolver:
                           and _base_key(parsed.base) == _base_key(title.base)]
         if not discovered:
             return bundle
-        candidates = self._details([row["id"] for row in discovered])
+        errors = {}
+        candidates = self._details([row["id"] for row in discovered], errors=errors)
         def match(candidate):
             if _needs_identity_detail(current, candidate):
                 candidate = self._details([candidate["id"]])[candidate["id"]]
@@ -501,22 +655,27 @@ class SeasonResolver:
                         return None
                 candidate_index = parsed.index
             return candidate_index, candidate
+        def isolated_match(candidate):
+            try:
+                return candidate["id"], match(candidate), None
+            except Exception as error:
+                return candidate["id"], None, error
         if len(candidates) > 8:
-            def isolated_match(candidate):
-                try:
-                    return match(candidate), True
-                except Exception:
-                    # One unavailable season in a large public family must not
-                    # erase other verified members or imply that the gap is gone.
-                    return None, False
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="season-detail") as pool:
                 checked = list(pool.map(isolated_match, candidates.values()))
-            members = [member for member, _ in checked]
-            if any(not ok for _, ok in checked):
-                bundle["complete"] = False
         else:
-            members = [match(candidate) for candidate in candidates.values()]
-        bundle["members"].extend(member for member in members if member is not None)
+            checked = [isolated_match(candidate) for candidate in candidates.values()]
+        bundle["rejected"] = {target for target, member, error in checked if member is None and error is None}
+        errors.update((target, error) for target, _, error in checked if error is not None)
+        bundle["members"].extend(member for _, member, _ in checked if member is not None)
+        bundle["verified_until"] = {member["id"]: self.clock() + self.ttl for _, member in bundle["members"]}
+        if errors:
+            bundle["complete"] = False
+            self._retain_members(bundle, previous)
+            # Do not cache an unverified single-season answer when no related
+            # member could be checked. Existing successes remain untouched.
+            if len(bundle["members"]) == 1:
+                raise next(iter(errors.values()))
         bundle["members"].sort(key=lambda item: item[0])
         indexes = [number for number, _ in bundle["members"]]
         bundle["ambiguous"] = len(indexes) != len(set(indexes))
@@ -575,12 +734,25 @@ class SeasonResolver:
         members = bundle["members"]
         if bundle["ambiguous"]:
             members = [(bundle["index"], bundle["current"])]
-        status = "ambiguous" if bundle["ambiguous"] else "found" if len(members) > 1 else "single"
+        seasons, unavailable = [], set()
+        for number, member in members:
+            try:
+                seasons.append({"season": number, "series": self._series(member, bundle)})
+            except Exception:
+                if member["id"] == sid:
+                    raise
+                unavailable.add(member["id"])
+                bundle["complete"] = False
+        if unavailable:
+            # Share the same gap with resolve(); it must never skip directly to
+            # a later known season or immediately repeat the failed detail read.
+            bundle["members"] = [(number, member) for number, member in bundle["members"]
+                                 if member["id"] not in unavailable]
+        status = "ambiguous" if bundle["ambiguous"] else "found" if len(seasons) > 1 else "single"
         return {"seriesId": sid, "status": status,
                 "source": bundle["source"] if status != "single" else None,
                 "currentSeason": bundle["index"] if bundle["safe"] else None,
                 "complete": bundle.get("complete", True),
                 **({"warning": "关联季仍可能有遗漏，已保留找到的作品，可刷新继续核对"}
                    if not bundle.get("complete", True) else {}),
-                "seasons": [{"season": number, "series": self._series(member, bundle)}
-                            for number, member in members] if bundle["safe"] else []}
+                "seasons": seasons if bundle["safe"] else []}

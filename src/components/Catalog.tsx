@@ -2,8 +2,8 @@ import { ArrowRight, Bookmark, Check, Film, Grid2X2, Play, RefreshCw, Search, Tr
 import { useEffect, useRef, useState } from 'react';
 import type { Genre, HistoryItem, Series } from '../../shared/contracts';
 import { Empty, Failure, Poster, message } from './ui';
-import { readCatalog, writeCatalog } from '../catalog-cache';
-import { isExpiredCursor, mergeContinuation, resumableCursor } from '../catalog-pagination';
+import { isConfirmedEmptySearch, readCatalog, writeCatalog } from '../catalog-cache';
+import { isExpiredCursor, mergeContinuation, resumableCursor, uniqueCatalogItems } from '../catalog-pagination';
 import type { CatalogFilterGroup, CatalogResult } from '../catalog-cache';
 import { catalogGroups, catalogRoute, categoryKeys, categorySelected, rankBoards, rankDefaultGenre, readCatalogSelection, saveCatalogSelection } from '../catalog-filters';
 import type { CatalogPage, CatalogSelection, RankGenre } from '../catalog-filters';
@@ -68,7 +68,20 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
     const id = ++generation.current;
     const known = readCatalog(cacheKey), forced = force.current; force.current = false;
     let poll: ReturnType<typeof setTimeout> | undefined, polls = 0, first = true;
-    const apply = (data: CatalogResult, retained = false) => { const keep = page === 'discover' && !data.items?.length && !!readCatalog(cacheKey)?.items.length; if (!keep) { setItems(data.items || []); setCursor(resumableCursor(retained || !!data.cached, data.cursor)); setHasMore(!(retained || data.cached) && !!data.hasMore); } setCached(keep || retained || !!data.cached); setUpdating(!!data.updating); if (data.filters) { setFilterState({ genre, groups: catalogGroups(data.filters) }); setFilterError(''); } };
+    const apply = (data: CatalogResult, retained = false) => {
+      const keep = !retained && !data.items?.length && (
+        (page === 'discover' && !!readCatalog(cacheKey)?.items.length) ||
+        (page === 'search' && !isConfirmedEmptySearch(data))
+      );
+      if (!keep) {
+        setItems(uniqueCatalogItems(data.items || []));
+        setCursor(resumableCursor(retained || !!data.cached, data.cursor));
+        setHasMore(!(retained || data.cached) && !!data.hasMore);
+      }
+      setCached(keep || retained || !!data.cached);
+      setUpdating(!!data.updating);
+      if (data.filters) { setFilterState({ genre, groups: catalogGroups(data.filters) }); setFilterError(''); }
+    };
     if (scope.current !== cacheKey) { if (known) apply(known, true); else { setItems([]); setCursor(''); setHasMore(false); setCached(false); } }
     scope.current = cacheKey;
     setLoading(true); setSlow(false); setError(''); setMoreError(false); setMoreLoading(false); setMoreRecovered(false);

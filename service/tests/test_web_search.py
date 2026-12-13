@@ -1,4 +1,7 @@
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from itertools import count
 from pathlib import Path
 import unittest
 from unittest.mock import Mock
@@ -8,6 +11,403 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from web_search import OfficialWebSearch,WebSearchError,WebPlaybackError
 
 class WebSearchTests(unittest.TestCase):
+    def test_empty_http200_body_is_retried_once_and_each_response_is_closed(self):
+        empty=Mock(status_code=200,content=b'',json=Mock(side_effect=ValueError('empty JSON')))
+        valid=Mock(status_code=200,content=b'{"suggestionList":[]}',
+                   json=Mock(return_value={'suggestionList':[]}))
+        client=Mock();client.get.side_effect=[empty,valid]
+        with patch('web_search.requests.Session',return_value=client):
+            self.assertEqual(OfficialWebSearch().suggestions('作品'),[])
+        self.assertEqual(client.get.call_count,2)
+        self.assertEqual(client.get.call_args_list[0],client.get.call_args_list[1])
+        empty.close.assert_called_once_with();valid.close.assert_called_once_with()
+
+    def test_two_empty_http200_bodies_stop_after_two_requests(self):
+        responses=[Mock(status_code=200,content=b'',json=Mock(return_value={'suggestionList':[]})) for _ in range(2)]
+        client=Mock();client.get.side_effect=responses
+        with patch('web_search.requests.Session',return_value=client),self.assertRaises(WebSearchError):
+            OfficialWebSearch().suggestions('作品')
+        self.assertEqual(client.get.call_count,2)
+        for response in responses:response.close.assert_called_once_with()
+
+    def test_valid_empty_json_status_denials_and_nonempty_errors_are_never_retried(self):
+        cases=[(200,b'{"suggestionList":[]}',{'suggestionList':[]},False),
+               (403,b'',None,True),(444,b'',None,True),
+               (200,b'not JSON',ValueError('invalid JSON'),True),
+               (200,b' ',ValueError('whitespace JSON'),True),
+               (200,b'{"code":400}',{'code':400},True),
+               (200,b'x'*(2*1024*1024+1),{'suggestionList':[]},True)]
+        for status,content,value,fails in cases:
+            with self.subTest(status=status,body_size=len(content)):
+                response=Mock(status_code=status,content=content)
+                if isinstance(value,ValueError):response.json.side_effect=value
+                else:response.json.return_value=value
+                client=Mock();client.get.return_value=response
+                with patch('web_search.requests.Session',return_value=client):
+                    if fails:
+                        with self.assertRaises(WebSearchError):OfficialWebSearch().suggestions('作品')
+                    else:self.assertEqual(OfficialWebSearch().suggestions('作品'),[])
+                client.get.assert_called_once();response.close.assert_called_once_with()
+
+    def test_candidates_reuse_all_successful_suggestions_after_both_routes_fail(self):
+        rows=[{'video_data':{'series_id':str(51000000+i),'series_title':'作品'+str(i),
+                             'category':['剧情'],'series_cover':'https://public.example/cover.jpg'}} for i in range(19)]
+        transport=Mock(return_value={'suggestionList':rows})
+        website=OfficialWebSearch(transport)
+        visible=website.suggestions(' 作品 ')
+        self.assertEqual(len(visible),8)
+        visible[0]['title']='调用方修改';visible[0]['category'].append('调用方分类')
+        transport.side_effect=WebSearchError('fixed outage')
+        recovered=website.candidates('作品')
+        self.assertEqual(len(recovered),19)
+        self.assertEqual(recovered[0]['title'],'作品0')
+        self.assertEqual(recovered[0]['category'],['剧情'])
+        self.assertEqual(recovered[0]['cover'],'')
+        recovered[0]['category'].append('再次修改')
+        self.assertEqual(website.candidates('作品')[0]['category'],['剧情'])
+
+    def test_newer_valid_empty_snapshot_suppresses_older_rows_from_either_route(self):
+        for empty_source in ('result','suggestion'):
+            with self.subTest(empty_source=empty_source):
+                transport=Mock(return_value={'searchList':[{'video_data':{'series_id':'51000001','series_title':'作品'}}],
+                                             'suggestionList':[{'video_data':{'series_id':'51000002','series_title':'旧建议'}}]})
+                website=OfficialWebSearch(transport)
+                with patch('web_search.time.monotonic',return_value=0):
+                    website.search('作品');website.suggestions('作品')
+                    transport.return_value={'searchList':[],'suggestionList':[]}
+                    (website.search if empty_source=='result' else website.suggestions)('作品')
+                    transport.side_effect=WebSearchError('fixed outage')
+                    self.assertEqual(website.candidates('作品'),[])
+
+    def test_late_older_rows_cannot_repopulate_a_newer_empty_snapshot(self):
+        for older_source in ('result','suggestion'):
+            for newer_source in ('result','suggestion'):
+                with self.subTest(older_source=older_source,newer_source=newer_source):
+                    started,release=threading.Event(),threading.Event()
+                    offline=[False]
+                    def transport(path,_params):
+                        if offline[0]:raise WebSearchError('fixed outage')
+                        source=path.rsplit('/',1)[-1]
+                        key='searchList' if source=='result' else 'suggestionList'
+                        if threading.current_thread() is older:
+                            started.set()
+                            if not release.wait(timeout=3):raise AssertionError('older website read was not released')
+                            return {key:[{'video_data':{'series_id':'51000001','series_title':'合成旧作品'}}]}
+                        return {key:[]}
+                    website=OfficialWebSearch(transport)
+                    results,errors=[],[]
+                    def read():
+                        try:results.extend((website.search if older_source=='result' else website.suggestions)('作品'))
+                        except Exception as error:errors.append(error)
+                    older=threading.Thread(target=read)
+                    try:
+                        older.start();self.assertTrue(started.wait(timeout=3))
+                        self.assertEqual((website.search if newer_source=='result' else website.suggestions)('作品'),[])
+                    finally:
+                        release.set();older.join(timeout=3)
+                    self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+                    self.assertEqual(len(results),1)
+                    offline[0]=True
+
+                    self.assertEqual(website.candidates('作品'),[])
+
+    def test_late_older_empty_snapshot_cannot_erase_newer_rows(self):
+        for older_source in ('result','suggestion'):
+            for newer_source in ('result','suggestion'):
+                with self.subTest(older_source=older_source,newer_source=newer_source):
+                    started,release=threading.Event(),threading.Event()
+                    offline=[False]
+                    def transport(path,_params):
+                        if offline[0]:raise WebSearchError('fixed outage')
+                        source=path.rsplit('/',1)[-1]
+                        key='searchList' if source=='result' else 'suggestionList'
+                        if threading.current_thread() is older:
+                            started.set()
+                            if not release.wait(timeout=3):raise AssertionError('older website read was not released')
+                            return {key:[]}
+                        return {key:[{'video_data':{'series_id':'51000002','series_title':'合成新作品'}}]}
+                    website=OfficialWebSearch(transport)
+                    errors=[]
+                    def read():
+                        try:(website.search if older_source=='result' else website.suggestions)('作品')
+                        except Exception as error:errors.append(error)
+                    older=threading.Thread(target=read)
+                    try:
+                        older.start();self.assertTrue(started.wait(timeout=3))
+                        (website.search if newer_source=='result' else website.suggestions)('作品')
+                    finally:
+                        release.set();older.join(timeout=3)
+                    self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+                    offline[0]=True
+
+                    self.assertEqual([row['series_id'] for row in website.candidates('作品')],['51000002'])
+
+    def test_late_older_nonempty_snapshot_cannot_replace_newer_same_route_rows(self):
+        started,release=threading.Event(),threading.Event()
+        offline=[False]
+        def transport(path,_params):
+            if offline[0]:raise WebSearchError('fixed outage')
+            if threading.current_thread() is older:
+                started.set()
+                if not release.wait(timeout=3):raise AssertionError('older website read was not released')
+                sid='51000001'
+            else:sid='51000002'
+            return {'searchList':[{'video_data':{'series_id':sid,'series_title':'合成作品'}}]}
+        website=OfficialWebSearch(transport)
+        errors=[]
+        def read():
+            try:website.search('作品')
+            except Exception as error:errors.append(error)
+        older=threading.Thread(target=read)
+        try:
+            older.start();self.assertTrue(started.wait(timeout=3))
+            website.search('作品')
+        finally:
+            release.set();older.join(timeout=3)
+        self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+        offline[0]=True
+
+        self.assertEqual([row['series_id'] for row in website.candidates('作品')],['51000002'])
+
+    def test_older_route_cannot_revive_snapshot_after_newer_empty_expires_or_is_evicted(self):
+        for prune in ('expiry','eviction'):
+            with self.subTest(prune=prune):
+                started,release=threading.Event(),threading.Event()
+                now=[0]
+                def transport(path,params):
+                    key='searchList' if path.endswith('/result') else 'suggestionList'
+                    if threading.current_thread() is older:
+                        started.set()
+                        if not release.wait(timeout=3):raise AssertionError('older read was not released')
+                        return {key:[{'video_data':{'series_id':'51000001','series_title':'旧作品'}}]}
+                    return {key:[]}
+                website=OfficialWebSearch(transport)
+                errors=[]
+                def read():
+                    try:website.suggestions('作品')
+                    except Exception as error:errors.append(error)
+                older=threading.Thread(target=read)
+                with patch('web_search.time.monotonic',side_effect=lambda:now[0]):
+                    try:
+                        older.start();self.assertTrue(started.wait(timeout=3))
+                        website.search('作品')
+                        if prune=='expiry':now[0]=60
+                        else:
+                            for number in range(33):website.search('其他作品'+str(number))
+                        self.assertIsNone(website._cached_candidates('作品'))
+                    finally:
+                        release.set();older.join(timeout=3)
+                    self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+                    self.assertIsNone(website._cached_candidates('作品'))
+                    self.assertEqual(website._snapshot_active,{})
+                    self.assertLessEqual(len(website._snapshots),website._SNAPSHOT_QUERIES)
+
+    def test_active_evicted_query_does_not_republish_expired_sibling_rows(self):
+        started,release=threading.Event(),threading.Event()
+        now=[0]
+        def transport(path,params):
+            key='searchList' if path.endswith('/result') else 'suggestionList'
+            if threading.current_thread() is pending:
+                started.set()
+                if not release.wait(timeout=3):raise AssertionError('pending read was not released')
+                sid='51000002'
+            else:sid='51000001'
+            return {key:[{'video_data':{'series_id':sid,'series_title':'合成作品'}}]}
+        website=OfficialWebSearch(transport)
+        errors=[]
+        def read():
+            try:website.suggestions('作品')
+            except Exception as error:errors.append(error)
+        pending=threading.Thread(target=read)
+        with patch('web_search.time.monotonic',side_effect=lambda:now[0]):
+            website.search('作品')
+            try:
+                pending.start();self.assertTrue(started.wait(timeout=3))
+                for number in range(33):website.search('其他作品'+str(number))
+                self.assertIsNone(website._cached_candidates('作品'))
+                now[0]=60
+            finally:
+                release.set();pending.join(timeout=3)
+            self.assertFalse(pending.is_alive());self.assertEqual(errors,[])
+            self.assertEqual([row['series_id'] for row in website._cached_candidates('作品')],['51000002'])
+            self.assertEqual(website._snapshot_active,{})
+            self.assertLessEqual(len(website._snapshots),website._SNAPSHOT_QUERIES)
+
+    def test_out_of_order_nonempty_sibling_routes_still_merge_without_extending_older_ttl(self):
+        started,release=threading.Event(),threading.Event()
+        now=[0]
+        def transport(path,params):
+            key='searchList' if path.endswith('/result') else 'suggestionList'
+            if threading.current_thread() is older:
+                started.set()
+                if not release.wait(timeout=3):raise AssertionError('older read was not released')
+                sid='51000001'
+            else:sid='51000002'
+            return {key:[{'video_data':{'series_id':sid,'series_title':'合成作品'}}]}
+        website=OfficialWebSearch(transport)
+        errors=[]
+        def read():
+            try:website.search('作品')
+            except Exception as error:errors.append(error)
+        older=threading.Thread(target=read)
+        with patch('web_search.time.monotonic',side_effect=lambda:now[0]):
+            try:
+                older.start();self.assertTrue(started.wait(timeout=3))
+                website.suggestions('作品')
+                now[0]=10
+            finally:
+                release.set();older.join(timeout=3)
+            self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+            self.assertEqual([row['series_id'] for row in website._cached_candidates('作品')],['51000001','51000002'])
+            now[0]=60
+            self.assertEqual([row['series_id'] for row in website._cached_candidates('作品')],['51000001'])
+            now[0]=70
+            self.assertIsNone(website._cached_candidates('作品'))
+            self.assertEqual(website._snapshot_active,{})
+
+    def test_failed_older_request_does_not_block_new_success_or_leave_active_state(self):
+        started,release=threading.Event(),threading.Event()
+        def transport(path,params):
+            if threading.current_thread() is older:
+                started.set()
+                if not release.wait(timeout=3):raise AssertionError('older read was not released')
+                raise WebSearchError('fixed older failure')
+            return {'searchList':[{'video_data':{'series_id':'51000002','series_title':'新作品'}}]}
+        website=OfficialWebSearch(transport)
+        errors=[]
+        def read():
+            try:website.search('作品')
+            except Exception as error:errors.append(error)
+        older=threading.Thread(target=read)
+        try:
+            older.start();self.assertTrue(started.wait(timeout=3))
+            website.search('作品')
+        finally:
+            release.set();older.join(timeout=3)
+        self.assertFalse(older.is_alive())
+        self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],WebSearchError)
+        self.assertEqual([row['series_id'] for row in website._cached_candidates('作品')],['51000002'])
+        self.assertEqual(website._snapshot_active,{})
+
+    def test_rejected_older_response_does_not_extend_newer_snapshot_ttl(self):
+        started,release=threading.Event(),threading.Event()
+        now=[0]
+        def transport(path,params):
+            if threading.current_thread() is older:
+                started.set()
+                if not release.wait(timeout=3):raise AssertionError('older read was not released')
+                sid='51000001'
+            else:sid='51000002'
+            return {'searchList':[{'video_data':{'series_id':sid,'series_title':'合成作品'}}]}
+        website=OfficialWebSearch(transport)
+        errors=[]
+        def read():
+            try:website.search('作品')
+            except Exception as error:errors.append(error)
+        older=threading.Thread(target=read)
+        with patch('web_search.time.monotonic',side_effect=lambda:now[0]):
+            try:
+                older.start();self.assertTrue(started.wait(timeout=3))
+                website.search('作品')
+                now[0]=59
+            finally:
+                release.set();older.join(timeout=3)
+            self.assertFalse(older.is_alive());self.assertEqual(errors,[])
+            self.assertEqual([row['series_id'] for row in website._cached_candidates('作品')],['51000002'])
+            now[0]=60
+            self.assertIsNone(website._cached_candidates('作品'))
+
+    def test_candidate_snapshot_expires_without_being_extended_by_failures(self):
+        transport=Mock(return_value={'suggestionList':[{'video_data':{'series_id':'51000001','series_title':'作品'}}]})
+        website=OfficialWebSearch(transport)
+        with patch('web_search.time.monotonic',return_value=100):website.suggestions('作品')
+        transport.side_effect=WebSearchError('fixed outage')
+        with patch('web_search.time.monotonic',return_value=159):
+            self.assertEqual(website.candidates('作品')[0]['series_id'],'51000001')
+        with patch('web_search.time.monotonic',return_value=160),self.assertRaises(WebSearchError):
+            website.candidates('作品')
+
+    def test_snapshot_is_query_and_instance_specific_and_new_success_replaces_it(self):
+        transport=Mock(return_value={'searchList':[{'video_data':{'series_id':'51000001','series_title':'旧作品'}}]})
+        website=OfficialWebSearch(transport)
+        with patch('web_search.time.monotonic',return_value=0):website.search('作品')
+        transport.side_effect=WebSearchError('fixed outage')
+        with patch('web_search.time.monotonic',return_value=1):
+            with self.assertRaises(WebSearchError):website.candidates('另一作品')
+            with self.assertRaises(WebSearchError):OfficialWebSearch(transport).candidates('作品')
+        transport.side_effect=None
+        transport.return_value={'searchList':[{'video_data':{'series_id':'51000002','series_title':'新作品'}}]}
+        with patch('web_search.time.monotonic',return_value=59):website.search('作品')
+        transport.side_effect=WebSearchError('fixed outage')
+        with patch('web_search.time.monotonic',return_value=61):
+            self.assertEqual([row['series_id'] for row in website.candidates('作品')],['51000002'])
+
+    def test_search_snapshot_keeps_all_valid_rows_before_ui_limit_and_is_bounded(self):
+        rows=[{'video_data':{'series_id':str(51000000+i),'series_title':'作品'+str(i)}} for i in range(200)]
+        transport=Mock(return_value={'searchList':rows})
+        website=OfficialWebSearch(transport)
+        self.assertEqual(len(website.search('作品',1)),1)
+        transport.side_effect=WebSearchError('fixed outage')
+        candidates=website.candidates('作品')
+        self.assertEqual(len(candidates),100)
+        self.assertEqual(candidates[-1]['series_id'],'51000099')
+
+    def test_cached_sources_merge_full_first_deduplicate_and_cap_total_rows(self):
+        def rows(start,stop,label):
+            return [{'video_data':{'series_id':str(51000000+i),'series_title':label+str(i)}} for i in range(start,stop)]
+        transport=Mock(return_value={'searchList':rows(0,100,'完整'),'suggestionList':rows(50,150,'建议')})
+        website=OfficialWebSearch(transport)
+        website.search('作品');website.suggestions('作品')
+        transport.side_effect=WebSearchError('fixed outage')
+        candidates=website.candidates('作品')
+        self.assertEqual(len(candidates),128)
+        self.assertEqual([row['series_id'] for row in candidates],[str(51000000+i) for i in range(128)])
+        self.assertEqual(candidates[50]['title'],'完整50')
+        self.assertEqual(candidates[100]['title'],'建议100')
+
+    def test_candidate_snapshot_evicts_old_queries_at_the_instance_bound(self):
+        transport=Mock(return_value={'suggestionList':[{'video_data':{'series_id':'51000001','series_title':'作品'}}]})
+        website=OfficialWebSearch(transport)
+        with patch('web_search.time.monotonic',return_value=0):
+            for number in range(33):website.suggestions('作品'+str(number))
+            transport.side_effect=WebSearchError('fixed outage')
+            with self.assertRaises(WebSearchError):website.candidates('作品0')
+            self.assertEqual(website.candidates('作品1')[0]['series_id'],'51000001')
+            self.assertEqual(website.candidates('作品32')[0]['series_id'],'51000001')
+
+    def test_candidate_snapshots_are_shared_safely_across_worker_threads(self):
+        seen=set();lock=threading.Lock();ready=threading.Barrier(8)
+        def transport(path,params):
+            if path=='/api/search/result':raise WebSearchError('fixed result outage')
+            query=params['query']
+            with lock:
+                if query in seen:raise WebSearchError('fixed suggestion outage')
+                seen.add(query)
+            return {'suggestionList':[{'video_data':{'series_id':'51000001','series_title':query}}]}
+        website=OfficialWebSearch(transport)
+        def worker(number):
+            website.suggestions('作品'+str(number))
+            ready.wait(timeout=5)
+            return website.candidates('作品'+str((number+1)%8))[0]['title']
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            recovered=list(workers.map(worker,range(8)))
+        self.assertEqual(recovered,['作品'+str((number+1)%8) for number in range(8)])
+
+    def test_live_valid_empty_results_take_priority_over_cached_other_route(self):
+        for live_source in ('result','suggestion'):
+            with self.subTest(live_source=live_source):
+                transport=Mock(return_value={'searchList':[{'video_data':{'series_id':'51000001','series_title':'作品'}}],
+                                             'suggestionList':[{'video_data':{'series_id':'51000002','series_title':'旧建议'}}]})
+                website=OfficialWebSearch(transport)
+                website.search('作品');website.suggestions('作品')
+                def live(path,_params):
+                    if path.endswith('/'+live_source):return {'searchList':[],'suggestionList':[]}
+                    raise WebSearchError('fixed other-route outage')
+                transport.side_effect=live
+                self.assertEqual(website.candidates('作品'),[])
+                transport.side_effect=WebSearchError('fixed outage')
+                self.assertEqual(website.candidates('作品'),[])
+
     def test_anonymous_suggestions_keep_only_real_series_and_deduplicate(self):
         real={'video_data':{'series_id':'7663491547907755033','series_title':'无敌财神','episode_cnt':77}}
         response={'suggestionList':[real,{'name':'无敌财神第七季','video_data':None},real,{'video_data':{'series_id':'missing','series_title':'无效'}}]}
@@ -90,7 +490,9 @@ class WebSearchTests(unittest.TestCase):
         initial=[{'video_data':{'series_id':str(51000000+i),
                                'series_title':title+str(i)+'季'}} for i in (1,19)]
         transport=Mock(return_value={'searchList':initial})
-        with patch('web_search.time.monotonic',side_effect=[0,21]):
+        # Every clock read advances past the 20s probe budget. This stays valid
+        # when snapshot bookkeeping also reads the monotonic clock.
+        with patch('web_search.time.monotonic',side_effect=count(0,21)):
             candidates=OfficialWebSearch(transport).candidates(title)
         self.assertEqual(len(candidates),2)
         transport.assert_called_once()

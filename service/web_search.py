@@ -1,6 +1,8 @@
 """Anonymous official website search; titles are candidates, never season links."""
 from __future__ import annotations
 
+from collections import OrderedDict
+from copy import deepcopy
 import re
 import threading
 import time
@@ -18,9 +20,17 @@ class WebPlaybackError(RuntimeError):
         super().__init__(message)
 
 class OfficialWebSearch:
+    _SNAPSHOT_TTL=60
+    _SNAPSHOT_QUERIES=32
+    _SNAPSHOT_ROWS=128
+
     def __init__(self, transport=None):
         self.transport=transport
         self.local=threading.local()
+        self._snapshot_lock=threading.RLock()
+        self._snapshots=OrderedDict()
+        self._snapshot_sequence=0
+        self._snapshot_active={}
 
     def _get(self,path,query):
         query=str(query or '').strip()
@@ -34,13 +44,21 @@ class OfficialWebSearch:
                 session=requests.Session();session.trust_env=False
                 session.headers.update({'User-Agent':'Mozilla/5.0','Referer':ORIGIN+'/'})
                 self.local.session=session
-            try:
-                response=session.get(ORIGIN+path,params={'aid':'8662','query':query},timeout=(4,6),allow_redirects=False)
-                if response.status_code!=200 or len(response.content)>2*1024*1024:
-                    raise WebSearchError('官网搜索暂时不可用')
-                value=response.json()
-            except (requests.RequestException,ValueError):
-                raise WebSearchError('官网搜索暂时不可用') from None
+            for attempt in range(2):
+                response=None
+                try:
+                    response=session.get(ORIGIN+path,params={'aid':'8662','query':query},timeout=(4,6),allow_redirects=False)
+                    if response.status_code!=200 or len(response.content)>2*1024*1024:
+                        raise WebSearchError('官网搜索暂时不可用')
+                    if response.content==b'':
+                        if attempt==0:continue
+                        raise WebSearchError('官网搜索暂时不可用')
+                    value=response.json()
+                    break
+                except (requests.RequestException,ValueError):
+                    raise WebSearchError('官网搜索暂时不可用') from None
+                finally:
+                    if response is not None:response.close()
         if not isinstance(value,dict) or value.get('code') not in (None,0):
             raise WebSearchError('官网搜索暂时不可用')
         return value
@@ -68,11 +86,96 @@ class OfficialWebSearch:
                            'category':video.get('category') or [],'score':video.get('score') or ''})
         return result
 
+    def _prune_snapshots(self,now):
+        for query,state in list(self._snapshots.items()):
+            self._prune_sources(state,now)
+            if not state['sources']:del self._snapshots[query]
+
+    @staticmethod
+    def _prune_sources(state,now):
+        for source,(expires,_rows) in list(state['sources'].items()):
+            if expires<=now:del state['sources'][source]
+
+    def _begin_candidates(self,query):
+        with self._snapshot_lock:
+            self._prune_snapshots(time.monotonic())
+            state=self._snapshot_active.get(query)
+            if state is None:
+                state=self._snapshots.get(query)
+                if state is None:state={'sources':{},'versions':{},'empty_version':0,'pending':0}
+                self._snapshot_active[query]=state
+            state['pending']+=1
+            self._snapshot_sequence+=1
+            return state,self._snapshot_sequence
+
+    def _end_candidates(self,query,state):
+        with self._snapshot_lock:
+            state['pending']-=1
+            if not state['pending']:self._snapshot_active.pop(query,None)
+
+    def _remember_candidates(self,query,source,rows,state,sequence):
+        # Only public candidate metadata lives in memory, never session state or
+        # cover URLs. Keep a private copy before applying the caller's UI limit.
+        snapshot=deepcopy(rows[:self._SNAPSHOT_ROWS])
+        for row in snapshot:row['cover']=''
+        with self._snapshot_lock:
+            now=time.monotonic()
+            self._prune_snapshots(now)
+            # An active query can have been evicted from the bounded LRU while
+            # another route is still pending. Never resurrect its expired rows.
+            self._prune_sources(state,now)
+            versions=state['versions']
+            if sequence<max(versions.get(source,0),state['empty_version']):return
+            # Empty results affect both sources. A late older empty response
+            # cannot erase a newer success from either route.
+            if not rows and sequence<max(versions.values(),default=0):return
+            sources=state['sources']
+            # A valid empty response replaces this route and invalidates older
+            # sibling-route rows. A later live success can populate them again.
+            if not rows:
+                sources.clear()
+                state['empty_version']=sequence
+            versions[source]=sequence
+            sources[source]=(now+self._SNAPSHOT_TTL,snapshot)
+            self._snapshots[query]=state
+            self._snapshots.move_to_end(query)
+            while len(self._snapshots)>self._SNAPSHOT_QUERIES:self._snapshots.popitem(last=False)
+
+    def _cached_candidates(self,query):
+        with self._snapshot_lock:
+            self._prune_snapshots(time.monotonic())
+            state=self._snapshots.get(query)
+            if state is None:return None
+            sources=state['sources']
+            self._snapshots.move_to_end(query)
+            result=[];seen=set()
+            # Merge only after both live routes fail. Full-result metadata wins
+            # duplicate IDs; each route has its own expiry and replacement.
+            for source in ('result','suggestion'):
+                if source not in sources:continue
+                for row in sources[source][1]:
+                    if row['series_id'] in seen:continue
+                    seen.add(row['series_id']);result.append(row)
+                    if len(result)>=self._SNAPSHOT_ROWS:return deepcopy(result)
+            return deepcopy(result)
+
+    def _candidate_rows(self,query,source):
+        path,key=(('/api/search/result','searchList') if source=='result' else
+                  ('/api/search/suggestion','suggestionList'))
+        query=str(query or '').strip()
+        state,sequence=self._begin_candidates(query)
+        try:
+            rows=self._rows(self._get(path,query),key)
+            self._remember_candidates(query,source,rows,state,sequence)
+            return rows
+        finally:
+            self._end_candidates(query,state)
+
     def suggestions(self,query,max_items=8):
-        return self._rows(self._get('/api/search/suggestion',query),'suggestionList')[:max(1,min(8,int(max_items)))]
+        return self._candidate_rows(query,'suggestion')[:max(1,min(8,int(max_items)))]
 
     def search(self,query,max_items=40):
-        return self._rows(self._get('/api/search/result',query),'searchList')[:max(1,min(40,int(max_items)))]
+        return self._candidate_rows(query,'result')[:max(1,min(40,int(max_items)))]
 
     def candidates(self,query):
         """Return a bounded full-result discovery set for season recovery.
@@ -89,7 +192,12 @@ class OfficialWebSearch:
         try:
             result=self.search(query,max_items=40)
         except WebSearchError:
-            result=self._rows(self._get('/api/search/suggestion',query),'suggestionList')[:40]
+            try:
+                result=self._candidate_rows(query,'suggestion')[:40]
+            except WebSearchError:
+                cached=self._cached_candidates(query)
+                if cached is None:raise
+                return cached
         base=parse_season_title(query)
         if not base.safe:return result
         stem=base.base if base.explicit else query
@@ -116,7 +224,7 @@ class OfficialWebSearch:
             if attempts>=16 or time.monotonic()>=deadline or len(result)>=128:return False
             attempts+=1
             try:
-                additional=self._rows(self._get('/api/search/suggestion',target),'suggestionList')
+                additional=self._candidate_rows(target,'suggestion')
             except WebSearchError:
                 return True
             for row in additional:

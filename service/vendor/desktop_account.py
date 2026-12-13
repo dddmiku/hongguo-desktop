@@ -28,6 +28,7 @@ import threading
 import time
 import requests
 from . import hongguo as H
+from device_identity import DeviceIdentityStore, IdentityError
 _DATA_DIR = os.environ['HG_DATA_DIR']
 SESSION_PATH = os.path.join(_DATA_DIR, 'account-session.json')
 PASSPORT_HOST = os.environ.get('HONGGUO_PASSPORT_HOST', 'security.snssdk.com')
@@ -41,104 +42,49 @@ def _digits(n):
     return ''.join((random.choice('0123456789') for _ in range(n)))
 
 def _write_device(data):
-    """原子写设备身份文件（tmp + os.replace），调用方需持有 _device_lock。
-
-    为什么不直接 io.open(...,"w").write(...)：覆盖写期间文件是「已截断但
-    内容不全」的状态，任何并发读者（或本进程被强杀）都会拿到半截 JSON，
-    进而被当成「没有合法设备身份」——那等于永久丢失设备身份（见
-    _device_lock 处的说明）。os.replace 在同一卷上是原子的：
-    读者要么看到旧内容、要么看到新内容，不存在中间态。
-    """
+    """Compatibility writer: fill missing sessions, never replace a tuple/receipt."""
     try:
-        os.makedirs(os.path.dirname(DEVICE_PATH), exist_ok=True)
-        tmp = DEVICE_PATH + '.tmp'
-        with io.open(tmp, 'w', encoding='utf-8') as f:
-            f.write(json.dumps(data, ensure_ascii=False, indent=1))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, DEVICE_PATH)
+        _identity_store().ensure_session_ids(data)
         return True
-    except OSError:
+    except IdentityError:
         return False
 DEVICE_ENV = ('HONGGUO_DEVICE_ID', 'HONGGUO_DEVICE_IID', 'HONGGUO_DEVICE_CDID')
 _device_lock = threading.RLock()
 
 def _session_ids():
-    """真机会带会话 id（形如 <uuid>#<序号>）。缺失时补上并固定。
+    """Return one protocol snapshot; sessions are persisted by its state store."""
+    if callable(identity_loader):
+        return dict(identity_loader())
+    return _identity_store().protocol_identity()
 
-    2026-10-09 修两处：
-      1) 落盘原先被 `and data.get("registered")` 挡住。设备身份来自环境变量
-         或随机兜底时 registered 为假，于是**每次护照请求都会生成一个新的
-         normal_session_id**，与「缺失时补上并固定」的承诺相反。真机每次
-         会话 id 稳定，服务端按 normal_session_cnt_in_day 之类做会话计数，
-         指纹不一致本身就是异常客户端的判据。
-      2) 读改写没有锁、写入非原子（见 _device_lock / _write_device）。
-    """
-    with _device_lock:
-        data = load_device()
-        try:
-            saved = json.loads(io.open(DEVICE_PATH, encoding='utf-8').read())
-        except Exception:
-            saved = {}
-        changed = False
-        for key, suffix in (('normal_session_id', '#1'), ('cold_start_session_id', '')):
-            if not data.get(key):
-                if isinstance(saved, dict) and saved.get(key):
-                    data[key] = saved[key]
-                    continue
-                import uuid
-                data[key] = str(uuid.uuid4()) + suffix
-                changed = True
-        if changed:
-            _write_device(data)
-        return data
+
+def _identity_store():
+    return DeviceIdentityStore(os.path.dirname(DEVICE_PATH))
+
+
+identity_loader = None
+identity_runtime_available = None
 
 def _from_bundled():
-    """随安装包携带的设备身份。
-
-    为什么必须这么做（2026-10-08 实测 + 上游调查结论）：
-      红果的护照接口对 device_id / iid **两个字段一起**校验，未注册的随机值
-      直接 403 + 空 body（前端只看到「非 JSON 响应」）。而**离线注册一台新设备
-      是研究级难题**：
-        * 设备注册接口的签名校验 aid（红果 8662 vs 内置签名器 1967）对不上，
-          实测跨 app 签名被接受（HTTP 200）但返回 device_id=0；
-        * 红果新版 metasec 用 .msp_<sha1> 设备态存储，内容按设备上下文加密，
-          搬过来也解不开；fresh 注册要复现 metasec 的引导握手（网络+VM 保护 crypto）。
-      上游自己的做法也是「让真 app 注册一台，再 grab 它的设备参数入池」。
-      所以分发包直接带一台已注册的设备身份，装完即可用，用户什么都不用做。
-    设备身份不是账号凭据（不带 token/cookie），同一台设备多人登录互不影响；
-    文件缺失或校验失败时自动退回下面的流程。
-    """
-    try:
-        path = os.path.join(os.path.dirname(__file__), 'device-bundled.json')
-        data = json.loads(io.open(path, encoding='utf-8').read())
-    except Exception:
-        return None
-    if not (isinstance(data, dict) and data.get('device_id') and data.get('iid')):
-        return None
-    data.setdefault('registered', True)
-    data.setdefault('source', 'bundled')
-    return data
+    """Shared bundled identities are retired and cannot be inherited."""
+    return None
 
 def load_device():
-    with _device_lock:
-        try:
-            with open(DEVICE_PATH, encoding='utf-8') as handle:
-                device = json.load(handle)
-            if device.get('device_id') and device.get('iid'):
-                return device
-        except (OSError, ValueError, AttributeError):
-            pass
-        device = _from_bundled()
-        if device:
-            _write_device(device)
-            return device
-        return {'registered': False, 'source': 'missing'}
+    try:
+        return dict(identity_loader()) if callable(identity_loader) else _identity_store().load_identity()
+    except IdentityError as error:
+        return {'registered': False, 'source': 'pending', 'error_code': error.code}
 
-def passport_query():
+def passport_query(snapshot=None):
     """护照请求要带的完整设备参数（内容接口那套精简 query 不够用）。"""
     query = dict(PASSPORT_DEVICE_DEFAULTS)
-    query.update(_session_ids())
+    device = _session_ids() if snapshot is None else snapshot
+    profile = device.get('protocol_profile') or {}
+    query.update({key: value for key, value in profile.items() if key in PASSPORT_DEVICE_DEFAULTS})
+    if profile.get('version_code'):
+        query['pv_player'] = profile['version_code']
+    query.update({key: device[key] for key in ('device_id', 'iid', 'cdid', 'normal_session_id', 'cold_start_session_id')
+                  if device.get(key)})
     return query
 SMS_TYPE = os.environ.get('HONGGUO_SMS_TYPE', '24')
 MFA_CODES = (2046, 2139, 2148, 4023)
@@ -358,18 +304,30 @@ def _call(method, path, body=None, extra=None, session=None, host=None, form=Non
     覆盖整个 Cookie 头，把挑战 cookie 冲掉，导致 validate_code 报
     1203/1204（看着像验证码错了，其实是凭据断了）。
     """
+    identity = H.identity_snapshot()
     if passport:
-        merged = dict(passport_query())
+        identity = _session_ids() if identity is None else identity
+        merged = dict(passport_query(identity))
         if extra:
             merged.update(extra)
-        url = H.build_url(path, merged)
+        url = H.build_url(path, merged, identity=identity)
     else:
-        url = H.build_url(path, extra)
+        url = H.build_url(path, extra, identity=identity)
     if host:
         url = re.sub('^https://[^/]+', 'https://' + host, url)
     headers = _headers(session)
+    profile = (identity or {}).get('protocol_profile') or {}
+    if profile.get('user-agent'):
+        headers['user-agent'] = profile['user-agent']
     data = None
     if form is not None:
+        if passport:
+            # A migration may commit between form construction and transport.
+            # Rebind device/profile fields to the exact snapshot used by its URL.
+            from urllib.parse import parse_qsl, urlencode
+            values = dict(parse_qsl(form, keep_blank_values=True))
+            values.update({key: str(value) for key, value in passport_query(identity).items() if key in PASSPORT_BODY_FIELDS})
+            form = urlencode(values)
         data = form.encode('utf-8')
         headers['content-type'] = 'application/x-www-form-urlencoded'
     elif body is not None:
@@ -379,7 +337,7 @@ def _call(method, path, body=None, extra=None, session=None, host=None, form=Non
     if passport:
         for stale in ('x-tt-store-region', 'x-tt-store-region-src'):
             headers.pop(stale, None)
-        headers['user-agent'] = PASSPORT_UA
+        headers['user-agent'] = profile.get('user-agent') or PASSPORT_UA
         headers['lc'] = '101'
         headers['x-vc-bdturing-sdk-version'] = '4.0.3.cn'
         headers['x-ss-req-ticket'] = str(int(time.time() * 1000))
@@ -412,18 +370,17 @@ def _json(response):
         return response.json()
     except ValueError:
         return {'code': -1, 'message': '非 JSON 响应', 'raw': response.text[:300]}
-DEVICE_HINT = '本机缺少随包携带的设备身份文件（device-bundled.json），服务端因此拒绝了这次请求。请重新安装一次安装包（安装程序会把它放回 %s 目录）；若仍不行，请把这个问题反馈给提供安装包的人。'
+DEVICE_HINT = '本机设备身份尚未准备好，请稍后重试。已有账号和观看记录会保留，请勿删除应用数据。'
+DEVICE_RUNTIME_HINT = '本机设备初始化组件不可用，初始化已暂停。请用完整安装包覆盖更新，保留已有账号和观看记录。'
 
 def device_issue():
     """返回 (是否有问题, 提示)。设备身份没拿到时给出可操作的说明。"""
     try:
         dev = load_device()
     except Exception:
-        return (True, DEVICE_HINT % _DATA_DIR)
-    if not dev.get('device_id') or not dev.get('iid'):
-        return (True, DEVICE_HINT % _DATA_DIR)
-    if not dev.get('registered'):
-        return (True, DEVICE_HINT % _DATA_DIR)
+        return (True, DEVICE_HINT)
+    if not dev.get('device_id') or not dev.get('iid') or not dev.get('registered'):
+        return (True, DEVICE_RUNTIME_HINT if identity_runtime_available is False else DEVICE_HINT)
     return (False, '')
 
 def _passport_form_params(mobile=None, code=None, with_device=False):

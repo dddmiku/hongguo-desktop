@@ -230,13 +230,13 @@ try {
   await page.waitForFunction(prior => document.querySelector('video[data-active=true]').muted !== prior, muted);
   check('空格操作焦点静音按钮，保持播放和键盘焦点', !(await geometry()).paused && await mute.evaluate(node => document.activeElement === node));
   await mute.evaluate(node => node.blur());
-  await page.locator('.content-scroll').evaluate(node => { node.scrollTop = 65; });
-  const scroll = await page.locator('.content-scroll').evaluate(node => node.scrollTop);
+   await page.locator('.content-scroll:not([hidden])').evaluate(node => { node.scrollTop = 65; });
+   const scroll = await page.locator('.content-scroll:not([hidden])').evaluate(node => node.scrollTop);
   check('普通模式存在实际滚动位置', scroll > 0, { scroll });
   await page.keyboard.press('t'); await page.waitForSelector('.player-theater');
   await page.keyboard.press('t'); await page.waitForFunction(() => !document.querySelector('.player-theater'));
-  await page.waitForFunction(expected => Math.abs(document.querySelector('.content-scroll').scrollTop - expected) < 1, scroll);
-  check('T退出后恢复原来的浏览位置', Math.abs(await page.locator('.content-scroll').evaluate(node => node.scrollTop) - scroll) < 1);
+   await page.waitForFunction(expected => Math.abs(document.querySelector('.content-scroll:not([hidden])').scrollTop - expected) < 1, scroll);
+   check('T退出后恢复原来的浏览位置', Math.abs(await page.locator('.content-scroll:not([hidden])').evaluate(node => node.scrollTop) - scroll) < 1);
   await page.keyboard.press('t'); await page.waitForSelector('.player-theater');
   await instance.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(960, 680));
   await page.waitForTimeout(150);

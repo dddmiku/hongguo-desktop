@@ -1,6 +1,6 @@
 {
-  "version": "1.4.0",
-  "url": "https://github.com/dddmiku/hongguo-desktop/releases/download/v1.4.0/runtime-win-x64.zip",
-  "sha256": "4f735e7ea01a84646c0e02db37c8f60d8e2da62d9ec99e622fc5395ac5c78b4c",
-  "size": 172448536
+  "version": "1.5.25",
+  "url": "https://github.com/dddmiku/hongguo-desktop/releases/download/v1.5.25/runtime-win-x64.zip",
+  "sha256": "6419cb74c34f69e80b9ec97fadb7c768b69901db90cd5bb7b2ee035af1788a29",
+  "size": 172500120
 }

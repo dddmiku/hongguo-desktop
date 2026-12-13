@@ -19,4 +19,23 @@ describe('片单续页游标',()=>{
     expect(mergeContinuation([row('1'),row('2')],{items:[row('2'),row('3')],hasMore:true,cursor:'next'})).toEqual({items:[row('1'),row('2'),row('3')],hasMore:true,cursor:'next'});
     expect(mergeContinuation([row('1')],{items:[],hasMore:false,cursor:''})).toEqual({items:[row('1')],hasMore:false,cursor:''});
   });
+  it('续页内部重复时保留最先出现的卡片，不改动已展示的前缀',()=>{
+    const prefix = [row('1'),row('2')];
+    const items = [row('2'),row('3'),{id:'3',title:'重复项'},row('4')];
+    const merged = mergeContinuation(prefix,{items,hasMore:true,cursor:'page-3'});
+    expect(merged).toEqual({items:[row('1'),row('2'),row('3'),row('4')],hasMore:true,cursor:'page-3'});
+    expect(merged.items[1]).toBe(prefix[1]);
+    expect(merged.items[2]).toBe(items[1]);
+    expect(prefix).toHaveLength(2);
+    expect(items).toHaveLength(4);
+  });
+  it('旧前缀和续页都重复时按首次出现顺序合并，仍沿用新游标',()=>{
+    const prefix = [row('2'),row('1'),{id:'2',title:'重复前缀'}];
+    const incoming = [row('1'),row('3'),{id:'3',title:'重复续页'}];
+    const merged = mergeContinuation(prefix,{items:incoming,hasMore:true,cursor:'after-six'});
+    expect(merged).toEqual({items:[row('2'),row('1'),row('3')],hasMore:true,cursor:'after-six'});
+    expect(merged.items[0]).toBe(prefix[0]);
+    expect(prefix).toHaveLength(3);
+    expect(incoming).toHaveLength(3);
+  });
 });

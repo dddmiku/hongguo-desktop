@@ -12,6 +12,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from registration_runtime import REQUIRED as REGISTRATION_FILES, verify_layout as verify_registration_layout
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE = ROOT.parent / "hongguo-desktop-maintain" / "_v109" / "extracted" / "backend"
 CAPTURE_FILES = ("libc++_shared.so", "libmetasec_ml.so", "ms_16777218.bin")
@@ -88,7 +90,30 @@ def prepare_ffmpeg(runtime):
     return target
 
 
-def prepare(source=DEFAULT_SOURCE, runtime=None):
+def prepare_registration(source, runtime, *, apk=None, library=None):
+    """Use explicit local sample inputs, or a complete verified component set.
+
+    Never infer an identity from the legacy backend or silently substitute an
+    unrelated ABI/native implementation. This step does not run native or HTTP.
+    """
+    if apk is not None or library is not None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('registration_prepare', ROOT / 'tools/prepare-registration-runtime.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.prepare(runtime, apk=apk, library=library)
+    elif all((runtime / name).is_file() for name in REGISTRATION_FILES):
+        verify_registration_layout(runtime)
+    elif all((source / name).is_file() for name in REGISTRATION_FILES):
+        verify_registration_layout(source)
+        for name in REGISTRATION_FILES:
+            _copy_file(source / name, runtime / name)
+    else:
+        raise RuntimeError('注册编码组件缺失；使用 --registration-apk 或 --registration-library 指定本地已校验来源')
+    verify_registration_layout(runtime)
+
+
+def prepare(source=DEFAULT_SOURCE, runtime=None, *, registration_apk=None, registration_library=None):
     source = Path(source).resolve()
     runtime = Path(runtime or ROOT / "runtime").resolve()
     if runtime == source or source in runtime.parents:
@@ -98,6 +123,7 @@ def prepare(source=DEFAULT_SOURCE, runtime=None):
     for directory in ("python", "jre", "licenses"):
         _copy_tree(source / directory, runtime / directory)
     _copy_file(source / "sign" / "unidbg-sign.jar", runtime / "sign" / "unidbg-sign.jar")
+    prepare_registration(source, runtime, apk=registration_apk, library=registration_library)
     for name in CAPTURE_FILES:
         _copy_file(source / "capture" / "fq_oversea" / name,
                    runtime / "capture" / "fq_oversea" / name)
@@ -124,5 +150,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     parser.add_argument("--runtime", type=Path, default=ROOT / "runtime")
+    registration = parser.add_mutually_exclusive_group()
+    registration.add_argument('--registration-apk', type=Path, help='Explicit local official 7.4.7.32 APK')
+    registration.add_argument('--registration-library', type=Path, help='Explicit native library matching the pinned ARM64 sample')
     arguments = parser.parse_args()
-    prepare(arguments.source, arguments.runtime)
+    prepare(arguments.source, arguments.runtime, registration_apk=arguments.registration_apk,
+            registration_library=arguments.registration_library)

@@ -50,6 +50,7 @@ CFG = json.load(open(CFG_PATH, encoding='utf-8-sig'))
 HOST = CFG['api_host']
 _pool = None
 session_loader = None
+identity_loader = None
 IMAGE_SHRINK = 'W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1h\nZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d\n'
 SIGN_SERVERS = [s.strip() for s in (os.environ.get('SIGN_SERVER') or '').split(',') if s.strip()]
 SIGN_LIST = (os.environ.get('HG_SIGN_LIST') or '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -167,9 +168,29 @@ except Exception:
 # API contracts are unchanged.
 _PLAYBACK_QUERY_PATHS = ('/novel/player/',)
 
-def build_url(path, extra=None, host=None):
-    _hq_ensure_iid()
+def identity_snapshot():
+    """Capture the active tuple/profile once; never mutate CFG piecemeal."""
+    loader = globals().get('identity_loader')
+    return dict(loader()) if callable(loader) else None
+
+
+def identity_query(snapshot):
+    if not snapshot:
+        return {}
+    profile = snapshot.get('protocol_profile') or {}
+    # The profile includes encoder/HTTP metadata which is not part of content query.
+    omitted = {'package', 'user-agent', 'sdk_version', 'sdk_version_code', 'sdk_target_version', 'sdk_flavor', 'git_hash'}
+    query = {key: str(value) for key, value in profile.items() if key not in omitted}
+    query.update({key: str(snapshot[key]) for key in ('device_id', 'iid', 'cdid') if snapshot.get(key)})
+    return query
+
+
+def build_url(path, extra=None, host=None, identity=None):
+    if not callable(globals().get('identity_loader')):
+        _hq_ensure_iid()
     q = dict(CFG['base_query'])
+    snapshot = identity if identity is not None else identity_snapshot()
+    q.update(identity_query(snapshot))
     if _pool:
         q.update(_pool.current()['query'])
     if extra:
@@ -183,8 +204,12 @@ def build_url(path, extra=None, host=None):
     return f'https://{host or HOST}{path}?{qs}'
 
 def _api_once(method, path, body, extra_query, signed=True, host=None):
-    url = build_url(path, extra_query, host)
+    snapshot = identity_snapshot()
+    url = build_url(path, extra_query, host, identity=snapshot)
     headers = dict(CFG['session_headers'])
+    profile = (snapshot or {}).get('protocol_profile') or {}
+    if profile.get('user-agent'):
+        headers['user-agent'] = profile['user-agent']
     if callable(session_loader):
         current = dict(session_loader() or {})
         for source, target in (('cookie', 'cookie'), ('token', 'x-tt-token')):

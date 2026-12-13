@@ -13,6 +13,8 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
+from registration_runtime import REQUIRED as REGISTRATION_REQUIRED, verify_layout as verify_registration_layout
+
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "_work" / "runtime-bootstrap"
 TARGET = ROOT / "runtime"
@@ -23,7 +25,7 @@ REQUIRED = ("python/python.exe", "jre/bin/java.exe", "sign/unidbg-sign.jar", "ff
             "sign/domestic-sign.jar", "capture/domestic/libmetasec_ml.so",
             "capture/domestic/libc++_shared.so", "capture/domestic/sdk-metadata.bin",
             "capture/fq_oversea/libc++_shared.so", "capture/fq_oversea/libmetasec_ml.so",
-            "capture/fq_oversea/ms_16777218.bin")
+            "capture/fq_oversea/ms_16777218.bin", *REGISTRATION_REQUIRED)
 
 
 def digest(file: Path) -> str:
@@ -143,6 +145,7 @@ def verify_layout(directory: Path) -> None:
     licenses = directory / "licenses"
     if not licenses.is_dir() or not any(file.is_file() for file in licenses.rglob("*")):
         raise RuntimeError("运行时缺少第三方许可证目录 licenses/")
+    verify_registration_layout(directory)
 
 
 def extract(archive: Path, staging: Path) -> dict[str, str]:

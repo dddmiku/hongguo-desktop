@@ -14,6 +14,7 @@ import socket
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from urllib.parse import urlsplit
@@ -25,6 +26,29 @@ LEGACY = OWNER + "/hongguo-desktop-releases"
 VERSION = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
 # 仅供旧 1.9.x 更新器比较与固定文件名使用，不是新客户端版本。
 LEGACY_BRIDGE_VERSION = "1.9.15"
+
+# Paths inside the electron-builder NSIS payload, independent of win-unpacked.
+NSIS_PAYLOAD = r"$PLUGINSDIR\app-64.7z"
+BUNDLED_DEVICE = r"resources\service\vendor\device-bundled.json"
+REQUIRED_RESOURCES = (
+    r"resources\service\gateway.py",
+    r"resources\service\device_identity.py",
+    r"resources\service\device_registration.py",
+    r"resources\runtime\python\python.exe",
+    r"resources\runtime\ffmpeg.exe",
+    r"resources\runtime\jre\bin\java.exe",
+    r"resources\runtime\sign\unidbg-sign.jar",
+    r"resources\runtime\sign\domestic-sign.jar",
+    r"resources\runtime\capture\domestic\libmetasec_ml.so",
+    r"resources\runtime\capture\domestic\libc++_shared.so",
+    r"resources\runtime\capture\domestic\sdk-metadata.bin",
+    r"resources\runtime\capture\fq_oversea\libmetasec_ml.so",
+    r"resources\runtime\capture\fq_oversea\libc++_shared.so",
+    r"resources\runtime\capture\fq_oversea\ms_16777218.bin",
+    r"resources\runtime\sign\registration-encoder.jar",
+    r"resources\runtime\capture\registration\libEncryptor.so",
+    r"resources\runtime\licenses\registration-encoder.json",
+)
 
 
 def current_release_notes(path, version):
@@ -154,28 +178,25 @@ def git_auth_env(secret):
     return env
 
 
-def push_source(secret):
-    def git(*args, env=None):
-        subprocess.run(["git", *args], cwd=ROOT, env=env, check=True, timeout=180)
-    if not (ROOT / ".git").is_dir():
-        git("init", "-b", "main")
-        git("config", "user.name", "dddmiku")
-        git("config", "user.email", "dddmiku@users.noreply.github.com")
-        git("remote", "add", "origin", "https://github.com/" + REPO + ".git")
-    git("add", ".")
-    changed = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT).returncode
-    if changed:
-        git("commit", "-m", "fix: fullscreen playback, instant catalog and seamless episode transitions")
+def push_source(secret=None, *, installer=None, sha256=None, source_commit=None):
+    preflight(installer, sha256, source_commit)
+    if secret is None:
+        secret = token()
+        create_repo(secret)
     env = git_auth_env(secret)
     route = proxy()
     args = ["-c", "credential.helper="]
     if route:
         args += ["-c", "http.proxy=" + route]
-    git(*args, "push", "-u", "origin", "main", env=env)
+    # Only transfer the approved commit, even if main advances after preflight.
+    subprocess.run(["git", *args, "push", "--no-follow-tags", "origin", source_commit + ":refs/heads/main"],
+                   cwd=ROOT, env=env, check=True, timeout=180)
 
 
-def upload(repo, release, asset, secret):
+def upload(repo, release, asset, secret, expected_digest=None):
     raw = asset.read_bytes()
+    if expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise RuntimeError("预检后发布资产已变化：" + asset.name)
     url = release["upload_url"].split("{")[0] + "?name=" + asset.name
     started = time.monotonic()
     code, result = request("POST", url, secret, raw=raw, content_type="application/octet-stream")
@@ -188,21 +209,125 @@ def upload(repo, release, asset, secret):
     return result
 
 
-def _draft_release(repo, release_id, tag, secret):
+def _reject_extra_assets(assets, expected_names):
+    """A resumed draft may include documentation, but no other delivery files."""
+    for asset in assets:
+        name = asset["name"]
+        if name in expected_names:
+            continue
+        lower = name.casefold().rstrip(" .")
+        if (lower.endswith((".exe", ".msi", ".msix", ".appx", ".apk", ".apks", ".xapk", ".aab",
+                            ".blockmap", ".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst"))
+                or lower == "releases"
+                or re.search(r"(?:^|[._-])(?:latest|updates?|appcast|feed|manifest|versions?|releases?)"
+                             r"(?:[._-].*)?\.(?:json|ya?ml|xml)$", lower)
+                or re.search(r"(?:^|[._-])(?:(?:sha-?(?:1|224|256|384|512)|md5)(?:[-_]?sums?)?|checksums?)"
+                             r"(?:$|[._-].*\.(?:txt|asc|sig|json)$|\.(?:txt|asc|sig|json)$)", lower)):
+            raise RuntimeError("草稿存在额外的安装包、归档、更新清单或校验文件，请核对后重试")
+
+
+def _draft_release(repo, release_id, tag, secret, expected_names):
     """Read the current state before touching assets; never turn a public release back into a draft."""
     code, release = request("GET", "https://api.github.com/repos/%s/releases/%s" % (repo, release_id), secret)
     if code != 200 or release.get("id") != release_id or release.get("tag_name") != tag:
         raise RuntimeError("无法核对发布草稿，停止修改资产")
     if release.get("draft") is not True:
         raise RuntimeError("该版本已经公开，拒绝覆盖，请递增版本号")
+    _reject_extra_assets(release.get("assets", []), expected_names)
     return release
 
 
-def _asset_matches(remote, local):
+def _asset_matches(remote, local, expected_digest=None):
     # Size alone cannot prove that a previous interrupted upload belongs to this build.
     return (remote.get("state", "uploaded") == "uploaded"
             and remote.get("size") == local.stat().st_size
-            and remote.get("digest") == "sha256:" + hashlib.sha256(local.read_bytes()).hexdigest())
+            and remote.get("digest") == "sha256:" + (expected_digest or _sha256(local)))
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _archive(operation, kind, path, *members, stdout=subprocess.PIPE):
+    """Use 7-Zip's archive parser. Never run the installer or unpack arbitrary paths."""
+    tool = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "7-Zip/7z.exe"
+    if not tool.is_file():
+        tool = next((ROOT / "_work/builder-cache").glob("7zip@*/7zip-win-x64-*/bin/7za.exe"), None)
+    if not tool:
+        raise RuntimeError("缺少本地 7-Zip，无法核验安装包")
+    flags = ["-slt", "-ba"] if operation == "l" else ["-so"]
+    try:
+        return subprocess.run([str(tool), operation, "-t" + kind, "-bd", "-spd", "-sccUTF-8", *flags,
+                               str(path), *members], cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout,
+                              stderr=subprocess.DEVNULL, check=True, timeout=180).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("安装包内容读取失败，停止发布") from None
+
+
+def _member_sizes(kind, path, *members):
+    listing = _archive("l", kind, path, *members).decode("utf-8", errors="replace")
+    sizes = {}
+    for record in re.split(r"\r?\n\r?\n", listing):
+        fields = dict(line.split(" = ", 1) for line in record.splitlines() if " = " in line)
+        name = fields.get("Path", "").replace("/", "\\").casefold()
+        if not name:
+            continue
+        if name in sizes or not fields.get("Size", "").isdecimal():
+            raise RuntimeError("安装包内存在重复或无效条目，停止发布")
+        sizes[name] = int(fields["Size"])
+    return {name: sizes.get(name.casefold(), 0) for name in members}
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
+
+
+def verify_installer(installer):
+    """Check the actual nested payload, keeping device metadata in memory only."""
+    size = _member_sizes("nsis", installer, NSIS_PAYLOAD)[NSIS_PAYLOAD]
+    if not size:
+        raise RuntimeError("安装包缺少 x64 应用归档")
+    work = ROOT / "_work"
+    work.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="publisher-check-", dir=work) as folder:
+        payload = Path(folder) / "app-64.7z"
+        with payload.open("xb") as stream:
+            _archive("x", "nsis", installer, NSIS_PAYLOAD, stdout=stream)
+        if payload.stat().st_size != size:
+            raise RuntimeError("安装包内的应用归档大小不符")
+        sizes = _member_sizes("7z", payload, BUNDLED_DEVICE, *REQUIRED_RESOURCES)
+        if not 0 < sizes[BUNDLED_DEVICE] <= 4096:
+            raise RuntimeError("安装包内设备配置缺失或大小异常")
+        raw = _archive("x", "7z", payload, BUNDLED_DEVICE)
+        try:
+            config = json.loads(raw, object_pairs_hook=_unique_fields)
+        except (ValueError, RecursionError):
+            raise RuntimeError("安装包内设备配置无效") from None
+        if (len(raw) != sizes[BUNDLED_DEVICE] or not isinstance(config, dict)
+                or config.get("registered") is not False or set(config) - {"registered", "source"}
+                or ("source" in config and config["source"] != "per-install-registration-required")):
+            raise RuntimeError("安装包内设备配置含共享身份或未知字段，停止发布")
+        missing = sum(not sizes[name] for name in REQUIRED_RESOURCES)
+        if missing:
+            raise RuntimeError(f"安装包内有 {missing} 个必需运行时文件缺失或为空，停止发布")
+
+
+def verified_ci_installer():
+    """Return one exact path for upload-artifact only after checking the NSIS payload."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", VERSION):
+        raise RuntimeError("安装包版本格式无效")
+    installer = ROOT / "release" / f"hongguo-{VERSION}-setup.exe"
+    if not installer.is_file() or not installer.stat().st_size:
+        raise RuntimeError("当前版本安装包缺失或为空")
+    verify_installer(installer)
+    return installer
 
 
 def verify_runtime_archive(manifest, archive):
@@ -218,7 +343,7 @@ def verify_runtime_archive(manifest, archive):
     actual_size = archive.stat().st_size
     if actual_size != expected_size:
         raise RuntimeError("本地运行时 ZIP 大小与清单不符，停止发布")
-    if hashlib.sha256(archive.read_bytes()).hexdigest().lower() != expected_digest.lower():
+    if _sha256(archive) != expected_digest.lower():
         raise RuntimeError("本地运行时 ZIP 摘要与清单不符，停止发布")
 
 
@@ -244,19 +369,42 @@ def _find_release(repo, tag, secret):
     raise RuntimeError("发布列表过长，无法确定版本是否已存在")
 
 
-def _align_draft_tag(repo, release, tag, source_commit, secret):
-    """An unpublished replacement must expose the same source as its final installer."""
-    base = "https://api.github.com/repos/" + repo
-    code, main = request("GET", base + "/branches/main", secret)
+def _require_pushed_source(repo, source_commit, secret):
+    code, main = request("GET", "https://api.github.com/repos/" + repo + "/branches/main", secret)
     if code != 200 or main.get("commit", {}).get("sha") != source_commit:
         raise RuntimeError("最终源码尚未推送至 main，停止发布")
+
+
+def resolve_tag_commit(repo, ref, secret):
+    """Resolve an existing tag without replacing its annotation or signature."""
+    seen = set()
+    for _ in range(8):
+        obj = ref.get("object") if isinstance(ref, dict) else None
+        if not isinstance(obj, dict) or not re.fullmatch(r"[0-9a-f]{40}", str(obj.get("sha", ""))):
+            raise RuntimeError("已有源码标签对象无效")
+        if obj.get("type") == "commit":
+            return obj["sha"]
+        if obj.get("type") != "tag" or obj["sha"] in seen:
+            raise RuntimeError("已有源码标签未指向提交")
+        seen.add(obj["sha"])
+        code, ref = request("GET", "https://api.github.com/repos/%s/git/tags/%s" % (repo, obj["sha"]), secret)
+        if code != 200:
+            raise RuntimeError("无法核对附注源码标签")
+    raise RuntimeError("附注源码标签层级过深")
+
+
+def _align_draft_tag(repo, release, tag, source_commit, secret, expected_names):
+    """An unpublished replacement must expose the same source as its final installer."""
+    base = "https://api.github.com/repos/" + repo
+    _require_pushed_source(repo, source_commit, secret)
     code, ref = request("GET", base + "/git/ref/tags/" + tag, secret)
     if code == 200:
         old = ref.get("object", {})
-        if old.get("type") != "commit":
-            raise RuntimeError("已有标签不是轻量提交标签，停止修改")
-        if old.get("sha") != source_commit:
-            _draft_release(repo, release["id"], tag, secret)
+        actual_commit = resolve_tag_commit(repo, ref, secret)
+        if actual_commit != source_commit:
+            if old.get("type") != "commit":
+                raise RuntimeError("已有附注标签与最终源码不同，拒绝重写标签")
+            _draft_release(repo, release["id"], tag, secret, expected_names)
             code, ref = request("PATCH", base + "/git/refs/tags/" + tag, secret,
                                 {"sha": source_commit, "force": True})
             if code != 200 or ref.get("object", {}).get("sha") != source_commit:
@@ -264,13 +412,23 @@ def _align_draft_tag(repo, release, tag, source_commit, secret):
             print("草稿源码标签已对齐：", old.get("sha", "")[:8], "->", source_commit[:8])
     elif code != 404:
         raise RuntimeError("无法核对草稿源码标签")
-    _draft_release(repo, release["id"], tag, secret)
+    _draft_release(repo, release["id"], tag, secret, expected_names)
     return source_commit
 
 
-def make_release(repo, assets, notes, secret, version=None, title=None, source_commit=None):
+def make_release(repo, assets, notes, secret, version=None, title=None, source_commit=None, expected_digests=None):
     version = version or VERSION
     tag = "v" + version
+    expected_names = {asset.name for asset in assets}
+    if len(expected_names) != len(assets):
+        raise RuntimeError("发布资产存在重复文件名")
+    for asset in assets:
+        if not asset.is_file():
+            raise RuntimeError("发布资产缺失：" + asset.name)
+    if expected_digests is None:
+        expected_digests = {asset.name: _sha256(asset) for asset in assets}
+    if source_commit:
+        _require_pushed_source(repo, source_commit, secret)
     existing = _find_release(repo, tag, secret)
     if existing is not None:
         if existing.get("draft") is not True:
@@ -286,33 +444,31 @@ def make_release(repo, assets, notes, secret, version=None, title=None, source_c
             "name": title or "红果桌面 " + version, "body": notes, "draft": True, "prerelease": False})
         if code != 201:
             raise RuntimeError("无法创建发布草稿：HTTP %s" % code)
-    if len({asset.name for asset in assets}) != len(assets):
-        raise RuntimeError("发布资产存在重复文件名")
+    _reject_extra_assets(release.get("assets", []), expected_names)
     for asset in assets:
-        if not asset.is_file():
-            raise RuntimeError("发布资产缺失：" + asset.name)
-        release = _draft_release(repo, release["id"], tag, secret)
+        digest = expected_digests[asset.name]
+        release = _draft_release(repo, release["id"], tag, secret, expected_names)
         same = [remote for remote in release.get("assets", []) if remote.get("name") == asset.name]
-        if len(same) == 1 and _asset_matches(same[0], asset):
+        if len(same) == 1 and _asset_matches(same[0], asset, digest):
             print("已复用通过摘要校验的草稿资产：", asset.name)
             continue
         for remote in same:
-            _draft_release(repo, release["id"], tag, secret)
+            _draft_release(repo, release["id"], tag, secret, expected_names)
             code, _ = request("DELETE", "https://api.github.com/repos/%s/releases/assets/%s" % (repo, remote["id"]), secret)
             if code != 204:
                 raise RuntimeError("无法替换草稿资产：" + asset.name)
-        release = _draft_release(repo, release["id"], tag, secret)
-        upload(repo, release, asset, secret)
-    release = _draft_release(repo, release["id"], tag, secret)
+        release = _draft_release(repo, release["id"], tag, secret, expected_names)
+        upload(repo, release, asset, secret, digest)
+    release = _draft_release(repo, release["id"], tag, secret, expected_names)
     for asset in assets:
         uploaded = next((remote for remote in release.get("assets", []) if remote.get("name") == asset.name), None)
         # GitHub returns digest for release assets; no digest means this draft cannot be called verified.
-        if uploaded is None or not _asset_matches(uploaded, asset):
+        if uploaded is None or not _asset_matches(uploaded, asset, expected_digests[asset.name]):
             raise RuntimeError("草稿资产尚未校验完整，保留草稿供重试：" + asset.name)
     metadata = {"draft": False, "make_latest": "true", "name": title or "红果桌面 " + version,
                 "body": notes, "prerelease": False}
     if source_commit:
-        metadata["target_commitish"] = _align_draft_tag(repo, release, tag, source_commit, secret)
+        metadata["target_commitish"] = _align_draft_tag(repo, release, tag, source_commit, secret, expected_names)
     code, result = request("PATCH", "https://api.github.com/repos/%s/releases/%s" % (repo, release["id"]), secret, metadata)
     if code != 200:
         raise RuntimeError("无法公开发布草稿")
@@ -335,20 +491,52 @@ def legacy_feed(secret):
     return feed
 
 
-def publish(secret, legacy=False):
+def preflight(installer, sha256, source_commit):
+    """Local checks shared by check, push and release. No credential or network access."""
+    if not installer:
+        raise RuntimeError("请用 --installer 明确指定已验收的安装包")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", sha256 or ""):
+        raise RuntimeError("请用 --sha256 指定已验收安装包的 SHA-256")
+    if not re.fullmatch(r"[0-9a-f]{40}", source_commit or ""):
+        raise RuntimeError("请用 --source-commit 指定构建时的完整 Git 提交号")
+    installer = Path(installer).resolve()
+    if installer.name != "hongguo-%s-setup.exe" % VERSION:
+        raise RuntimeError("安装包文件名与当前版本不符")
+    if not installer.is_file() or installer.stat().st_size <= 0:
+        raise RuntimeError("安装包缺失或为空")
+    if _sha256(installer) != sha256.lower():
+        raise RuntimeError("安装包摘要与验收记录不符")
+    digests = {installer.name: sha256.lower()}
+    assets = [installer]
+    runtime_manifest = json.loads((ROOT / "runtime-manifest.json").read_text(encoding="utf-8"))
+    if runtime_manifest["version"] == VERSION:
+        archive = installer.parent / "runtime-win-x64.zip"
+        verify_runtime_archive(runtime_manifest, archive)
+        assets.append(archive)
+        digests[archive.name] = runtime_manifest["sha256"].lower()
+    verify_installer(installer)
+    # 7-Zip opens the installer separately for listing and extraction. Ensure
+    # the examined file still matches the approved digest before any writes.
+    if _sha256(installer) != digests[installer.name]:
+        raise RuntimeError("安装包摘要与验收记录不符，预检期间文件已变化")
+    notes = current_release_notes(ROOT / "docs/release-notes.md", VERSION)
+    if subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
+                                "--ignore-submodules=none"], cwd=ROOT).strip():
+        raise RuntimeError("源码包含未提交改动或未跟踪文件，请先审查并提交")
+    if subprocess.check_output(["git", "branch", "--show-current"], cwd=ROOT, text=True).strip() != "main":
+        raise RuntimeError("当前分支不是 main，停止发布")
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != source_commit:
+        raise RuntimeError("构建提交与当前 HEAD 不符")
+    return assets, digests, notes
+
+
+def publish(secret=None, legacy=False, *, installer=None, sha256=None, source_commit=None):
     if legacy:
         raise RuntimeError("hongguo-desktop-releases 已于 2026-11-07 停止维护；常规更新仅发布 PC 新仓库")
-    out = ROOT / "release"
-    installer = out / ("hongguo-%s-setup.exe" % VERSION)
-    if not installer.is_file():
-        raise RuntimeError("安装包尚未构建")
-    archive = out / "runtime-win-x64.zip"
-    runtime_manifest = json.loads((ROOT / "runtime-manifest.json").read_text(encoding="utf-8"))
-    publish_runtime = runtime_manifest["version"] == VERSION
-    if publish_runtime:
-        verify_runtime_archive(runtime_manifest, archive)
-    digest = hashlib.sha256(installer.read_bytes()).hexdigest()
-    notes = current_release_notes(ROOT / "docs/release-notes.md", VERSION)
+    assets, digests, notes = preflight(installer, sha256, source_commit)
+    installer = assets[0]
+    out = installer.parent
+    digest = digests[installer.name]
     platforms = {}
     platforms["windows-x86_64"] = {"version": VERSION, "sha256": digest, "size": installer.stat().st_size,
         "url": "https://github.com/%s/releases/download/v%s/%s" % (REPO, VERSION, installer.name)}
@@ -357,23 +545,37 @@ def publish(secret, legacy=False):
     latest = out / "latest.json"
     latest.write_text(json.dumps(feed, ensure_ascii=False, indent=2), encoding="utf-8")
     checksums = out / "SHA256SUMS.txt"
-    public_assets = [installer, archive] if publish_runtime else [installer]
-    checksums.write_text("\n".join(hashlib.sha256(a.read_bytes()).hexdigest() + "  " + a.name for a in public_assets), encoding="utf-8")
-    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT).strip():
-        raise RuntimeError("源码仍有未提交改动，停止发布")
-    source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    make_release(REPO, [*public_assets, latest, checksums], notes, secret, source_commit=source_commit)
+    checksums.write_text("\n".join(digests[a.name] + "  " + a.name for a in assets), encoding="utf-8")
+    for metadata in (latest, checksums):
+        digests[metadata.name] = _sha256(metadata)
+    if secret is None:
+        secret = token()
+    make_release(REPO, [*assets, latest, checksums], notes, secret, source_commit=source_commit,
+                 expected_digests=digests)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["check", "create", "push", "release", "legacy"],
+                        help="check 仅执行离线预检。check、push、release 均要求以下三个参数")
+    parser.add_argument("--installer", type=Path, help="已验收安装包的完整路径，发布清单写入同目录")
+    parser.add_argument("--sha256", help="验收记录的安装包 SHA-256")
+    parser.add_argument("--source-commit", help="构建时的完整 Git 提交号")
+    args = parser.parse_args(argv)
+    candidate = dict(installer=args.installer, sha256=args.sha256, source_commit=args.source_commit)
+    if args.action == "check":
+        preflight(**candidate)
+        print("离线发布预检通过", VERSION)
+    elif args.action == "create":
+        create_repo(token())
+    elif args.action == "push":
+        push_source(**candidate)
+    else:
+        publish(legacy=args.action == "legacy", **candidate)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["create", "push", "release", "legacy"])
-    action = parser.parse_args().action
-    secret = token()
-    if action == "create":
-        create_repo(secret)
-    elif action == "push":
-        create_repo(secret)
-        push_source(secret)
-    else:
-        publish(secret, legacy=action == "legacy")
+    try:
+        main()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
