@@ -25,7 +25,7 @@ function fixture({ profile, preload, renderer }) {
   const { app, BrowserWindow, ipcMain, session } = require('electron');
   app.setPath('userData', profile);
   app.commandLine.appendSwitch('disable-background-networking');
-  const audit = globalThis.audit = { requests: [], blocked: 0, unexpected: 0 };
+  const audit = globalThis.audit = { requests: [], blocked: 0, unexpected: 0, released: false };
   const sample = n => ({ id: String(91000000 + n), title: `样片 ${n}`, totalEpisodes: 3, cover: '', intro: '', actors: [], tags: [] });
   const result = (...numbers) => ({ items: numbers.map(sample), hasMore: false, cursor: '' });
   ipcMain.handle('fixture:request', async (_event, route) => {
@@ -38,6 +38,11 @@ function fixture({ profile, preload, renderer }) {
       audit.requests.push({ q, cursor, refresh });
       const n = audit.requests.filter(r => r.q === q).length;
       if (q === '首屏重复') {
+        if (cursor === 'after-three' && !audit.released) {
+          return await new Promise(resolve => {
+            audit.releaseContinuation = () => { audit.released = true; resolve(result(1, 3, 3)); };
+          });
+        }
         if (cursor === 'after-three') return result(1, 3, 3);
         return { items: [sample(2), sample(1), { ...sample(2), title: '不应显示' }], hasMore: true, cursor: 'after-three' };
       }
@@ -108,16 +113,19 @@ try {
     await snapshot(empty ? 'empty-revisit' : 'warning-revisit');
   }
   await submit('首屏重复');
-  const more = full.getByRole('button', { name: '加载更多故事' });
-  await expect(more).toBeEnabled();
+  const manualMore = full.getByRole('button', { name: '加载更多故事' });
+  await expect(manualMore).toHaveCount(0);
+  await expect.poll(() => instance.evaluate(() => !!globalThis.audit.releaseContinuation)).toBe(true);
   const first = await titles();
   check('首屏保留先出现的记录和顺序', first.join() === '样片 2,样片 1', first);
+  check('短页自动续页且不显示加载更多按钮', await full.locator('.load-more.loading[data-auto-load]').count() === 1
+    && await manualMore.count() === 0, await instance.evaluate(() => globalThis.audit.requests));
   await snapshot('initial');
-  await more.click();
+  await instance.evaluate(() => globalThis.audit.releaseContinuation());
   await expect(full.locator('.load-more')).toHaveCount(0);
   await expect(full).toContainText('样片 3');
   const merged = await titles();
-  check('续页使用原游标且不重复显示', merged.join() === '样片 2,样片 1,样片 3' &&
+  check('自动续页使用原游标且不重复显示', merged.join() === '样片 2,样片 1,样片 3' &&
     await instance.evaluate(() => globalThis.audit.requests.at(-1).cursor === 'after-three'), merged);
 } finally {
   const audit = instance ? await instance.evaluate(() => globalThis.audit).catch(() => null) : null;

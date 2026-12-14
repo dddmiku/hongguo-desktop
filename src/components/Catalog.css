@@ -31,6 +31,9 @@
 .catalog-browse .catalog-sorts .chip { padding:6px 10px; font-size:11px; }
 .catalog-page .category-shelf+.hero-skeleton { margin-top:0; }
 .catalog-page .feature-layout { margin-bottom:27px; }
+.catalog-page .load-more { min-height:45px; padding:25px 0 0; color:var(--muted); font-size:12px; }
+.catalog-page .load-more>span { display:inline-flex; align-items:center; gap:7px; }
+.catalog-page .load-more.loading { color:var(--brand); }
 @media(max-width:1000px) {
   .category-shelf { padding:8px 10px 10px; }
   .category-shelf-heading { gap:8px; }

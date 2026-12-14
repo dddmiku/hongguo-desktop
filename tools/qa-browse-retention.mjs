@@ -102,6 +102,19 @@ try {
     const list = document.querySelector(selector), scroll = document.querySelector('.content-scroll:not([hidden])');
     return { ids: [...list.querySelectorAll('.series-card')].map(node => node.dataset.seriesId), historyCount: list.querySelectorAll('.history-card').length, scroll: scroll.scrollTop, filters: [...list.querySelectorAll('[aria-pressed=true],[aria-selected=true]')].map(node => node.textContent), input: [...list.querySelectorAll('input,select')].map(node => node.value) };
   }, selector);
+  const autoLoad = async selector => {
+    await page.waitForTimeout(80);
+    await page.waitForFunction(selector => {
+      const list = document.querySelector(selector), button = list?.querySelector('.refresh-button');
+      return !!document.querySelector('.content-scroll:not([hidden])') && !!list && (!button || !button.disabled)
+        && !list.querySelector('.load-more.loading');
+    }, selector, { timeout: 10000 });
+    await page.locator('.content-scroll:not([hidden])').evaluate(async node => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      node.scrollTop = node.scrollHeight;
+      node.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+  };
   async function roundTrip(label, selector, opener, autoplay = false) {
     if (label === 'discover') await page.locator('.content-scroll:not([hidden])').evaluate(node => { node.scrollTop = 650; });
     else await opener.scrollIntoViewIfNeeded();
@@ -141,12 +154,12 @@ try {
       await expect(page.locator(selector + ' .refresh-button')).toBeEnabled();
     }
     for (const count of [48, 72]) {
-      await page.locator(selector).getByRole('button', { name: '加载更多故事' }).click();
+      await autoLoad(selector);
       await expect(page.locator(selector + ' .series-grid .series-card')).toHaveCount(count);
     }
     await roundTrip(mode, selector, page.locator(selector + ' .series-grid .series-poster-button').nth(35));
     const current = await page.locator(selector + ' .series-grid .series-card').count();
-    await page.locator(selector).getByRole('button', { name: '加载更多故事' }).click();
+    await autoLoad(selector);
     await expect(page.locator(selector + ' .series-grid .series-card')).toHaveCount(current + 24);
     const requests = (await state()).requests.filter(row => row.path === ({ browse: '/catalog/browse', rank: '/catalog/rank', recommend: '/catalog/home', search: '/catalog/search' }[mode]));
     check(mode + '从原分页游标继续加载', current === 72 && requests.at(-1).params.cursor === '72', { current, lastCursor: requests.at(-1).params.cursor });

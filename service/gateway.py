@@ -21,12 +21,13 @@ import time
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from provider import ACCOUNT_UID_MAX_LENGTH, Provider, ProviderError
 from qr_login import QrLoginError
+from covers import CoverError, CoverManager
 
 
 def product_version():
@@ -43,8 +44,14 @@ def product_version():
     return "1.0.0"
 
 
-def create_app(provider, token, media_manager=None, signer_ok=lambda: True):
+def create_app(provider, token, media_manager=None, signer_ok=lambda: True, cover_manager=None):
     app = FastAPI(title="红果桌面播放服务", docs_url=None, redoc_url=None, openapi_url=None)
+
+    if cover_manager is None:
+        data_dir = getattr(provider, "data_dir", None)
+        if isinstance(data_dir, (str, os.PathLike)):
+            cover_manager = CoverManager(Path(data_dir) / "cover-cache")
+    app.state.cover_manager = cover_manager
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
@@ -216,6 +223,24 @@ def create_app(provider, token, media_manager=None, signer_ok=lambda: True):
             raise ProviderError("INPUT_INVALID", "收藏状态不正确", 400)
         return provider.favorite(payload.get("seriesId"), payload["favorite"], payload.get("expectedUid"))
 
+    if cover_manager is not None:
+        @app.get("/catalog/cover")
+        def cover(url: str = Query(...)):
+            try:
+                image = cover_manager.get(url)
+            except CoverError as error:
+                return JSONResponse(
+                    {"error": {"code": error.code, "message": error.message}},
+                    status_code=error.status,
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                )
+            return Response(
+                image,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=86400",
+                         "X-Content-Type-Options": "nosniff"},
+            )
+
     if media_manager is not None:
         from media import mount_media
         mount_media(app, media_manager)
@@ -345,7 +370,7 @@ def main():
         raise RuntimeError("Managed desktop launch is required")
     stop, finished = threading.Event(), threading.Event()
     signer = OwnedSigner(runtime)
-    state = {"server": None, "provider": None, "media": None}
+    state = {"server": None, "provider": None, "media": None, "covers": None}
 
     def shutdown():
         stop.set()
@@ -354,6 +379,8 @@ def main():
             state["provider"].close()
         if state["media"]:
             state["media"].close()
+        if state["covers"]:
+            state["covers"].close()
         if state["server"]:
             state["server"].should_exit = True
 
@@ -396,7 +423,9 @@ def main():
             ffmpeg = runtime / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
         manager = MediaManager(provider, data, ffmpeg, secrets.token_hex(32), max_workers=2)
         state["media"] = manager
-        server = uvicorn.Server(uvicorn.Config(create_app(provider, token, manager, signer.alive),
+        covers = CoverManager(data / "cover-cache")
+        state["covers"] = covers
+        server = uvicorn.Server(uvicorn.Config(create_app(provider, token, manager, signer.alive, cover_manager=covers),
             host="127.0.0.1", port=port, log_config=None, access_log=False, log_level="critical",
             timeout_graceful_shutdown=2))
         state["server"] = server

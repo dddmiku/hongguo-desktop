@@ -63,11 +63,12 @@ try {
   await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.locator('.theme-options').getByRole('button', { name: '深色', exact: true }).click();
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
-  await page.getByRole('button', { name: '发现', exact: true }).click();
+  await page.getByRole('button', { name: '探索片库', exact: true }).click();
   const panel = await page.evaluate(() => window.hongguo.request('/catalog/filters?genre=short_play'));
   const themes = panel.filters.groups.find(group => group.type === 'category_dim_theme').items;
   const ids = Object.fromEntries(themes.map(option => [option.name, option.id]));
-  check('分类面板来自真实上游且保留三维选项', ['动作', '爱情', '年代', '传奇'].every(name => ids[name]) && panel.filters.groups.length === 3,
+  check('分类面板来自真实上游且保留三维选项', ['动作', '爱情', '年代', '传奇'].every(name => ids[name])
+    && ['category_dim_theme', 'category_dim_role', 'category_dim_epoch'].every(type => panel.filters.groups.some(group => group.type === type)),
     { groups: panel.filters.groups.map(group => ({ type: group.type, name: group.name, count: group.items.length })), shortcutIds: Object.fromEntries(['动作', '爱情', '年代', '传奇'].map(name => [name, ids[name]])) });
   await page.waitForSelector('.category-theme button', { timeout: 90000 });
   const reset = page.getByRole('button', { name: '重置筛选', exact: true });
@@ -80,7 +81,11 @@ try {
   const love = await chooseTheme('爱情', ids['爱情']);
   check('爱情题材真实提供后续页', love.hasMore && !!love.cursor, { hasMore: love.hasMore });
   const beforeMore = await requestCount();
-  await page.getByRole('button', { name: '加载更多故事', exact: true }).click();
+  await page.locator('.content-scroll:not([hidden])').evaluate(async node => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    node.scrollTop = node.scrollHeight;
+    node.dispatchEvent(new Event('scroll'));
+  });
   const second = await waitRequest(beforeMore, url => url.pathname === '/catalog/browse' && url.searchParams.get('theme') === ids['爱情'] && !!url.searchParams.get('cursor'));
   await rendered(second);
   const unique = new Set([...love.items, ...second.items].map(item => item.id));
@@ -91,13 +96,12 @@ try {
   await chooseTheme('传奇', ids['传奇']);
 
   let before = await requestCount();
-  await page.getByRole('button', { name: '探索片库', exact: true }).click();
-  let row = await waitRequest(before, url => url.pathname === '/catalog/browse' && url.searchParams.get('genre') === 'short_play');
-  await rendered(row);
+  let row;
   if (await reset.count()) { before = await requestCount(); await reset.click(); row = await waitRequest(before, url => url.pathname === '/catalog/browse' && !url.searchParams.get('theme') && !url.searchParams.get('setting') && !url.searchParams.get('background')); await rendered(row); }
+  if (!row) throw new Error('重置筛选入口未出现');
   if (await page.getByRole('button', { name: '全部分类', exact: true }).count()) await page.getByRole('button', { name: '全部分类', exact: true }).click();
-  const grid = await page.locator('.category-theme .category-options').evaluate(node => ({ display: getComputedStyle(node).display, columns: getComputedStyle(node).gridTemplateColumns.split(' ').length, count: node.children.length }));
-  check('展开分类展示真实多列题材、设定和背景', grid.display === 'grid' && grid.columns >= 4 && await page.getByRole('group', { name: '设定', exact: true }).isVisible() && await page.getByRole('group', { name: '背景', exact: true }).isVisible(), grid);
+  const grid = await page.locator('.category-theme .category-options').evaluate(node => ({ display: getComputedStyle(node).display, wrap: getComputedStyle(node).flexWrap, count: node.children.length }));
+  check('分类默认完整展开并展示真实题材、设定和背景', grid.display === 'flex' && grid.wrap === 'wrap' && grid.count >= 25 && await page.getByRole('group', { name: '设定', exact: true }).isVisible() && await page.getByRole('group', { name: '背景', exact: true }).isVisible(), grid);
 
   const backgrounds = panel.filters.groups.find(group => group.type === 'category_dim_epoch').items;
   const modern = backgrounds.find(option => option.name === '现代') || backgrounds[0];
@@ -126,7 +130,8 @@ try {
   await page.getByRole('tab', { name: '真人短剧', exact: true }).click();
   row = await waitRequest(before, url => url.pathname === '/catalog/browse' && url.searchParams.get('genre') === 'short_play' && url.searchParams.get('setting') === role.id && url.searchParams.get('background') === modern.id);
   await rendered(row);
-  check('返回真人分类恢复原设定、背景和展开状态', await page.getByRole('group', { name: '设定', exact: true }).getByRole('button', { name: role.name, exact: true }).getAttribute('aria-pressed') === 'true' && await page.getByRole('button', { name: '收起分类', exact: true }).count() === 1, { route: row.route });
+  check('返回真人分类恢复原设定、背景和完整展开状态', await page.getByRole('group', { name: '设定', exact: true }).getByRole('button', { name: role.name, exact: true }).getAttribute('aria-pressed') === 'true'
+    && await page.locator('.category-shelf.expanded').count() === 1 && await page.getByRole('button', { name: '收起分类', exact: true }).count() === 0, { route: row.route });
 
   const expectedTitles = row.items.map(item => item.title);
   await page.getByRole('button', { name: '我的收藏', exact: true }).click();
@@ -136,13 +141,13 @@ try {
   const visibleTitles = await page.locator('.catalog-page .series-title').allTextContents();
   check('离开片库再返回恢复缓存片单与筛选', expectedTitles.every(title => visibleTitles.includes(title)) && await page.getByRole('group', { name: '背景', exact: true }).getByRole('button', { name: modern.name, exact: true }).getAttribute('aria-pressed') === 'true', { ms: Date.now() - returning, count: visibleTitles.length });
   await page.reload();
-  await page.getByRole('button', { name: '探索片库', exact: true }).click();
+  await page.locator('.top-nav').getByRole('button', { name: '探索片库', exact: true }).click();
   await page.locator('.catalog-page .series-card').first().waitFor({ timeout: 1200 });
   check('重启页面保留公开分类偏好与片单缓存', await page.getByRole('group', { name: '背景', exact: true }).getByRole('button', { name: modern.name, exact: true }).getAttribute('aria-pressed') === 'true');
   await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.locator('.theme-options').getByRole('button', { name: '浅色', exact: true }).click();
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
-  await page.getByRole('button', { name: '探索片库', exact: true }).click();
+  await page.locator('.top-nav').getByRole('button', { name: '探索片库', exact: true }).click();
   await page.locator('.content-scroll').evaluate(node => { node.scrollTop = 0; });
   await page.screenshot({ path: path.join(out, 'expanded-light.png') });
   await instance.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(960, 800));

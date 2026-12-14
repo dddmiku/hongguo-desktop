@@ -134,4 +134,48 @@ describe('内容服务进程监督', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
     const stop = service.stop(); workers[0].exit(); await stop;
   });
+
+  it('only fetches converter images for allowlisted HEIC covers with bounded JPEG bytes', async () => {
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const fetchMock = vi.fn(async () => new Response(jpeg, { headers: { 'Content-Type': 'image/jpeg; charset=binary' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const service = supervisor();
+    const ready = service.start(); await turn(); workers[0].announce(54002); await ready;
+    const source = 'https://p3-reading-sign.fqnovelpic.com/asset~tplv:400:0.heic?x-expires=1&x-signature=a%2Bb';
+    const image = await service.coverImage(source);
+    expect([...image.body]).toEqual([...jpeg]);
+    expect(image.contentType).toBe('image/jpeg');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'http://127.0.0.1:54002/catalog/cover?url=' + encodeURIComponent(source),
+      expect.objectContaining({
+        headers: { Authorization: expect.stringMatching(/^Bearer [a-f0-9]{64}$/) },
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    await expect(service.coverImage('https://example.com/a.heic')).rejects.toThrow('封面地址不受支持');
+    const stop = service.stop(); workers[0].exit(); await stop;
+  });
+
+  it('rejects failed, non-JPEG, declared-oversize and actual-oversize cover responses', async () => {
+    const service = supervisor();
+    const ready = service.start(); await turn(); workers[0].announce(54002); await ready;
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const source = 'https://p3-reading-sign.fqnovelpic.com/a.heic';
+    for (const response of [
+      new Response(null, { status: 502 }),
+      new Response('{"error":"x"}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      new Response(new Uint8Array([1]), { headers: { 'Content-Type': 'image/jpeg', 'Content-Length': String(4 * 1024 * 1024 + 1) } }),
+    ]) {
+      fetchMock.mockResolvedValueOnce(response);
+      await expect(service.coverImage(source)).rejects.toThrow('封面加载失败');
+    }
+    fetchMock.mockResolvedValueOnce(new Response(new Uint8Array(4 * 1024 * 1024 + 1), {
+      headers: { 'Content-Type': 'image/jpeg' },
+    }));
+    await expect(service.coverImage(source)).rejects.toThrow('封面加载失败');
+    fetchMock.mockRejectedValueOnce(new Error('network detail should not escape'));
+    await expect(service.coverImage(source)).rejects.toThrow('封面加载失败，请稍后重试');
+    const stop = service.stop(); workers[0].exit(); await stop;
+  });
 });

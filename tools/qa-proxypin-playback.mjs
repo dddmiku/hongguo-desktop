@@ -446,10 +446,14 @@ try{
     undefined,{timeout:120000});
   catalogPagesLoaded=1;
   for(let continuation=0;continuation<2;continuation++){
-    const more=page.locator('.catalog-browse').getByRole('button',{name:'加载更多故事',exact:true});
-    if(!await more.count())break;
+    const sentinel=page.locator('.catalog-browse .load-more[data-auto-load]');
+    if(!await sentinel.count())break;
     const count=await page.locator('.catalog-browse .series-card').count();
-    await more.click();
+    await page.locator('.content-scroll:not([hidden])').evaluate(async node=>{
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      node.scrollTop=node.scrollHeight;
+      node.dispatchEvent(new Event('scroll'));
+    });
     await page.waitForFunction(previous=>document.querySelectorAll('.catalog-browse .series-card').length>previous||
       !document.querySelector('.catalog-browse .load-more')||!!document.querySelector('.catalog-browse .catalog-warning'),count,
       {timeout:120000});

@@ -1,3 +1,23 @@
+# 1.5.26 HEIC 封面恢复与滚动自动续页验收
+
+2026-12-15（Asia/Shanghai），Windows 10 x64。使用独立合成数据与已登记的自有匿名 QA 数据，不读取、覆盖或清理正式用户档案。
+
+- `npm run verify`：类型检查通过，44 个测试文件、490/490 单元测试通过。便携 Python 服务套件共 551 项，OK（skipped=6）；工具套件 83/83 通过。
+- 滚动续页确定性回归：真实生产 renderer + 受控 IPC 的 `tools/qa-catalog-autoload.mjs` 33/33 通过；从最终安装包独立提取的 `dist/index.html` 复跑仍为 33/33。覆盖推荐、搜索、探索片库与排行榜无手动加载更多按钮、首屏不提前取页、滚动触发、连续滚动只发一个在途请求、顺序与去重、失败停住并可手动重试、重复游标不循环、切换搜索词/榜单重置、加载后窗口放大为短页仍自动补齐，以及播放返回保持列表组件、44 部作品、滚动位置与请求数。
+- 生产 App 生命周期回归 `tools/qa-browse-retention.mjs` 30/30 通过：探索、榜单、推荐、搜索、历史、收藏和发现页从详情/播放返回均保留原组件、项目、筛选和滚动位置；四个目录页均从原游标继续加载。接入自动续页时，该回归复现了页面切换后“作品数、游标、加载状态恰好相同”导致监听未重绑定的竞态；改用内容修订号后复验通过。
+- 受控分页回归：`qa-catalog-initial` 8/8、`qa-catalog-pagination` 6/6、`qa-search-pagination` 8/8、`qa-series-pagination` 16/16；覆盖短页自动补齐、过期游标自动恢复、错误保留与重试、特殊字符游标编码、跨榜迟到响应隔离及结束状态。
+- 真实公网目录回归：`qa-series-rank.mjs` 33/33，推荐榜 50→85 部、新季榜 50→99 部，均由滚动自动续页完成并保持真实名次与封面解码；`qa-categories.mjs` 18/18，爱情题材从 18 部自动续到 36 部，分类筛选、组合、缓存与窄窗口无横向溢出通过。
+- 最终安装包提取 EXE 的真实搜索回归 `tools/qa-catalog-autoload-live.mjs` 3/3：首屏 10 部且仅一次首屏请求，滚动到底部后自动发出游标请求（HTTP 200，约 1210ms）并追加至 19 部，无手动按钮、无警告、无渲染异常。该脚本只使用自有匿名 QA 档案。
+- 最终安装包提取 EXE 的冷缓存封面回归 `tools/qa-cover-images.mjs` 14/14：147/147 个 `/catalog/cover` 请求均为有界 JPEG，0 失败，最大耗时 7755ms；发现 28/28、片库与自动补齐后 36/36、详情 1/1、排行自动续页后 99/99 全部解码，刷新后排行 50/50 全部解码，无占位图。白名单外自定义协议被拒绝且后端调用数为 0。滚动过程中同时验证片库和排行榜自动续页后新增封面正常加载。
+- 最终安装器 `_work/release-1.5.26-final/hongguo-1.5.26-setup.exe` 为 267796688 字节，SHA-256 `03b7ff7601074daf4ff586af406b2ecd3d1b289520b703d835f9e7a47fcd7090`。NSIS 内嵌归档 CRC 通过，独立提取后 3121 个文件与 `release/win-unpacked` 逐字节一致；解包 `app.asar`（70211009 字节，SHA-256 `ef58e970d96d7ed69d1a32471561176dd5a6ca4b7df1b2fa1d90fe894aa5362a`）后，68 个 renderer 文件、4 个 Electron 文件、3 个资源文件、30 个服务文件与工作区构建/源码逐字节一致。版本为 1.5.26，确认包含 HEIC 协议、封面服务、封面缓存预算修复、自动续页及窗口放大补页标记，且打包 renderer 不再包含旧的手动加载按钮文案。
+- 固定运行时继续使用 1.5.25 清单：`release/runtime-win-x64.zip` 为 172500120 字节，SHA-256 `6419cb74c34f69e80b9ec97fadb7c768b69901db90cd5bb7b2ee035af1788a29`。ZIP CRC 通过，安装包内 3015 个运行时文件与归档逐文件一致，没有额外日志或缓存文件。`release/latest.yml` 的版本、大小与 SHA-512 与最终安装器一致。
+
+封面转码并发固定为 12、单请求等待预算为 30 秒；若上游极端缓慢导致多波排队，靠后的请求可能先返回 504，后台转换与缓存仍会完成，之后可重试。本轮真实冷缓存最大耗时 8.2 秒，未触发该边界。
+
+完整机器可读证据：`_work/catalog-autoload/result.json`、`_work/release-1.5.26-final/qa-autoload-extracted/result.json`、`_work/release-1.5.26-final/qa-live-search/result.json`、`_work/release-1.5.26-final/qa-cover-cold/result.json`、`_work/browse-retention/result.json`、`_work/category-ui-qa/result.json`、`_work/series-rank-qa/source/result.json` 与 `_work/release-1.5.26-final/content-audit.json`。
+
+本轮没有覆盖正式用户已安装应用，也没有执行真实短信/MFA、登录后云端写入或正式档案升级；直接覆盖安装由发布后的用户端更新流程完成。所有实时读取均来自公开目录接口，匿名 QA 设备与合成夹具分开记录。
+
 # 1.5.25 连续修复与完整安装器验收
 
 2026-12-13（Asia/Shanghai），Windows 10 x64。使用独立且持久的匿名 QA 数据，不读取或重置用户档案；后续运行复用同一已提交设备，注册次数始终为 1。

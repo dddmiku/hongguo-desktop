@@ -1,6 +1,7 @@
 import { AlertCircle, Check, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { imageSource } from '../../shared/cover-url';
 
 export const message = (error: unknown) => {
   let text=error instanceof Error?error.message:String(error);
@@ -45,5 +46,5 @@ export function Dialog({ children, title, onClose, wide = false, drawer = false 
 
 export function Poster({ cover, title, className = '', priority = false }: { cover: string; title: string; className?: string; priority?: boolean }) {
   const [failedCover, setFailedCover] = useState('');
-  return cover && failedCover !== cover ? <img className={`poster ${className}`} src={cover} alt={title} loading={priority ? 'eager' : 'lazy'} fetchPriority={priority ? 'high' : 'auto'} decoding="async" onError={() => setFailedCover(cover)} /> : <div className={`poster poster-placeholder ${className}`} aria-label={title}>{title.slice(0, 1)}</div>;
+  return cover && failedCover !== cover ? <img className={`poster ${className}`} src={imageSource(cover)} alt={title} loading={priority ? 'eager' : 'lazy'} fetchPriority={priority ? 'high' : 'auto'} decoding="async" onError={() => setFailedCover(cover)} /> : <div className={`poster poster-placeholder ${className}`} aria-label={title}>{title.slice(0, 1)}</div>;
 }

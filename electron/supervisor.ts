@@ -4,8 +4,10 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { APP_VERSION } from '../shared/meta';
 import type {PlaybackTraceInput} from '../shared/playback-diagnostics';
+import { isHeicCoverUrl } from '../shared/cover-url';
 
 type SupervisorOptions = { startupTimeoutMs?: number; shutdownTimeoutMs?: number; killTimeoutMs?: number;diagnostic?:(event:PlaybackTraceInput)=>unknown };
+const MAX_COVER_BYTES = 4 * 1024 * 1024;
 class ContentRequestError extends Error {
   constructor(message:string,readonly kind:'http'|'protocol',readonly status:number,readonly code:string){super(message);this.name='ContentRequestError';}
 }
@@ -169,6 +171,38 @@ export class Supervisor {
     if (!response.ok) throw new ContentRequestError(data?.error?.message || data?.detail?.message ||
       (typeof data?.detail === 'string' ? data.detail : '请求失败，请重试'),'http',response.status,typeof data?.error?.code==='string'?data.error.code:'MEDIA_HTTP_'+response.status);
     return data as T;
+  }
+
+  /** Fetch a pre-validated HEIC cover through the authenticated local converter. */
+  async coverImage(source: string): Promise<{ body: Uint8Array; contentType: 'image/jpeg' }> {
+    if (!isHeicCoverUrl(source)) throw new Error('封面地址不受支持');
+    if (this.stopping) throw new Error('客户端正在退出');
+    await this.start();
+    if (this.stopping) throw new Error('客户端正在退出');
+    let response: Response;
+    try {
+      response = await fetch(`http://127.0.0.1:${this.port}/catalog/cover?url=${encodeURIComponent(source)}`, {
+        headers: { Authorization: `Bearer ${this.token}` },
+        signal: AbortSignal.timeout(40000),
+      });
+    } catch {
+      throw new Error('封面加载失败，请稍后重试');
+    }
+    const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+    const declared = Number(response.headers.get('content-length'));
+    if (!response.ok || contentType !== 'image/jpeg'
+        || (Number.isFinite(declared) && declared > MAX_COVER_BYTES)) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error('封面加载失败，请稍后重试');
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await response.arrayBuffer());
+    } catch {
+      throw new Error('封面加载失败，请稍后重试');
+    }
+    if (!bytes.length || bytes.length > MAX_COVER_BYTES) throw new Error('封面加载失败，请稍后重试');
+    return { body: bytes, contentType: 'image/jpeg' };
   }
 
   stop(): Promise<void> {

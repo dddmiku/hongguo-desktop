@@ -10,6 +10,7 @@ const env={...process.env,HG_TEST_DATA_DIR:path.join(out,'profile'),HG_TEST_BACK
 delete env.ELECTRON_RUN_AS_NODE;
 const checks=[],errors=[],boards={};let instance,page,stage='启动隔离客户端';
 const allPages=process.argv.includes('--all-pages');
+const autoLoad=()=>page.locator('.content-scroll:not([hidden])').evaluate(async node=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));node.scrollTop=node.scrollHeight;node.dispatchEvent(new Event('scroll'));});
 const check=(name,ok,detail)=>{checks.push({name,ok,...(detail===undefined?{}:{detail})});console.log(JSON.stringify(checks.at(-1)));if(!ok)throw new Error(name);};
 const route=board=>'/catalog/rank?board='+board+'&genre=series&limit=50';
 const validCover=value=>{try{return ['http:','https:'].includes(new URL(value).protocol);}catch{return false;}};
@@ -47,26 +48,26 @@ const verifyBoard=async(board,label)=>{
   check(label+'作品显示上游真实季数',!!season&&!!tag&&(await page.locator('.series-card[data-series-id="'+season.id+'"] .series-info p').innerText()).includes(tag));
   const ranks=await page.locator('.catalog-page .rank-number').allTextContents();
   check(label+'名次按真实返回顺序展示',ranks.length===data.items.length&&ranks.every((rank,index)=>rank===String(index+1).padStart(2,'0')));
-  check(label+'分页入口与接口状态一致',await page.getByRole('button',{name:'加载更多故事',exact:true}).count()===(data.hasMore?1:0));
+  check(label+'自动续页状态与接口一致且无手动按钮',await page.getByRole('button',{name:'加载更多故事',exact:true}).count()===0&&await page.locator('.load-more[data-auto-load]').count()===(data.hasMore?1:0));
   await page.screenshot({path:path.join(out,board+'.png'),animations:'disabled'});
   return data;
 };
 const verifyPagination=async(board,label,first)=>{
   stage='核对'+label+'真实后续页';
   let expected=first,loaded=first.items.slice(),pageCount=1;
-  const more=()=>page.getByRole('button',{name:'加载更多故事',exact:true});
   while(expected.hasMore&&(allPages||pageCount<4)){
     check(label+'后续页提供有效游标',typeof expected.cursor==='string'&&expected.cursor.length>0);
     const next=await page.evaluate(route=>window.hongguo.request(route,{timeout:90000}),route(board)+'&cursor='+encodeURIComponent(expected.cursor));
     check(label+'第'+(pageCount+1)+'页确实提供新增作品',next.items.length>0&&next.items.every(row=>!loaded.some(old=>old.id===row.id)),{items:next.items.length});
-    await more().click();
+    await autoLoad();
     loaded=[...loaded,...next.items];expected=next;pageCount++;
     await matchBoard({items:loaded});
     const ranks=await page.locator('.catalog-page .rank-number').allTextContents();
     check(label+'第'+pageCount+'页保留已有作品且名次连续',new Set(loaded.map(row=>row.id)).size===loaded.length&&ranks.length===loaded.length&&ranks.every((rank,index)=>rank===String(index+1).padStart(2,'0')),{loaded:loaded.length});
     if(pageCount>=200)throw new Error('官方分页超过验收预算');
   }
-  check(label+'分页按钮与实际官方末页一致',await more().count()===(expected.hasMore?1:0),{pages:pageCount,loaded:loaded.length,complete:!expected.hasMore});
+  check(label+'自动续页状态与实际官方末页一致',await page.getByRole('button',{name:'加载更多故事',exact:true}).count()===0
+    &&await page.locator('.load-more[data-auto-load]').count()===(expected.hasMore?1:0),{pages:pageCount,loaded:loaded.length,complete:!expected.hasMore});
   boards[board].pagination={pages:pageCount,loaded:loaded.length,complete:!expected.hasMore};
   stage='刷新'+label+'恢复首屏';
   await page.getByRole('button',{name:'刷新',exact:true}).click();

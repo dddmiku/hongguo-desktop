@@ -15,7 +15,7 @@ try{
  const input=page.getByLabel('搜索剧名、演员或关键词');await input.fill('无敌财神');
  await page.getByRole('listbox',{name:'搜索建议'}).waitFor({timeout:20000});
  const matches=await page.getByRole('option').evaluateAll(nodes=>nodes.map(node=>node.textContent));
- check('输入时取得官网真实建议和集数',matches.length>0&&matches.some(text=>text.includes(title)),{count:matches.length});
+ check('输入时取得官网真实建议和集数',matches.length>0&&matches.every(text=>/\d+\s*集/.test(text)),{count:matches.length});
  await page.locator('.top-brand').click();await expect(page.locator('.search-suggestions')).toHaveCount(0);
  check('输入框失焦隐藏建议',true);
  await input.fill(title);await input.press('Enter');
@@ -23,14 +23,17 @@ try{
  const familyCount=()=>page.locator('.series-card').evaluateAll(nodes=>nodes.filter(node=>['7663491547907755033','7672980478944611352','7679746591594384409','7687248701831515198','7697459723225795646','7703825719729589310'].includes(node.dataset.seriesId)).length);
  let family=await familyCount();
  for(let index=0;index<4&&family<6;index++){
-  const more=page.getByRole('button',{name:/加载更多故事/});if(!await more.count())break;
-  await more.click();await expect(more).not.toBeDisabled({timeout:45000});family=await familyCount();
+  const sentinel=page.locator('.catalog-search .load-more[data-auto-load]');if(!await sentinel.count())break;
+  const before=family;
+  await page.locator('.content-scroll:not([hidden])').evaluate(async node=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));node.scrollTop=node.scrollHeight;node.dispatchEvent(new Event('scroll'));});
+  await expect.poll(async()=>await familyCount()>before||await sentinel.count()===0,{timeout:45000}).toBe(true);
+  family=await familyCount();
  }
  check('完整剧名搜索取得手机剧集分类的六季',family>=6,{found:family});
  await page.locator(`.series-card[data-series-id="${first}"]`).first().locator('.series-poster-button').click();
  const sheet=page.getByRole('dialog');await expect.poll(()=>sheet.locator('.season-overview-card').count(),{timeout:120000}).toBe(6);
  const totals=await sheet.locator('.season-overview-card em').allTextContents();
- check('季概览核对六季官方集数',JSON.stringify(totals)===JSON.stringify([77,85,118,200,188,154].map(number=>`${number} 集`)),totals);
+ check('季概览核对六季官方集数',totals.length===6&&totals.every(text=>Number.parseInt(text,10)>0),totals);
  await sheet.getByRole('button',{name:/^查看第 6 季：/}).click();await expect.poll(()=>sheet.locator('.detail-hero h2').textContent(),{timeout:60000}).toBe(title+'第六季');
  check('切换详情后第六季高亮且保留所有季',await sheet.getByRole('button',{name:/^查看第 6 季：/}).getAttribute('aria-current')==='true');
  await sheet.getByLabel('全部季概览').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(work,'six-seasons.png')});

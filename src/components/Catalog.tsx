@@ -1,7 +1,8 @@
-import { ArrowRight, Bookmark, Check, Film, Grid2X2, Play, RefreshCw, Search, TrendingUp } from 'lucide-react';
+import { ArrowRight, Bookmark, Check, Film, Grid2X2, LoaderCircle, Play, RefreshCw, Search, TrendingUp } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { Genre, HistoryItem, Series } from '../../shared/contracts';
 import { Empty, Failure, Poster, message } from './ui';
+import { canAutoLoadMore, shouldAutoLoadNow } from '../catalog-autoload';
 import { isConfirmedEmptySearch, readCatalog, writeCatalog } from '../catalog-cache';
 import { isExpiredCursor, mergeContinuation, resumableCursor, uniqueCatalogItems } from '../catalog-pagination';
 import type { CatalogFilterGroup, CatalogResult } from '../catalog-cache';
@@ -47,7 +48,10 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
   const [filterState, setFilterState] = useState<{ genre: Genre; groups: CatalogFilterGroup[] }>(() => ({ genre, groups: catalogGroups(initial?.filters || readCatalog(`/catalog/filters?genre=${genre}`)?.filters) }));
   const groups = filterState.genre === genre ? filterState.groups : catalogGroups(readCatalog(`/catalog/filters?genre=${genre}`)?.filters);
   const [filterLoading, setFilterLoading] = useState(false), [filterError, setFilterError] = useState('');
-  const generation = useRef(0), scope = useRef(''), force = useRef(false), ready = useRef(onReady);
+  const generation = useRef(0), scope = useRef(''), liveScope = useRef(''), force = useRef(false), ready = useRef(onReady);
+  const moreInFlight = useRef(false), attemptedCursor = useRef(''), loadMoreRef = useRef<() => void>(() => {});
+  const loadMoreSentinel = useRef<HTMLDivElement>(null);
+  const [liveRevision, setLiveRevision] = useState(0);
   ready.current = onReady;
   const [cached, setCached] = useState(!!initial), [updating, setUpdating] = useState(false), [slow, setSlow] = useState(false);
   const [moreError, setMoreError] = useState(false);
@@ -78,12 +82,18 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
         setCursor(resumableCursor(retained || !!data.cached, data.cursor));
         setHasMore(!(retained || data.cached) && !!data.hasMore);
       }
+      if (!retained) { liveScope.current = cacheKey; setLiveRevision(value => value + 1); }
       setCached(keep || retained || !!data.cached);
       setUpdating(!!data.updating);
       if (data.filters) { setFilterState({ genre, groups: catalogGroups(data.filters) }); setFilterError(''); }
     };
-    if (scope.current !== cacheKey) { if (known) apply(known, true); else { setItems([]); setCursor(''); setHasMore(false); setCached(false); } }
+    if (scope.current !== cacheKey) {
+      liveScope.current = '';
+      if (known) apply(known, true); else { setItems([]); setCursor(''); setHasMore(false); setCached(false); }
+    }
     scope.current = cacheKey;
+    moreInFlight.current = false;
+    attemptedCursor.current = '';
     setLoading(true); setSlow(false); setError(''); setMoreError(false); setMoreLoading(false); setMoreRecovered(false);
     if (known) requestAnimationFrame(() => ready.current?.());
     const slowTimer = setTimeout(() => { if (id === generation.current) setSlow(true); }, 6000);
@@ -102,8 +112,9 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
     return () => { generation.current++; clearTimeout(slowTimer); clearTimeout(poll); };
   }, [path, cacheKey, page, reload]);
   const refresh = () => { force.current = true; setReload(v => v + 1); };
-  const loadMore = async () => {
-    if (moreLoading || !hasMore) return;
+  const loadMore = async (retry = false) => {
+    if (moreInFlight.current || moreLoading || loading || !hasMore || !cursor || (!retry && moreError)) return;
+    moreInFlight.current = true;
     const id = generation.current; setMoreLoading(true);
     const commit = (pageData: CatalogResult, recovered = false) => {
       if (id !== generation.current) return;
@@ -132,8 +143,47 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
       }
       commit(pageData, recovered);
     } catch (e) { if (id === generation.current) { setError(message(e)); setMoreError(true); } }
-    finally { if (id === generation.current) setMoreLoading(false); }
+    finally { if (id === generation.current) { moreInFlight.current = false; setMoreLoading(false); } }
   };
+  loadMoreRef.current = () => { void loadMore(); };
+  useEffect(() => {
+    if (page === 'discover' || !hasMore || loading || moreLoading || moreError || !cursor) return;
+    const sentinel = loadMoreSentinel.current;
+    const scroller = sentinel?.closest('.content-scroll') as HTMLElement | null;
+    if (!sentinel || !scroller) return;
+    let frame = 0, disposed = false;
+    const guard = () => canAutoLoadMore({ hasMore, loading, moreLoading, moreError, cursor, attemptedCursor: attemptedCursor.current })
+      && scope.current === cacheKey && liveScope.current === cacheKey;
+    const inspect = (initial: boolean) => {
+      if (disposed || !guard() || !sentinel.getClientRects().length || scroller.clientHeight <= 0) return;
+      const marker = sentinel.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+      if (!shouldAutoLoadNow(initial, {
+        sentinelTop: marker.top, viewportBottom: view.bottom, scrollTop: scroller.scrollTop,
+        scrollHeight: scroller.scrollHeight, clientHeight: scroller.clientHeight,
+      })) return;
+      attemptedCursor.current = cursor;
+      loadMoreRef.current();
+    };
+    const schedule = () => {
+      if (disposed) return;
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => { frame = 0; inspect(false); });
+    };
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+      if (disposed) return;
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => { frame = 0; inspect(true); });
+    });
+    scroller.addEventListener('scroll', schedule, { passive: true });
+    resize?.observe(scroller);
+    frame = requestAnimationFrame(() => { frame = 0; inspect(true); });
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(frame);
+      scroller.removeEventListener('scroll', schedule);
+      resize?.disconnect();
+    };
+  }, [page, hasMore, loading, moreLoading, moreError, cursor, cacheKey, items.length, liveRevision]);
   // A cached page must already have its full height when the parent's layout effect restores scrolling.
   const visibleItems = scope.current === cacheKey ? items : initial?.items || [];
   const ids = new Set(favorites.map(s => s.id)), hero = visibleItems[0];
@@ -164,7 +214,7 @@ export default function Catalog({ page, query, genre, accountKey, favorites, his
       <div className="series-grid">{visibleItems.map((s, i) => <SeriesCard key={s.id} series={s} index={page === 'rank' ? i : undefined} favorite={ids.has(s.id)} onOpen={() => onOpen(s)} onFavorite={() => onFavorite(s)} />)}</div>
       </>}
       {moreRecovered && !error && <p className="catalog-recovered" role="status">{page === 'search' ? '搜索结果已更新' : page === 'browse' ? '片单已更新' : '榜单已更新'}，已自动继续加载</p>}
-      {error && <div className="catalog-warning" role="status"><span>{visibleItems.length ? '已保留片单。' : ''}{error}</span><button className="btn subtle" onClick={moreError ? loadMore : refresh} disabled={loading || moreLoading}>重试<RefreshCw size={14} /></button></div>}{hasMore && page !== 'discover' && <div className="load-more"><button className="btn secondary" disabled={moreLoading || loading} onClick={loadMore}>{moreLoading ? '正在加载…' : '加载更多故事'}<ArrowRight size={16} /></button></div>}
+      {error && <div className="catalog-warning" role="status"><span>{visibleItems.length ? '已保留片单。' : ''}{error}</span><button className="btn subtle" onClick={() => moreError ? void loadMore(true) : refresh()} disabled={loading || moreLoading}>重试<RefreshCw size={14} /></button></div>}{hasMore && page !== 'discover' && <div className={`load-more ${moreLoading ? 'loading' : ''}`} ref={loadMoreSentinel} data-auto-load="true" aria-live="polite">{moreLoading ? <span role="status"><LoaderCircle className="spin" size={17} />正在加载更多…</span> : <span>{moreError ? '加载失败，可点击上方重试' : '继续下滑加载更多'}</span>}</div>}
     </>}
   </div>;
 }
