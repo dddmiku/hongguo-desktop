@@ -4,12 +4,29 @@ type Transport=MediaRequestTransport;
 type Payload={seriesId:string;episode:number;quality:string;start:number;acceptHevc?:boolean};
 const aborted=()=>new DOMException('Playback preparation cancelled','AbortError');
 const expired=(error:unknown)=>error instanceof MediaRequestError?error.code==='MEDIA_SESSION_EXPIRED':error instanceof Error&&/播放会话(?:已过期|不存在)|请求的资源不存在或参数不正确/.test(error.message);
+const transientTaskCodes=new Set(['UPSTREAM_TIMEOUT','UPSTREAM_UNAVAILABLE','MEDIA_SOURCE_EMPTY','MEDIA_WEB_UNAVAILABLE','MEDIA_DOWNLOAD_FAILED']);
+const transientTaskMessages=new Set([
+  '手机播放接口连接超时，请稍后重试当前集','手机播放接口连接超时，请稍后重试',
+  '手机播放接口暂时不可用，请稍后重试当前集','手机播放接口暂时不可用，请稍后重试',
+  '手机接口没有返回这集的播放地址，请稍后重试当前集','手机接口没有返回这集的播放地址，请稍后重试',
+  '官网播放线路暂时不可用，请重试当前集','官网播放线路暂时不可用，请稍后重试',
+  '各播放线路暂时连接失败，请重试当前集','各播放线路暂时连接失败，请稍后重试',
+]);
+const safeTaskCode=(value:unknown)=>(typeof value==='string'&&/^[A-Z0-9_]{1,64}$/.test(value)?value:'');
 class SessionStateError extends Error{
-  constructor(readonly phase:'error'|'cancelled',message:string){super(message);this.name='SessionStateError';}
+  constructor(readonly phase:'error'|'cancelled',message:string,readonly code=''){super(message);this.name='SessionStateError';}
 }
 /** A failed replacement job is a source/encode failure, not an expired connection. */
 export class MediaSessionTaskError extends Error{
-  constructor(message:string){super(message);this.name='MediaSessionTaskError';}
+  readonly code:string;
+  readonly retryable:boolean;
+  constructor(message:string,code=''){
+    super(message);this.name='MediaSessionTaskError';
+    this.code=safeTaskCode(code)||'MEDIA_TASK_FAILED';
+    // Current services send the fixed code. Exact legacy messages keep an
+    // older bundled service compatible without guessing from arbitrary text.
+    this.retryable=safeTaskCode(code)?transientTaskCodes.has(this.code):transientTaskMessages.has(message);
+  }
 }
 export class MediaSessionRecoveryError extends Error{
   constructor(){super('播放连接暂时不可用，请重试当前集');this.name='MediaSessionRecoveryError';}
@@ -46,6 +63,7 @@ export class MediaSessionLease {
     const session=value as MediaSession;
     if(typeof session.id!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(session.id)||typeof session.url!=='string'
         ||!['preparing','ready','complete','error','cancelled'].includes(session.phase))throw new Error('播放会话返回异常，请重试');
+    if(session.errorCode!==undefined&&safeTaskCode(session.errorCode)!==session.errorCode)throw new Error('播放会话返回异常，请重试');
     return session;
   }
   private accept(value:unknown):MediaSession{
@@ -66,7 +84,7 @@ export class MediaSessionLease {
     }
     this.check(operation);
     if(session.phase==='cancelled')throw new SessionStateError('cancelled','播放会话已过期，请重新连接');
-    if(session.phase==='error')throw new SessionStateError('error',session.error||'视频准备失败，请重试当前集');
+    if(session.phase==='error')throw new SessionStateError('error',session.error||'视频准备失败，请重试当前集',session.errorCode||'');
     return session;
   }
   async open(prefetched?:Promise<MediaSession>):Promise<MediaSession>{
@@ -77,6 +95,7 @@ export class MediaSessionLease {
     }catch(error){
       this.check();
       if(expired(error))return this.reconnect();
+      if(error instanceof SessionStateError&&error.phase==='error')throw new MediaSessionTaskError(error.message,error.code);
       throw error;
     }
   }
@@ -119,7 +138,7 @@ export class MediaSessionLease {
         if(error instanceof MediaSessionTaskError)throw error;
         if(error instanceof MediaSessionRecoveryError)throw error;
         if(error instanceof SessionStateError){
-          if(error.phase==='error')throw new MediaSessionTaskError(error.message);
+          if(error.phase==='error')throw new MediaSessionTaskError(error.message,error.code);
           throw new Error('播放会话已过期，请重新连接');
         }
         if(expired(error))throw new Error('播放连接已失效，请重试当前集');

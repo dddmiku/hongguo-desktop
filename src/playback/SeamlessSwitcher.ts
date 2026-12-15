@@ -1,5 +1,6 @@
 export interface PlaybackTarget { seriesId: string; episode: number; quality: string; start: number; duration?: number; compatible?: boolean; }
 import {isRetryableMediaRequestError} from '../../shared/media-request';
+import {MediaSessionTaskError} from './MediaSessionLease';
 export interface PreparedDeck { index: number; target: PlaybackTarget; release(): void | Promise<void>; }
 export interface DeckAdapter<T extends PreparedDeck> {
   prepare(index: number, target: PlaybackTarget, signal: AbortSignal, prewarm?:boolean): Promise<T>;
@@ -8,8 +9,10 @@ export interface DeckAdapter<T extends PreparedDeck> {
 }
 const same = (a: PlaybackTarget, b: PlaybackTarget) => a.seriesId === b.seriesId && a.episode === b.episode && a.quality === b.quality && !!a.compatible === !!b.compatible && Math.abs(a.start - b.start) < .1;
 const aborted=()=>new DOMException('Cancelled','AbortError');
-const transientWarmFailure=(error:unknown)=>error instanceof Error&&error.name!=='AbortError'&&!/(?:^|:\s*)AbortError\b/.test(error.message)&&
-  isRetryableMediaRequestError(error);
+const transientWarmFailure=(error:unknown)=>{
+  if(error instanceof MediaSessionTaskError)return error.retryable;
+  return error instanceof Error&&error.name!=='AbortError'&&!/(?:^|:\s*)AbortError\b/.test(error.message)&&isRetryableMediaRequestError(error);
+};
 type Operation<T> = { index:number;target: PlaybackTarget; warm: boolean; retryWarm:boolean; prewarm:boolean; abort: AbortController; promise: Promise<T>; deck?: T; retryNow?:()=>void };
 
 /** Keep the displayed deck alive until the replacement has a decoded frame. */
@@ -54,7 +57,7 @@ export class SeamlessSwitcher<T extends PreparedDeck> {
     this.cancelPending();
     const index = this.current ? 1 - this.current.index : 0;
     const abort = new AbortController();
-    const op: Operation<T> = { index,target, warm, retryWarm:warm, prewarm:warm, abort, promise: undefined as unknown as Promise<T> };
+    const op: Operation<T> = { index,target, warm, retryWarm:warm||automatic, prewarm:warm, abort, promise: undefined as unknown as Promise<T> };
     this.pending = op;
     op.promise = this.available[index].then(() => this.prepare(op)).then(deck => {
       if (abort.signal.aborted || this.disposed || this.pending !== op) { return this.release(deck).then(()=>{throw new DOMException('Cancelled', 'AbortError');}); }

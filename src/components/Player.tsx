@@ -499,6 +499,9 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   const previousEpisode = adjacentEpisode(detail.episodes, nextEpisode(), -1);
   const canAdvance=adjacentEpisode(detail.episodes, nextEpisode(), 1)!==undefined||atSeasonEnd&&!['none','ambiguous'].includes(seasonInfo.phase);
   const playIntent=playing||(continuing||!!pickingSeason)&&shouldPlay.current;
+  const displayedTarget=current()?.target,failedTarget=retryTarget.current;
+  const failedEpisode=failedTarget&&displayedTarget&&(failedTarget.seriesId!==displayedTarget.seriesId||failedTarget.episode!==displayedTarget.episode)?failedTarget.episode:null;
+  const failureText=failedEpisode===null?error:error.replace(/当前集/g,`第 ${failedEpisode} 集`);
   const retrySeason=()=>{if(seasonRef.current.destination?.detail){setError('');retryTarget.current=null;prepareSeason(seasonRef.current.destination);}else void lookupSeason(true);};
   const stageClassName=['video-stage',chrome?'':'controls-hidden',automaticPreparing?'auto-switching':'',pip?'player-pip':''].filter(Boolean).join(' ');
   const sliderPosition = duration ? Math.min(duration, pendingPosition ?? position) : 0;
@@ -517,7 +520,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       {notice&&<div className="player-notice player-feedback" role="status">{favoriteBusy&&<LoaderCircle className="spin" size={17}/>}<span>{notice}</span><button aria-label="关闭播放提示" onClick={()=>setNotice('')}><X size={15}/></button></div>}
       {phase&&!error&&!current()&&<div className="player-status"><div className={playing?'':'spinner'}/><span>{phase}</span>{phase==='点击开始播放'&&<button className="btn primary" onClick={toggle}><Play size={18}/>播放</button>}</div>}
       {phase&&!error&&current()&&!automaticPreparing&&(phase==='缓冲中'||phase.includes('恢复')||phase.includes('连接暂时中断'))&&<div className="player-recovery-status" role="status"><LoaderCircle size={16} className="spin"/>{phase}</div>}
-      {error&&<div className={`player-error ${current()?"switch-error":""}`}><RotateCcw size={28}/><h3>暂时无法播放</h3><p>{error}</p><button className="btn primary" onClick={()=>{const wanted=retryTarget.current??requested.current??current()?.target??target(starting.episode,starting.position),data=metadata.current.get(wanted.seriesId);if(data)void selectMedia(data,wanted.episode,false,wanted.start,false,true);}}>重试当前集</button></div>}
+      {error&&<div className={`player-error ${current()?"switch-error":""}`}><RotateCcw size={28}/><h3>{failedEpisode===null?'暂时无法播放':`第 ${failedEpisode} 集暂时未能开始`}</h3><p>{failedEpisode===null?'':`第 ${failedEpisode} 集暂时未能开始：`}{failureText}</p><button className="btn primary" onClick={()=>{const wanted=retryTarget.current??requested.current??current()?.target??target(starting.episode,starting.position),data=metadata.current.get(wanted.seriesId);if(data)void selectMedia(data,wanted.episode,false,wanted.start,false,true);}}>{failedEpisode===null?'重试当前集':`重试第 ${failedEpisode} 集`}</button></div>}
       <div className="player-controls" onClick={event => {
         if (event.detail > 0) (event.target as Element).closest('button')?.blur();
         hide();
