@@ -1,5 +1,6 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { SeamlessSwitcher, type PlaybackTarget, type PreparedDeck } from './SeamlessSwitcher';
+import { MediaSessionTaskError } from './MediaSessionLease';
 const target=(episode:number,start=0):PlaybackTarget=>({seriesId:'12345678',episode,quality:'1080p',start});
 function fixture(){
   const events:string[]=[],requests:{index:number;target:PlaybackTarget;signal:AbortSignal;prewarm:boolean;resolve:(value:PreparedDeck)=>void;reject:(error:Error)=>void}[]=[];
@@ -158,5 +159,53 @@ describe('下一集预热的有界网络恢复',()=>{
     vi.useFakeTimers();const f=await playing(),warming=f.controller.warm(target(2));await tick();
     const switching=f.controller.select(target(2),true),failed=expect(switching).rejects.toThrow(error.message);
     f.requests[1].reject(error);await failed;await warming;await vi.advanceTimersByTimeAsync(60000);expect(f.requests).toHaveLength(2);await f.controller.close();
+  });
+});
+
+describe('下一集片源瞬态失败的有界恢复',()=>{
+  afterEach(()=>vi.useRealTimers());
+  const transient=()=>new MediaSessionTaskError('手机播放接口暂时不可用，请稍后重试当前集');
+  const playing=async()=>{const f=fixture();const first=f.controller.select(target(1));await tick();f.resolve(0);await first;return f;};
+  it('后台预热遇到会话内瞬态片源错误时退避重试并保留暖槽',async()=>{
+    vi.useFakeTimers();const f=await playing(),old=f.controller.current;
+    const warming=f.controller.warm(target(2));await tick();f.requests[1].reject(transient());
+    await vi.advanceTimersByTimeAsync(999);expect(f.requests).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);expect(f.requests).toHaveLength(3);
+    const prepared=f.resolve(2);await expect(warming).resolves.toBe(prepared);
+    expect(f.controller.current).toBe(old);expect(f.controller.prepared(target(2))).toBe(true);
+    await f.controller.close();
+  });
+  it('本集结束后自动接管遇到瞬态片源错误会重试，不直接停在错误条',async()=>{
+    vi.useFakeTimers();const f=await playing();
+    const switching=f.controller.select(target(2),true);await tick();
+    f.requests[1].reject(transient());
+    await vi.advanceTimersByTimeAsync(999);expect(f.requests).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);expect(f.requests).toHaveLength(3);
+    const prepared=f.resolve(2);await expect(switching).resolves.toBe(prepared);
+    expect(f.controller.current).toBe(prepared);f.paint();await f.controller.close();
+  });
+  it('用户手动选择下一集仍立即报告片源错误，不隐藏为后台重试',async()=>{
+    vi.useFakeTimers();const f=await playing();
+    const switching=f.controller.select(target(2));await tick();
+    f.requests[1].reject(transient());
+    await expect(switching).rejects.toThrow('手机播放接口暂时不可用，请稍后重试当前集');
+    await vi.advanceTimersByTimeAsync(60000);expect(f.requests).toHaveLength(2);
+    await f.controller.close();
+  });
+  it('服务端错误码优先：稳定的访问限制即使文案像网络错误也不重试',async()=>{
+    vi.useFakeTimers();const f=await playing();
+    const switching=f.controller.select(target(2),true);await tick();
+    f.requests[1].reject(new MediaSessionTaskError('Failed to fetch','MEDIA_ACCESS_RESTRICTED'));
+    await expect(switching).rejects.toThrow('Failed to fetch');
+    await vi.advanceTimersByTimeAsync(60000);expect(f.requests).toHaveLength(2);
+    await f.controller.close();
+  });
+  it('新服务端错误码 UPSTREAM_UNAVAILABLE 在自动接管时按同一有界预算重试',async()=>{
+    vi.useFakeTimers();const f=await playing();
+    const switching=f.controller.select(target(2),true);await tick();
+    f.requests[1].reject(new MediaSessionTaskError('手机播放接口暂时不可用，请稍后重试','UPSTREAM_UNAVAILABLE'));
+    await vi.advanceTimersByTimeAsync(1000);expect(f.requests).toHaveLength(3);
+    const prepared=f.resolve(2);await expect(switching).resolves.toBe(prepared);
+    f.paint();await f.controller.close();
   });
 });

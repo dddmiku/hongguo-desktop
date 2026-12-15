@@ -188,9 +188,36 @@ class MediaTests(unittest.TestCase):
         wait_for(lambda: manager.pending == 0)
         result = manager.get(session["id"])
         self.assertEqual(result["phase"], "error")
+        self.assertEqual(result["errorCode"], "MEDIA_ACCESS_RESTRICTED")
         self.assertIn("未开放这集的播放权限", result["error"])
         self.assertNotIn("synthetic-upstream-context", result["error"])
         self.assertNotIn("ProviderError", result["error"])
+
+    def test_transient_source_failure_exposes_fixed_error_code_without_raw_details(self):
+        from provider import ProviderError
+        class UnavailableSource(Provider):
+            def source(self, sid, episode, quality, cancelled):
+                raise ProviderError("UPSTREAM_UNAVAILABLE", "raw-token-must-not-leak", 503)
+        manager = self.manager(UnavailableSource(self.source))
+        session = manager.create("12345678", 5, "1080p")
+        wait_for(lambda: manager.pending == 0)
+        result = manager.get(session["id"])
+        self.assertEqual(result["phase"], "error")
+        self.assertEqual(result["errorCode"], "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(result["error"], "手机播放接口暂时不可用，请稍后重试")
+        self.assertNotIn("raw-token-must-not-leak", result["error"])
+
+    def test_unknown_failure_code_is_omitted(self):
+        from provider import ProviderError
+        class UnknownSource(Provider):
+            def source(self, sid, episode, quality, cancelled):
+                raise ProviderError("UNEXPECTED_SECRET_CODE", "raw-details", 500)
+        manager = self.manager(UnknownSource(self.source))
+        session = manager.create("12345678", 6, "1080p")
+        wait_for(lambda: manager.pending == 0)
+        result = manager.get(session["id"])
+        self.assertEqual(result["phase"], "error")
+        self.assertNotIn("errorCode", result)
 
     def test_same_source_deduplicates_and_one_cancel_does_not_stop_other(self):
         provider = Provider(self.source, hold=True)

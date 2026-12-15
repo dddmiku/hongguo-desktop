@@ -316,4 +316,16 @@ describe('播放会话续租和过期恢复',()=>{
       .rejects.toThrow('官网暂未开放这集的播放权限，已保留当前进度');
     expect(request).not.toHaveBeenCalled();lease.release();
   });
+  it('首次准备暴露会话错误码，区分可重试的接口暂不可用与稳定业务错误',async()=>{
+    const transient=new MediaSessionLease({request:vi.fn(async()=>({}))},body,new AbortController().signal);
+    await expect(transient.open(Promise.resolve({...ready('unavailable'),phase:'error',errorCode:'UPSTREAM_UNAVAILABLE',
+      error:'手机播放接口暂时不可用，请稍后重试当前集'})))
+      .rejects.toMatchObject({name:'MediaSessionTaskError',code:'UPSTREAM_UNAVAILABLE',retryable:true});
+    transient.release();
+    const stable=new MediaSessionLease({request:vi.fn(async()=>({}))},body,new AbortController().signal);
+    await expect(stable.open(Promise.resolve({...ready('denied'),phase:'error',errorCode:'MEDIA_ACCESS_RESTRICTED',
+      error:'官网暂未开放这集的播放权限，已保留当前进度'})))
+      .rejects.toMatchObject({name:'MediaSessionTaskError',code:'MEDIA_ACCESS_RESTRICTED',retryable:false});
+    stable.release();
+  });
 });
