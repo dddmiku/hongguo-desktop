@@ -1,6 +1,5 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { Supervisor } from './supervisor';
@@ -253,7 +252,9 @@ describe('内容服务进程监督', () => {
   });
 
   it('ready之后仍只记录固定白名单诊断事件', async () => {
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'hongguo-supervisor-'));
+    const root = path.join(process.cwd(), '_work');
+    await fs.mkdir(root, { recursive: true });
+    const directory = await fs.mkdtemp(path.join(root, 'supervisor-'));
     const service = new Supervisor('service', 'runtime', directory, {
       startupTimeoutMs: 100, shutdownTimeoutMs: 50, killTimeoutMs: 50,
     });
