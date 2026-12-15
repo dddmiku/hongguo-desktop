@@ -397,8 +397,12 @@ class Provider:
         self._history_cursor_key = secrets.token_bytes(32)
 
     @classmethod
-    def from_runtime(cls, data_dir, runtime_dir, signer_url):
+    def from_runtime(cls, data_dir, runtime_dir, signer_url, signer_token=None):
         data_dir, runtime_dir = Path(data_dir).resolve(), Path(runtime_dir).resolve()
+        signer_token = "" if signer_token is None else signer_token
+        if signer_token and (not isinstance(signer_token, str)
+                             or re.fullmatch(r"[0-9a-f]{64}", signer_token) is None):
+            raise ValueError("Invalid signer authorization")
         data_dir.mkdir(parents=True, exist_ok=True)
         os.environ.update(HG_DATA_DIR=str(data_dir), HG_RUNTIME_DIR=str(runtime_dir),
                           HONGGUO_DATA_DIR=str(data_dir), HONGGUO_CONTENT_CONFIG=str(data_dir / "content-config.json"),
@@ -423,6 +427,10 @@ class Provider:
             "x-tt-store-region": "cn", "x-tt-store-region-src": "did", "passport-sdk-version": "50561"}}
         (data_dir / "content-config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
         sdk = importlib.import_module("vendor.hongguo")
+        # Install the per-launch token before any background identity worker
+        # can start signing requests.
+        sdk.SIGN_SERVERS = [signer_url] if signer_url else []
+        sdk.SIGN_TOKEN = signer_token
         # Never honor a stale legacy proxy override; HG_PROXY_MODE is the only
         # desktop network policy, including for a process that reused a module.
         sdk.HONGGUO_PROXY = ""
@@ -460,6 +468,7 @@ class Provider:
         provider.device_identity_store = identity
         provider.device_identity_worker = None
         sdk.identity_loader = identity.active_identity
+        sdk.committed_identity_loader = identity.committed_identity
         account.identity_loader = identity.active_identity
         account.identity_runtime_available = None
         try:

@@ -1,3 +1,29 @@
+# 1.5.28 当前播放接口、便携 V5 签名与设备身份迁移验收
+
+2026-12-16（Asia/Shanghai），版本目标 `1.5.28`。运行时由 `tools/build-domestic-signer.py` 与 `tools/package-runtime.py` 重新生成，`runtime-manifest.json` 更新为 `1.5.28`，不手填或假定摘要。
+
+## 已确定的测试规模与实现事实
+
+- 已执行测试：`npm run typecheck` 通过，`npm test` 46 个文件 510/510 通过；`python -X utf8 -B tools/run-service-tests.py` 607 项通过（skipped=7）；Python tools 测试 85/85 通过；V5 Java 金向量与 `/sign-v5` loopback 测试通过。
+- 播放接口契约：覆盖 raw JSON `POST /novel/player/multi_video_model/v1/`、`POST /novel/player/multi_video_model/player/v1`、`POST /novel/player/video_model/v1/` 与 `video_tab` 单/批量 GET 回退；校验内容类型映射、播放请求头、共享秒/毫秒时间戳、canonical 查询编码和精确视频 ID，错误响应、风控、取消与身份未提交不会降级为空模型。
+- V5 签名：服务覆盖 `/sign-v5` 启动、回环地址、每次启动令牌、请求体摘要、时间戳与安全头校验，以及签名失败不自动回退旧播放签名；离线 Java 测试覆盖固定向量、签名器与端点。签名服务不接收账号 Cookie 或 Token。
+- 设备身份与迁移窗口：服务测试覆盖 revision 1→2 一次性迁移、提交前保留旧身份与 session、中断/损坏恢复、已登记候选不重复注册，以及搜索和播放只接受已提交身份、详情继续使用 active 身份的门禁；同安装重启与跨版本恢复复用同一记录。
+- 既有未发布修复：内容偏好（全部/男频/女频）、内容服务与签名进程异常恢复、同集媒体任务独立临时目录与旧任务收尾、下一集预热及自动切集的有限瞬态重试均有对应服务/前端回归。
+- 许可与来源：V5 组件按 GPL-3.0-only 衍生代码记录，仓库已有 `THIRD_PARTY_NOTICES.md` 与 `LICENSES/GPL-3.0-only.txt`；参考项目 `yangbin1322/hongguo-player` 仅作公开行为与兼容性对照，本地 v1.2.37 EXE SHA-256 为 `1b139ffd28b34c71574721db0539a71e956bc9867f71faa00ac8b323fecc0297`，未复制或随包分发其代码、二进制或资源。
+
+## 隔离真实链路与 Electron 回归
+
+- 真实 `DomesticSigner` + `Provider.from_runtime`（当前重建 JAR、每启动 token）隔离验证通过：全新匿名设备单次注册、旧 revision 1 profile 经真实 `CandidateValidator` 提交为 revision 2、账号文件字节不变且 session 保留、重启不再注册；pending 窗口搜索等待且不发送 legacy 请求，提交后自动重试成功。
+- 匿名与登录态各 5/5 部历史剧目当前集取流成功（每部 5 轨、5 个可用 URL），下一集链路 10/10 成功；强制主路由返回空体后 V5 回退路径恢复 5 轨，全程旧播放签名调用 0 次。搜索、详情、首页、用户信息、历史、收藏接口矩阵通过。
+- `/sign-v5` 与 `/sign` 门禁实测：无/错误 token 401、错误 Host/Origin 403、错误 Content-Type 400、非法域名/路径/device_id/超长 URL 400、非法方法与子路径 404/405；8 个慢 `/sign` 连接存在时 `/sign-v5` 仍可在毫秒级返回。敏感值扫描未发现 Cookie、Token、设备全值或签名原文进入响应失败信息或落盘报告。
+- 隔离源码 Electron 代理切换与真实搜索回归通过；`qa-content-gender.mjs` 的 revision 1 fixture 与 `qa-proxy-settings.mjs` 的通用 radio 选择器已同步当前版本并复验。真实用户 profile 仅只读复制，前后摘要不变。
+
+## 许可、打包与边界
+
+- V5 Java 源文件已补充 GPL-3.0-only SPDX 头；PC 安装包 `resources/THIRD_PARTY_NOTICES.md` 与 `resources/LICENSES/GPL-3.0-only.txt` 与仓库根文件逐字节一致，`tools/publish.py` 会在发布预检中校验。
+- 最终安装器 `release/hongguo-1.5.28-setup.exe` 为 **267,886,219 字节**，SHA-256 **`7071ade38fab3c88ad8951dad2836b38835f0e469f9e97e2516055104e523990`**；运行时归档 **172,564,502 字节**，SHA-256 **`1f985684098dd688fd48bfb4438ee970a478a93f9e0381d735268afd306e91c5`**。`tools/publish.py verify_installer/verify_runtime_archive` 预检通过，3016 项运行时清单校验通过。本机配置 `signExecutable=false`，PC 安装包为未签名，发布验收使用 SHA-256 与内容核对，不写“Authenticode 已签名”。
+- 本机实测未执行真实短信/MFA、评论/弹幕/进度/收藏写入、实际媒体字节解密/remux 与正式用户 profile 启动迁移；这些边界不以匿名与只读测试替代。Windows 覆盖安装和正式 Update 链路由发布后安装验收另行记录。
+
 # 1.5.27 PC 网络代理设置验收
 
 2026-12-15（Asia/Shanghai），Windows 10 x64。本轮只修改 PC 客户端；TV 仓库 `git status --short` 为空，未改动 TV。

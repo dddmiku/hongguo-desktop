@@ -152,6 +152,276 @@ class DeviceRegistrationTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]['version_code'], ['74732'])
 
+    def test_candidate_video_model_probe_uses_v5_with_ordered_literal_query(self):
+        candidate = {'device_id': '1234567890123456', 'iid': '2345678901234567',
+                     'cdid': '11111111-2222-4333-8444-555555555555',
+                     'protocol_profile': {'version_code': '73932', 'resolution': '1280*2772'}}
+        seen = {}
+        def sign_v5(base_url, headers, body):
+            seen['base_url'] = base_url
+            seen['sign_headers'] = dict(headers)
+            seen['body'] = body
+            return {'url': base_url + '&ts=1800000000&_rticket=1800000000003',
+                    'headers': {'x-ss-req-ticket': '1800000000003', 'x-khronos': '1800000000'}}
+        def http(method, url, **kwargs):
+            seen['method'], seen['url'], seen['headers'] = method, url, dict(kwargs['headers'])
+            return types.SimpleNamespace(status_code=200, json=lambda: {'code': 0})
+        sdk = types.SimpleNamespace(
+            CFG={'base_query': {'aid': '8662', 'resolution': '1280*2772'}, 'session_headers': {}},
+            HOST='fixture.invalid',
+            _apply_playback_request_headers=lambda headers, path: headers.update({'x-tt-request-tag': 't=0;n=0'}),
+            sign=lambda *args: (_ for _ in ()).throw(AssertionError('legacy signer used for video_model')),
+            sign_v5=sign_v5, http_request=http)
+        CandidateTransport(sdk, candidate)(
+            'GET', '/reading/bookapi/video_tab/video_model/v1/',
+            query={'video_id': '12345678', 'need_all_video_definition': '1'})
+        self.assertNotIn('ts=', seen['base_url'])
+        self.assertNotIn('_rticket=', seen['base_url'])
+        self.assertIn('resolution=1280*2772', seen['base_url'])
+        self.assertIn('&device_id=1234567890123456&', seen['base_url'])
+        self.assertEqual(seen['sign_headers'], {'x-tt-request-tag': 't=0;n=0'})
+        self.assertIsNone(seen['body'])
+        self.assertEqual(seen['url'], seen['base_url'] + '&ts=1800000000&_rticket=1800000000003')
+        self.assertEqual(seen['headers']['x-ss-req-ticket'], '1800000000003')
+
+    def test_candidate_playback_model_post_uses_raw_json_and_v5(self):
+        candidate = {'device_id': '1234567890123456', 'iid': '2345678901234567',
+                     'cdid': '11111111-2222-4333-8444-555555555555',
+                     'protocol_profile': {'version_code': '73932', 'resolution': '1280*2772'}}
+        body = {'biz_param': {'detail_page_version': 0, 'device_level': 3,
+                              'disable_digg_stat': False, 'need_all_video_definition': True,
+                              'need_mp4_align': False, 'use_os_player': False,
+                              'use_server_dns': False, 'video_platform': 1024},
+                'mixed_video_id_map': {'1004': ['1234567890']}}
+        seen = {}
+        def sign_v5(base_url, headers, payload):
+            seen['base_url'] = base_url
+            seen['sign_headers'] = dict(headers)
+            seen['sign_body'] = payload
+            return {'url': base_url + '&ts=1800000000&_rticket=1800000000003',
+                    'headers': {'x-ss-req-ticket': '1800000000003', 'x-khronos': '1800000000'}}
+        def http(method, url, **kwargs):
+            seen['method'], seen['url'], seen['headers'], seen['data'] = method, url, dict(kwargs['headers']), kwargs['data']
+            return types.SimpleNamespace(status_code=200, json=lambda: {'code': 0, 'data': {}})
+        sdk = types.SimpleNamespace(
+            CFG={'base_query': {'aid': '8662', 'resolution': '1280*2772'}, 'session_headers': {}},
+            HOST='fixture.invalid',
+            _apply_playback_request_headers=lambda headers, path: headers.update({
+                'accept': 'application/json; charset=utf-8,application/x-protobuf',
+                'content-type': 'application/json; charset=UTF-8', 'x-tt-request-tag': 't=0;n=0'}),
+            sign=lambda *args: (_ for _ in ()).throw(AssertionError('legacy signer used for model POST')),
+            sign_v5=sign_v5, http_request=http)
+        CandidateTransport(sdk, candidate)('POST', '/novel/player/multi_video_model/v1/', body=body)
+        raw = json.dumps(body, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        self.assertEqual(seen['method'], 'POST')
+        self.assertEqual(seen['data'], raw)
+        self.assertIs(seen['sign_body'], seen['data'])
+        self.assertNotIn('content-encoding', seen['headers'])
+        self.assertEqual(seen['headers']['content-type'], 'application/json; charset=UTF-8')
+        self.assertEqual(seen['headers']['x-ss-stub'], hashlib.md5(raw).hexdigest().upper())
+        self.assertEqual(seen['sign_headers']['x-ss-stub'], seen['headers']['x-ss-stub'])
+        self.assertIn('&device_id=1234567890123456&', seen['base_url'])
+        self.assertEqual(seen['url'], seen['base_url'] + '&ts=1800000000&_rticket=1800000000003')
+
+    def candidate_validator_environment(self, transport=None, session=None):
+        sid, vid = '7663491547907755033', '1234567890'
+        account_session = session if session is not None else {}
+        account = types.SimpleNamespace(
+            load_session=lambda: dict(account_session),
+            _session_identity=lambda value: (value.get('uid'), value.get('cookie'), value.get('token')))
+        sdk = types.SimpleNamespace(
+            _episodes_body=lambda series_id: {'series_id': series_id},
+            _content_type_for=lambda value, video_id: 1004,
+            video_model_tracks=lambda model: model.get('video_list', []) if isinstance(model, dict) else [])
+        calls = []
+        def default_read(method, path, *, query=None, body=None, session=None):
+            calls.append({'method': method, 'path': path, 'query': query, 'body': body,
+                          'session': dict(session) if session else None})
+            if path == '/reading/bookapi/bookmall/tab/v':
+                return {'code': 0, 'data': {'video_data': [{'series_id': sid}]}}
+            if path == '/novel/player/multi_video_detail/v1/':
+                return {'code': 0, 'data': {sid: {'video_data': {
+                    'series_id': sid, 'content_type': 1004,
+                    'video_list': [{'vid_index': 1, 'vid': vid}]}}}}
+            if path == '/novel/player/multi_video_model/v1/':
+                return {'code': 0, 'data': {'1004': {vid: {'video_model': json.dumps({
+                    'video_list': [{'main_url': 'https://cdn.example/episode.mp4'}]})}}}}
+            if path == '/reading/user/info/v':
+                return {'code': 0, 'data': {'user_id': '12345678', 'is_login': True}}
+            if path == '/reading/bookapi/read_history/list/v':
+                return {'code': 0, 'data': {'data_list': []}}
+            if path == '/reading/bookapi/bookshelf/video/list/v':
+                return {'code': 0, 'data': {'video_shelf_info': []}}
+            raise AssertionError(path)
+        validator = CandidateValidator(sdk, account, transport_factory=lambda candidate: transport or default_read)
+        return validator, calls, sid, vid
+
+    def test_candidate_validator_uses_model_post_and_does_not_require_video_tab(self):
+        validator, calls, _sid, _vid = self.candidate_validator_environment()
+        self.assertTrue(validator({'device_id': '7011', 'iid': '7101', 'cdid': str(uuid.uuid4())}))
+        paths = [(call['method'], call['path']) for call in calls]
+        self.assertIn(('POST', '/novel/player/multi_video_model/v1/'), paths)
+        self.assertNotIn(('GET', '/reading/bookapi/video_tab/video_model/v1/'), paths)
+        model_call = next(call for call in calls if call['path'] == '/novel/player/multi_video_model/v1/')
+        self.assertEqual(model_call['body']['mixed_video_id_map'], {'1004': ['1234567890']})
+        self.assertEqual(model_call['body']['biz_param'], {
+            'detail_page_version': 0, 'device_level': 3, 'disable_digg_stat': False,
+            'need_all_video_definition': True, 'need_mp4_align': False,
+            'use_os_player': False, 'use_server_dns': False, 'video_platform': 1024})
+
+    def test_candidate_validator_video_tab_is_only_optional_recovery(self):
+        validator, calls, sid, vid = self.candidate_validator_environment()
+        def read(method, path, *, query=None, body=None, session=None):
+            calls.append({'method': method, 'path': path, 'query': query, 'body': body})
+            if path == '/reading/bookapi/bookmall/tab/v':
+                return {'code': 0, 'data': {}}
+            if path == '/novel/player/multi_video_detail/v1/':
+                return {'code': 0, 'data': {sid: {'video_data': {
+                    'series_id': sid, 'content_type': 1004,
+                    'video_list': [{'vid_index': 1, 'vid': vid}]}}}}
+            if path == '/novel/player/multi_video_model/v1/':
+                return {'code': 0, 'data': {}}
+            if path == '/reading/bookapi/video_tab/video_model/v1/':
+                return {'code': 0, 'data': {'video_model': json.dumps({
+                    'video_list': [{'main_url': 'https://cdn.example/fallback.mp4'}]})}}
+            raise AssertionError(path)
+        validator.transport_factory = lambda candidate: read
+        self.assertTrue(validator({'device_id': '7011', 'iid': '7101', 'cdid': str(uuid.uuid4())}))
+        paths = [(call['method'], call['path']) for call in calls]
+        self.assertEqual(paths[-2:], [('POST', '/novel/player/multi_video_model/v1/'),
+                                      ('GET', '/reading/bookapi/video_tab/video_model/v1/')])
+
+    def test_candidate_validator_default_transport_binds_candidate_and_uses_v5_model_post(self):
+        sid, vid = '7663491547907755033', '1234567890'
+        session_cookie = 'fixture-' + 'cookie'
+        session_token = 'fixture-' + 'token'
+        session = {'cookie': session_cookie, 'token': session_token, 'uid': '12345678'}
+        account = types.SimpleNamespace(
+            load_session=lambda: dict(session),
+            _session_identity=lambda value: (value.get('uid'), value.get('cookie'), value.get('token')))
+        legacy_calls, v5_calls, http_calls = [], [], []
+        def sign(url, headers, payload):
+            legacy_calls.append({'url': url, 'headers': dict(headers), 'payload': payload})
+            return {'x-legacy-fixture': '1'}
+        def sign_v5(base_url, headers, payload):
+            v5_calls.append({'base_url': base_url, 'headers': dict(headers), 'payload': payload})
+            return {'url': base_url + '&ts=1800000000&_rticket=1800000000003',
+                    'headers': {'x-ss-req-ticket': '1800000000003', 'x-khronos': '1800000000'}}
+        def http(method, url, **kwargs):
+            parsed = urlsplit(url)
+            http_calls.append({'method': method, 'path': parsed.path, 'query': parse_qs(parsed.query),
+                               'headers': dict(kwargs.get('headers') or {}), 'data': kwargs.get('data')})
+            path = parsed.path
+            if path == '/reading/bookapi/bookmall/tab/v':
+                payload = {'code': 0, 'data': {'video_data': [{'series_id': sid}]}}
+            elif path == '/novel/player/multi_video_detail/v1/':
+                payload = {'code': 0, 'data': {sid: {'video_data': {
+                    'series_id': sid, 'content_type': 1004,
+                    'video_list': [{'vid_index': 1, 'vid': vid}]}}}}
+            elif path == '/novel/player/multi_video_model/v1/':
+                payload = {'code': 0, 'data': {'1004': {vid: {'video_model': json.dumps({
+                    'video_list': [{'main_url': 'https://cdn.example/episode.mp4'}]})}}}}
+            elif path == '/reading/user/info/v':
+                payload = {'code': 0, 'data': {'user_id': '12345678', 'is_login': True}}
+            elif path == '/reading/bookapi/read_history/list/v':
+                payload = {'code': 0, 'data': {'data_list': []}}
+            elif path == '/reading/bookapi/bookshelf/video/list/v':
+                payload = {'code': 0, 'data': {'video_shelf_info': []}}
+            else:
+                raise AssertionError(path)
+            return types.SimpleNamespace(status_code=200, json=lambda value=payload: value)
+        sdk = types.SimpleNamespace(
+            CFG={'base_query': {'aid': '8662', 'version_code': '73932', 'resolution': '1280*2772'},
+                 'session_headers': {'x-tt-store-region': 'cn'}},
+            HOST='api5-normal-sinfonlineb.fqnovel.com',
+            _apply_playback_request_headers=lambda headers, path: headers.update({
+                'accept': 'application/json; charset=utf-8,application/x-protobuf',
+                'content-type': 'application/json; charset=UTF-8', 'x-tt-request-tag': 't=0;n=0'}),
+            sign=sign, sign_v5=sign_v5, http_request=http,
+            _episodes_body=lambda series_id: {'series_id': series_id},
+            _content_type_for=lambda value, video_id: 1004,
+            video_model_tracks=lambda model: model.get('video_list', []) if isinstance(model, dict) else [])
+        candidate = {'device_id': '7011000000000001', 'iid': '7101000000000001',
+                     'cdid': '11111111-2222-4333-8444-555555555555',
+                     'protocol_profile': {'version_code': '73932', 'resolution': '1280*2772'}}
+        validator = CandidateValidator(sdk, account)
+        self.assertTrue(validator(candidate))
+        self.assertEqual(len(v5_calls), 1)
+        v5 = v5_calls[0]
+        parsed = urlsplit(v5['base_url'])
+        query = parse_qs(parsed.query)
+        self.assertEqual(parsed.path, '/novel/player/multi_video_model/v1/')
+        self.assertEqual(query['device_id'], [candidate['device_id']])
+        self.assertEqual(query['iid'], [candidate['iid']])
+        self.assertEqual(query['cdid'], [candidate['cdid']])
+        self.assertEqual(query['resolution'], ['1280*2772'])
+        self.assertNotIn('ts', query)
+        self.assertNotIn('_rticket', query)
+        expected_body = json.dumps({
+            'biz_param': {'detail_page_version': 0, 'device_level': 3, 'disable_digg_stat': False,
+                          'need_all_video_definition': True, 'need_mp4_align': False,
+                          'use_os_player': False, 'use_server_dns': False, 'video_platform': 1024},
+            'mixed_video_id_map': {'1004': [vid]}}, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        self.assertEqual(v5['payload'], expected_body)
+        self.assertEqual(v5['headers']['x-ss-stub'], hashlib.md5(expected_body).hexdigest().upper())
+        self.assertEqual(v5['headers']['content-type'], 'application/json; charset=UTF-8')
+        self.assertNotIn('content-encoding', v5['headers'])
+        self.assertTrue(all(call['url'] != v5['base_url'] for call in legacy_calls))
+        for call in legacy_calls:
+            values = parse_qs(urlsplit(call['url']).query)
+            self.assertEqual(values['device_id'], [candidate['device_id']])
+            self.assertEqual(values['iid'], [candidate['iid']])
+            self.assertEqual(values['cdid'], [candidate['cdid']])
+        detail_calls = [call for call in legacy_calls
+                        if urlsplit(call['url']).path == '/novel/player/multi_video_detail/v1/']
+        self.assertEqual(len(detail_calls), 1)
+        self.assertEqual(detail_calls[0]['headers'].get('content-encoding'), 'gzip')
+        self.assertEqual(json.loads(gzip.decompress(detail_calls[0]['payload']))['series_id'], sid)
+        user_calls = [call for call in http_calls if call['path'] == '/reading/user/info/v']
+        self.assertEqual(user_calls[0]['headers']['cookie'], session_cookie)
+        self.assertEqual(user_calls[0]['headers']['x-tt-token'], session_token)
+
+    def test_registered_candidate_with_session_commits_and_restart_does_not_register_again(self):
+        legacy = {'device_id': '401', 'iid': '501', 'cdid': str(uuid.uuid4()), 'registered': True,
+                  'source': 'bundled', 'normal_session_id': str(uuid.uuid4()) + '#1',
+                  'cold_start_session_id': str(uuid.uuid4())}
+        data = self.root / 'data'
+        data.mkdir(parents=True, exist_ok=True)
+        (data / 'desktop-device.json').write_text(json.dumps(legacy), encoding='utf-8')
+        cookie_value = 'fixture-' + 'cookie'
+        session = {'cookie': cookie_value, 'token': 'fixture-' + 'token', 'uid': '12345678'}
+        validator, calls, _sid, _vid = self.candidate_validator_environment(session=session)
+        registrations = []
+        def register(seed):
+            registrations.append(dict(seed))
+            return RegistrationResult.from_response(
+                {'device_id': '7011000000000001', 'install_id': '7101000000000001'}, http_status=200)
+        store = DeviceIdentityStore(data, profile={'version_code': '74732', 'version_name': '7.4.7.32'})
+        worker = IdentityWorker(store, register, validator, require_session_validation=True, delays=(0,))
+        worker.start()
+        try:
+            self.assertTrue(worker.wait(5))
+        finally:
+            worker.close()
+        self.assertEqual(store.status()['phase'], 'committed')
+        committed = store.committed_identity()
+        self.assertEqual(committed['device_id'], '7011000000000001')
+        self.assertNotEqual(committed['device_id'], legacy['device_id'])
+        self.assertEqual(len(registrations), 1)
+        model_calls = [call for call in calls if call['path'] == '/novel/player/multi_video_model/v1/']
+        self.assertEqual(len(model_calls), 1)
+        self.assertEqual(model_calls[0]['method'], 'POST')
+        self.assertTrue(all(call['path'] != '/reading/bookapi/video_tab/video_model/v1/' for call in calls))
+        self.assertTrue(any(call['path'] == '/reading/user/info/v' and call['session'].get('cookie') == cookie_value
+                            for call in calls))
+        restarted = DeviceIdentityStore(data, profile={'version_code': '74732', 'version_name': '7.4.7.32'})
+        repeated = restarted.ensure_identity(
+            lambda seed: (_ for _ in ()).throw(AssertionError('restart must not re-register')))
+        self.assertEqual(repeated, committed)
+        self.assertEqual(restarted.status()['phase'], 'committed')
+        self.assertEqual(len(registrations), 1)
+        self.assertEqual(restarted.committed_identity()['device_id'], committed['device_id'])
+
 
 if __name__ == '__main__':
     unittest.main()

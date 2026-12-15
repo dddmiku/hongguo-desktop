@@ -30,6 +30,10 @@ LEGACY_BRIDGE_VERSION = "1.9.15"
 # Paths inside the electron-builder NSIS payload, independent of win-unpacked.
 NSIS_PAYLOAD = r"$PLUGINSDIR\app-64.7z"
 BUNDLED_DEVICE = r"resources\service\vendor\device-bundled.json"
+LICENSE_RESOURCES = {
+    r"resources\THIRD_PARTY_NOTICES.md": Path("THIRD_PARTY_NOTICES.md"),
+    r"resources\LICENSES\GPL-3.0-only.txt": Path("LICENSES") / "GPL-3.0-only.txt",
+}
 REQUIRED_RESOURCES = (
     r"resources\service\gateway.py",
     r"resources\service\device_identity.py",
@@ -48,6 +52,7 @@ REQUIRED_RESOURCES = (
     r"resources\runtime\sign\registration-encoder.jar",
     r"resources\runtime\capture\registration\libEncryptor.so",
     r"resources\runtime\licenses\registration-encoder.json",
+    *LICENSE_RESOURCES,
 )
 
 
@@ -317,6 +322,15 @@ def verify_installer(installer):
         missing = sum(not sizes[name] for name in REQUIRED_RESOURCES)
         if missing:
             raise RuntimeError(f"安装包内有 {missing} 个必需运行时文件缺失或为空，停止发布")
+        for packaged_name, source_path in LICENSE_RESOURCES.items():
+            try:
+                expected = (ROOT / source_path).read_bytes()
+            except OSError:
+                raise RuntimeError("仓库根的许可或来源声明文件缺失，停止发布") from None
+            if not expected:
+                raise RuntimeError("仓库根的许可或来源声明文件为空，停止发布")
+            if _archive("x", "7z", payload, packaged_name) != expected:
+                raise RuntimeError("安装包内的许可或来源声明与仓库根文件不一致，停止发布")
 
 
 def verified_ci_installer():

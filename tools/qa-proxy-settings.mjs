@@ -106,12 +106,12 @@ try {
 
   // Switch before any service request completes, exercising startup vs restart.
   await systemRadio.click();
-  await page.waitForFunction(() => document.querySelector('[role="radio"][aria-checked="true"]')?.textContent?.includes('跟随系统代理'),
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="radio"][aria-checked="true"]')].some((node) => node.textContent?.includes('跟随系统代理')),
     undefined, { timeout: 90000 });
   const earlySystem = await page.evaluate(() => window.hongguo.getSettings());
   check('启动阶段可切换到跟随系统代理', earlySystem.proxyMode === 'system', { proxyMode: earlySystem.proxyMode });
   await directRadio.click();
-  await page.waitForFunction(() => document.querySelector('[role="radio"][aria-checked="true"]')?.textContent?.includes('直连'),
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="radio"][aria-checked="true"]')].some((node) => node.textContent?.includes('直连')),
     undefined, { timeout: 90000 });
   const initial = await health(page);
   check('启动阶段切回直连后服务可用', initial.settings.proxyMode === 'direct' && initial.health.ok === true && initial.health.signer === true,
@@ -128,7 +128,7 @@ try {
   check('找到本地内容服务进程', firstServicePid > 0, { pid: firstServicePid });
 
   await systemRadio.click();
-  await page.waitForFunction(() => document.querySelector('[role="radio"][aria-checked="true"]')?.textContent?.includes('跟随系统代理'),
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="radio"][aria-checked="true"]')].some((node) => node.textContent?.includes('跟随系统代理')),
     undefined, { timeout: 90000 });
   const switched = await health(page);
   check('切换到跟随系统代理后保存并恢复服务', switched.settings.proxyMode === 'system' && switched.health.ok === true,
@@ -138,7 +138,7 @@ try {
     { before: firstServicePid, after: secondServicePid });
 
   await directRadio.click();
-  await page.waitForFunction(() => document.querySelector('[role="radio"][aria-checked="true"]')?.textContent?.includes('直连'),
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="radio"][aria-checked="true"]')].some((node) => node.textContent?.includes('直连')),
     undefined, { timeout: 90000 });
   const restored = await health(page);
   check('切回直连后设置持久化且服务可用', restored.settings.proxyMode === 'direct' && restored.health.ok === true,

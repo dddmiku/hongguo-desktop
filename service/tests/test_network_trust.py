@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import socketserver
 import ssl
 import sys
@@ -21,6 +22,7 @@ import types
 import unittest
 from unittest.mock import patch
 from unittest.mock import Mock
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,12 +46,25 @@ else:
 def vendor_functions(*names, **namespace):
     """Load the production functions without opening the account configuration."""
     source = ast.parse((ROOT / "service/vendor/hongguo.py").read_text(encoding="utf-8"))
-    selected = [node for node in source.body
-                if isinstance(node, ast.FunctionDef) and node.name in names]
-    if {node.name for node in selected} != set(names):
+    definitions = {node.name: node for node in source.body if isinstance(node, ast.FunctionDef)}
+    if set(names) - set(definitions):
         raise AssertionError("Requested vendor functions were not found")
+    selected = set()
+    def collect(name):
+        if name in selected or name not in definitions:
+            return
+        selected.add(name)
+        for child in ast.walk(definitions[name]):
+            if isinstance(child, ast.Name) and child.id in definitions:
+                collect(child.id)
+    for name in names:
+        collect(name)
+    selected_nodes = [node for node in source.body
+                      if isinstance(node, ast.FunctionDef) and node.name in selected]
     namespace.setdefault("create_session", network.create_session)
-    exec(compile(ast.Module(body=selected, type_ignores=[]), "vendor-network-fixture", "exec"), namespace)
+    namespace.setdefault("re", re)
+    namespace.setdefault("urlsplit", urlsplit)
+    exec(compile(ast.Module(body=selected_nodes, type_ignores=[]), "vendor-network-fixture", "exec"), namespace)
     return namespace
 
 
@@ -60,6 +75,7 @@ class SignerHandler(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
         with self.server.guard:
             self.server.calls += 1
+            self.server.last_authorization = self.headers.get("Authorization")
         body = json.dumps(dict.fromkeys(("x-argus", "x-gorgon", "x-khronos"), "fixture")).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -279,21 +295,24 @@ class NetworkFactoryTests(unittest.TestCase):
 
     def test_production_local_signer_bypasses_the_same_proxy_that_breaks_default_requests(self):
         signer = ThreadingHTTPServer(("127.0.0.1", 0), SignerHandler)
-        signer.guard, signer.calls = threading.Lock(), 0
+        signer.guard, signer.calls, signer.last_authorization = threading.Lock(), 0, None
+        sign_token = "c" * 64
         with running_server(signer), running_server(ProxyServer()) as proxy:
             signer_url = "http://127.0.0.1:%d" % signer.server_address[1]
             leaf = vendor_functions("_sign_session", "_next_sign_server", "sign",
                                     _tls=threading.local(), _sign_rr=[0],
-                                    _sign_rr_lock=threading.Lock(), SIGN_SERVERS=[signer_url], base64=base64)
+                                    _sign_rr_lock=threading.Lock(), SIGN_SERVERS=[signer_url],
+                                    SIGN_TOKEN=sign_token, base64=base64)
             try:
                 with ambient_proxy(proxy.url, {"REQUESTS_CA_BUNDLE": "invalid-fixture-ca"}):
                     with requests.Session() as baseline:
                         response = baseline.post(signer_url + "/sign", json={}, timeout=(2, 3))
                     self.assertEqual(response.status_code, 502)
                     self.assertEqual(proxy.proxied_signer_calls, 1)
-                    result = leaf["sign"]("https://fixture.invalid/content", {})
+                    result = leaf["sign"]("https://reading.snssdk.com/content", {})
                 self.assertEqual(set(result), {"x-argus", "x-gorgon", "x-khronos"})
                 self.assertEqual(signer.calls, 1)
+                self.assertEqual(signer.last_authorization, "Bearer " + sign_token)
                 self.assertEqual(proxy.proxied_signer_calls, 1)
                 self.assertEqual(proxy.connects, 0)
                 self.assertFalse(leaf["_sign_session"]().trust_env)

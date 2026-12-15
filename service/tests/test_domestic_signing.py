@@ -1,9 +1,32 @@
 """Catch request-body/signature divergence and loss of mobile playback identity."""
-import ast,base64,ctypes,gzip,hashlib,json,os,re,socket,struct,sys,threading,time,types,unittest
+import ast,base64,ctypes,gzip,hashlib,io,json,os,re,socket,struct,sys,tempfile,threading,time,types,unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
+from urllib.parse import unquote, urlsplit
 
 ROOT=Path(__file__).resolve().parents[2]
+V5SigningError=type('V5SigningError',(RuntimeError,),{})
+V5_SECURITY_HEADERS=frozenset(('x-argus','x-gorgon','x-helios','x-khronos','x-ladon','x-medusa'))
+TEST_SIGN_TOKEN='a'*64
+
+def v5_response(base_url,body,ts='1800000000',ticket='1800000000003'):
+    timestamp=int(ts)
+    headers={
+        'x-gorgon':'a'*52,'x-helios':base64.b64encode(bytes(36)).decode('ascii'),
+        'x-khronos':ts,'x-ladon':base64.b64encode(timestamp.to_bytes(4,'big')).decode('ascii'),
+        'x-argus':base64.b64encode(timestamp.to_bytes(4,'little')).decode('ascii'),
+        'x-medusa':base64.b64encode(bytes(100)).decode('ascii'),
+        'x-ss-req-ticket':ticket}
+    if body is not None:
+        headers['x-ss-stub']=hashlib.md5(body).hexdigest().upper()
+    return {'url':base_url+f'&ts={ts}&_rticket={ticket}','headers':headers}
+
+def v5_namespace(namespace):
+    namespace.setdefault('urlsplit',urlsplit)
+    namespace.setdefault('unquote',unquote)
+    namespace.setdefault('V5SigningError',V5SigningError)
+    namespace.setdefault('_V5_SECURITY_HEADERS',V5_SECURITY_HEADERS)
+    return namespace
 
 def functions(file,names,namespace):
     tree=ast.parse(file.read_text(encoding='utf-8'))
@@ -19,6 +42,7 @@ def functions(file,names,namespace):
         namespace.setdefault('_api_host_pref',None)
         namespace.setdefault('_PLAYBACK_API_HOSTS',())
         namespace.setdefault('_playback_host_pref',None)
+        v5_namespace(namespace)
     definitions={node.name:node for node in tree.body if isinstance(node,ast.FunctionDef)}
     selected=set()
     def collect(name):
@@ -38,25 +62,50 @@ def functions(file,names,namespace):
 class SigningTests(unittest.TestCase):
     def setUp(self):
         self.response=Mock();self.response.json.return_value={'code':0,'data':{}}
-        signature=Mock();signature.json.return_value={name:'synthetic-signature' for name in ('X-Argus','X-Gorgon','X-Khronos')}
-        self.adapter=Mock();self.adapter.post.return_value=signature
+        self.sign_posts=[]
+        self.local_sign_requests=[]
+        def post(url,**kwargs):
+            payload=kwargs.get('json') or {}
+            self.local_sign_requests.append((url,payload,dict(kwargs.get('headers') or {})))
+            response=Mock();response.raise_for_status=Mock()
+            if url.endswith('/sign-v5'):
+                self.sign_posts.append((url,payload))
+                body=base64.b64decode(payload['body_base64']) if 'body_base64' in payload else None
+                response.json.return_value=v5_response(payload['url'],body)
+            else:
+                response.json.return_value={name:'fixture-signature' for name in ('X-Argus','X-Gorgon','X-Khronos')}
+            return response
+        self.adapter=Mock();self.adapter.post.side_effect=post
         self.http=Mock(return_value=self.response)
-        self.namespace=functions(ROOT/'service/vendor/hongguo.py',{'sign','_api_once'},{
+        def build_url(path,*args,**kwargs):
+            return 'https://reading.snssdk.com'+path+'?device_id=1234567890123456'
+        self.namespace=v5_namespace(functions(ROOT/'service/vendor/hongguo.py',{'sign','sign_v5','_api_once'},{
             'base64':base64,'gzip':gzip,'hashlib':hashlib,'json':json,'time':time,
-            'SIGN_SERVERS':['http://127.0.0.1:1'],'_next_sign_server':lambda:'http://127.0.0.1:1',
-            '_sign_session':lambda:self.adapter,'build_url':lambda *args, **kwargs:'https://reading.snssdk.com/fixture',
+            'SIGN_SERVERS':['http://127.0.0.1:1'],'SIGN_TOKEN':TEST_SIGN_TOKEN,
+            '_next_sign_server':lambda:'http://127.0.0.1:1',
+            '_sign_session':lambda:self.adapter,
+            'build_url':build_url,
             'CFG':{'session_headers':{}},'_pool':None,'session_loader':None,'http_request':self.http,
+            'committed_identity_loader':lambda:{'device_id':'1234567890123456','protocol_profile':{}},
             'SG':types.SimpleNamespace(throttle=Mock(),check_response=Mock()),
-            'RiskControlError':type('RiskControlError',(Exception,),{}),'AuthExpiredError':type('AuthExpiredError',(Exception,),{})})
-    def test_signs_the_exact_compressed_bytes_sent_to_the_player_route(self):
+            'RiskControlError':type('RiskControlError',(Exception,),{}),
+            'AuthExpiredError':type('AuthExpiredError',(Exception,),{})}))
+
+    def test_playback_uses_v5_signer_with_the_exact_compressed_body(self):
         body={'dr_scene':'player','mixed_video_id_map':{'1004':['12345678']}}
         self.namespace['_api_once']('POST','/novel/player/multi_video_model/player/v1',body,None)
         sent=self.http.call_args.kwargs
-        signed=self.adapter.post.call_args.kwargs['json']
-        self.assertEqual(base64.b64decode(signed['body_base64']),sent['data'])
+        signer_url,payload=self.sign_posts[-1]
+        self.assertTrue(signer_url.endswith('/sign-v5'))
+        self.assertEqual(base64.b64decode(payload['body_base64']),sent['data'])
         self.assertEqual(json.loads(gzip.decompress(sent['data'])),body)
         self.assertEqual(sent['headers']['content-encoding'],'gzip')
         self.assertEqual(sent['headers']['x-ss-stub'],hashlib.md5(sent['data']).hexdigest().upper())
+        self.assertEqual(sent['headers']['x-ss-req-ticket'],'1800000000003')
+        self.assertTrue(sent['headers']['x-medusa'])
+
+    def test_signs_the_exact_compressed_bytes_sent_to_the_player_route(self):
+        self.test_playback_uses_v5_signer_with_the_exact_compressed_body()
 
     def test_verified_raw_multi_model_route_signs_raw_json_and_v5_headers(self):
         body={'biz_param':{'detail_page_version':0,'device_level':3,'disable_digg_stat':False,
@@ -64,8 +113,13 @@ class SigningTests(unittest.TestCase):
               'use_server_dns':False,'video_platform':1024},'mixed_video_id_map':{'1004':['12345678']}}
         self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',body,None)
         sent=self.http.call_args.kwargs
-        signed=self.adapter.post.call_args.kwargs['json']
+        signer_url,signed=self.sign_posts[-1]
+        self.assertTrue(signer_url.endswith('/sign-v5'))
+        self.assertEqual(set(signed['headers']),{'x-ss-stub'})
         self.assertEqual(base64.b64decode(signed['body_base64']),sent['data'])
+        self.assertEqual(self.http.call_args.args[1],
+            'https://reading.snssdk.com/novel/player/multi_video_model/v1/?device_id=1234567890123456'
+            '&ts=1800000000&_rticket=1800000000003')
         self.assertEqual(json.loads(sent['data'].decode('utf-8')),body)
         self.assertNotIn('content-encoding',sent['headers'])
         self.assertEqual(sent['headers']['x-ss-stub'],hashlib.md5(sent['data']).hexdigest().upper())
@@ -76,18 +130,158 @@ class SigningTests(unittest.TestCase):
             'passport-sdk-version':'50561','x-vc-bdturing-sdk-version':'3.7.2.cn','x-tt-dt':'',
         }.items():
             self.assertEqual(sent['headers'][key],value)
-        self.assertTrue(sent['headers']['x-ss-req-ticket'].isdigit())
+        self.assertEqual(sent['headers']['x-ss-req-ticket'],'1800000000003')
+        self.assertEqual(sent['headers']['x-khronos'],'1800000000')
+
+    def test_playback_signer_never_receives_session_credentials(self):
+        self.namespace['session_loader']=lambda:{'cookie':'fixture-cookie','token':'fixture-'+'session'}
+        self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',{'fixture':True},None)
+        _url,payload=self.sign_posts[-1]
+        self.assertEqual(payload['headers'],{'x-ss-stub':hashlib.md5(b'{"fixture":true}').hexdigest().upper()})
+        self.assertNotIn('fixture-cookie',json.dumps(payload))
+        self.assertNotIn('fixture-session',json.dumps(payload))
+
+    def test_playback_signer_failure_is_explicit_and_never_falls_back_to_old_signer(self):
+        def fail(url,**_kwargs):
+            if url.endswith('/sign-v5'):
+                self.sign_posts.append((url,{}))
+                raise OSError('fixture unavailable')
+            raise AssertionError('legacy signer must not be called for playback')
+        self.adapter.post.side_effect=fail
+        with self.assertRaisesRegex(V5SigningError,'unavailable'):
+            self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',{'fixture':True},None)
+        self.http.assert_not_called()
+        self.assertEqual(len(self.sign_posts),1)
+
+    def test_playback_signer_rejects_ticket_mismatch_before_sending_http(self):
+        def post(url,**kwargs):
+            payload=kwargs['json'];body=base64.b64decode(payload['body_base64'])
+            result=v5_response(payload['url'],body)
+            result['headers']['x-ss-req-ticket']='1800000000004'
+            response=Mock();response.json.return_value=result
+            self.sign_posts.append((url,payload))
+            return response
+        self.adapter.post.side_effect=post
+        with self.assertRaisesRegex(V5SigningError,'invalid response'):
+            self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',{'fixture':True},None)
+        self.http.assert_not_called()
+
+    def test_v5_request_validation_rejects_noncanonical_or_duplicate_query(self):
+        self.adapter.post.reset_mock()
+        for url in (
+            'https://reading.snssdk.com/novel/player/video_model/v1/?device_id=1234567890123456&resolution=1280%2A2772',
+            'https://reading.snssdk.com/novel/player/video_model/v1/?device_id=1234567890123456&device_id=1234567890123457',
+            'https://reading.snssdk.com/novel/player/video_model/v1/?device_id=1234567890123456&ts=1',
+            'https://reading.snssdk.com/novel/player/video_model/v1/?device_id=1234567890123456&note=%0A',
+            'https://reading.snssdk.com/novel/player/video_model/v1/?device_id=0',
+        ):
+            with self.subTest(url=url), self.assertRaisesRegex(V5SigningError,'Invalid V5 signing request'):
+                self.namespace['sign_v5'](url,{})
+        self.adapter.post.assert_not_called()
+
+    def test_v5_request_validation_rejects_body_and_stub_mismatch_before_signer(self):
+        self.adapter.post.reset_mock()
+        url='https://reading.snssdk.com/novel/player/video_model/v1/?device_id=1234567890123456'
+        with self.assertRaisesRegex(V5SigningError,'Invalid V5 signing request'):
+            self.namespace['sign_v5'](url,{'x-ss-stub':'0'*32},b'{}')
+        with self.assertRaisesRegex(V5SigningError,'Invalid V5 signing request'):
+            self.namespace['sign_v5'](url,{'x-ss-stub':hashlib.md5(b'{}').hexdigest().upper()},None)
+        self.adapter.post.assert_not_called()
+
+    def test_non_playback_request_continues_to_use_the_legacy_signer(self):
+        self.namespace['_api_once']('GET','/catalog/search',None,None)
+        self.assertEqual(self.sign_posts,[])
+        self.assertEqual(self.adapter.post.call_args.args[0],'http://127.0.0.1:1/sign')
+
+    def test_search_and_playback_require_committed_identity_but_detail_keeps_active(self):
+        active, committed = [], []
+        def active_identity():
+            active.append(1)
+            return {'device_id':'401','iid':'501','protocol_profile':{}}
+        def committed_identity():
+            committed.append(1)
+            return {'device_id':'1234567890123456','iid':'2345678901234567','protocol_profile':{}}
+        self.namespace['identity_loader']=active_identity
+        self.namespace['committed_identity_loader']=committed_identity
+        self.namespace['_api_once']('GET','/reading/bookapi/search/tab/v',None,None)
+        self.assertEqual((len(active),len(committed)),(0,1))
+        self.namespace['_api_once']('GET','/novel/player/multi_video_detail/v1/',None,None)
+        self.assertEqual((len(active),len(committed)),(1,1))
+        self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',{'fixture':True},None)
+        self.assertEqual((len(active),len(committed)),(1,2))
+
+    def test_missing_committed_identity_gate_fails_closed_for_search(self):
+        self.namespace['committed_identity_loader']=None
+        with self.assertRaises(RuntimeError) as caught:
+            self.namespace['_api_once']('GET','/reading/bookapi/search/tab/v',None,None)
+        self.assertEqual(getattr(caught.exception,'code',None),'IDENTITY_NOT_COMMITTED')
+        self.http.assert_not_called()
 
     def test_session_is_loaded_per_request_without_persisting_it_in_config(self):
-        loader=Mock(side_effect=[{'cookie':'synthetic-session'},{}]);self.namespace['session_loader']=loader
+        loader=Mock(side_effect=[{'cookie':'fixture-session'},{}]);self.namespace['session_loader']=loader
         self.namespace['_api_once']('GET','/fixture',None,None)
-        self.assertEqual(self.http.call_args.kwargs['headers']['cookie'],'synthetic-session')
+        self.assertEqual(self.http.call_args.kwargs['headers']['cookie'],'fixture-session')
         self.namespace['_api_once']('GET','/fixture',None,None)
         self.assertNotIn('cookie',self.http.call_args.kwargs['headers'])
         self.assertEqual(self.namespace['CFG']['session_headers'],{})
     def test_empty_signature_is_rejected(self):
+        self.adapter.post.side_effect=None
         self.adapter.post.return_value.json.return_value={}
         with self.assertRaisesRegex(RuntimeError,'unavailable'):self.namespace['sign']('https://reading.snssdk.com/fixture',{})
+
+    def test_local_signer_requests_include_bearer_token_without_putting_it_in_payload(self):
+        self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',{'fixture':True},None)
+        self.namespace['_api_once']('GET','/catalog/search',None,None)
+        self.assertEqual(len(self.local_sign_requests),2)
+        for url,payload,headers in self.local_sign_requests:
+            self.assertTrue(url.endswith('/sign-v5') or url.endswith('/sign'))
+            self.assertEqual(headers.get('Authorization'),'Bearer '+TEST_SIGN_TOKEN)
+            self.assertNotIn(TEST_SIGN_TOKEN,json.dumps(payload))
+
+    def test_v5_allowlist_accepts_only_trusted_domains_and_playback_paths(self):
+        valid = (
+            'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'https://reading.snssdk.com/novel/player/video_model/v1/?device_id=1234567890123456',
+            'https://sub.snssdk.com/reading/bookapi/video_tab/multi_video_model/v1/?device_id=1234567890123456',
+            'https://fqnovel.com/reading/bookapi/video_tab/video_model/v1/?device_id=1234567890123456',
+        )
+        for url in valid:
+            with self.subTest(valid=url):
+                self.assertTrue(self.namespace['_v5_valid_base_url'](url))
+        self.adapter.post.reset_mock()
+        invalid = (
+            'https://attacker.invalid/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'https://evilfqnovel.com/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'https://fqnovel.com.evil.example/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'https://-.fqnovel.com/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'https://user@fqnovel.com/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'http://reading.snssdk.com/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'HTTPS://reading.snssdk.com/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'https://reading.snssdk.com:444/novel/player/multi_video_model/v1/?device_id=1234567890123456',
+            'https://reading.snssdk.com/reading/bookapi/search/tab/v?device_id=1234567890123456',
+            'https://reading.snssdk.com/novel/player/multi_video_detail/v1/?device_id=1234567890123456',
+            'https://reading.snssdk.com/novel/player/multi_video_model/../evil/?device_id=1234567890123456',
+            'https://reading.snssdk.com/novel/player/multi_video_model/%2e%2e/evil/?device_id=1234567890123456',
+            'https://reading.snssdk.com/novel/player/video_model/v1/?device_id=1234567890123456&x='
+            + 'a'*8200,
+        )
+        for url in invalid:
+            with self.subTest(invalid=url[:120]), self.assertRaisesRegex(V5SigningError,'Invalid V5 signing request'):
+                self.namespace['sign_v5'](url,{})
+        self.adapter.post.assert_not_called()
+
+    def test_legacy_signer_rejects_untrusted_urls_before_local_request(self):
+        self.adapter.post.reset_mock()
+        for url in (
+            'https://attacker.invalid/reading/bookapi/bookmall/tab/v?device_id=1234567890123456',
+            'https://fqnovel.com.evil.example/reading/bookapi/bookmall/tab/v',
+            'http://reading.snssdk.com/reading/bookapi/bookmall/tab/v',
+            'https://user@fqnovel.com/reading/bookapi/bookmall/tab/v',
+            'https://fqnovel.com/reading/bookapi/../bookmall/tab/v',
+        ):
+            with self.subTest(url=url), self.assertRaisesRegex(RuntimeError,'Invalid signing request'):
+                self.namespace['sign'](url,{})
+        self.adapter.post.assert_not_called()
 
 class SignerPortDiscoveryTests(unittest.TestCase):
     """Windows 11 26H2 reports unreliable dwState for live listeners in
@@ -177,6 +371,161 @@ class SignerRecoveryTests(unittest.TestCase):
         self.assertEqual(gateway.signer_exit_event(-9), 'signer_exit_signal_9')
         self.assertEqual(gateway.signer_exit_event(None), 'signer_exit_unknown')
         self.assertEqual(gateway.signer_exit_event('not-a-code'), 'signer_exit_unknown')
+
+    def test_signer_token_is_installed_in_memory_and_never_exported_to_environment(self):
+        gateway = self.gateway()
+        sdk = types.SimpleNamespace(SIGN_SERVERS=['http://127.0.0.1:1'], _sign_rr_lock=threading.Lock())
+        provider = types.SimpleNamespace(sdk=sdk)
+        token = 'b' * 64
+        previous_server = os.environ.get('SIGN_SERVER')
+        previous_token = os.environ.get('SIGN_TOKEN')
+        try:
+            self.assertEqual(gateway.set_signer_url(provider, 'http://127.0.0.1:23456/', token),
+                             'http://127.0.0.1:23456')
+            self.assertEqual(sdk.SIGN_SERVERS, ['http://127.0.0.1:23456'])
+            self.assertEqual(sdk.SIGN_TOKEN, token)
+            for rejected in ('', 'A' * 64, 'b' * 63, 'b' * 65, 'not-a-token'):
+                with self.subTest(rejected=rejected[:8]), self.assertRaises(ValueError):
+                    gateway.set_signer_url(provider, 'http://127.0.0.1:23456', rejected)
+                self.assertEqual(sdk.SIGN_SERVERS, ['http://127.0.0.1:23456'])
+                self.assertEqual(sdk.SIGN_TOKEN, token)
+            if previous_token is None:
+                self.assertNotIn('SIGN_TOKEN', os.environ)
+            else:
+                self.assertEqual(os.environ['SIGN_TOKEN'], previous_token)
+            self.assertNotIn(token, os.environ.values())
+        finally:
+            if previous_server is None:
+                os.environ.pop('SIGN_SERVER', None)
+            else:
+                os.environ['SIGN_SERVER'] = previous_server
+            if previous_token is None:
+                os.environ.pop('SIGN_TOKEN', None)
+            else:
+                os.environ['SIGN_TOKEN'] = previous_token
+
+    def test_owned_signer_passes_fresh_token_only_on_stdin(self):
+        gateway = self.gateway()
+        class FakeStdin:
+            def __init__(self):
+                self.data = bytearray(); self.closed = False
+            def write(self, data):
+                self.data.extend(data); return len(data)
+            def flush(self):
+                pass
+            def close(self):
+                self.closed = True
+        class FakeProcess:
+            def __init__(self, port):
+                self.pid = 4242; self.stdin = FakeStdin()
+                self.stdout = io.BytesIO(('SIGNER_READY 127.0.0.1:%d\n' % port).encode('ascii'))
+                self.running = True
+            def poll(self):
+                return None if self.running else 0
+            def terminate(self):
+                self.running = False
+            def wait(self, timeout=None):
+                return 0 if not self.running else None
+        class FakeConnection:
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+        processes = [FakeProcess(45678), FakeProcess(45679)]
+        previous_data = os.environ.get('HG_DATA_DIR')
+        try:
+            (ROOT / '_work').mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=str(ROOT / '_work')) as work:
+                runtime = Path(work) / 'runtime'
+                data = Path(work) / 'data'
+                for relative in (
+                    'jre/bin/java.exe', 'sign/unidbg-sign.jar', 'sign/domestic-sign.jar',
+                    'capture/domestic/libmetasec_ml.so', 'capture/domestic/libc++_shared.so',
+                    'capture/domestic/sdk-metadata.bin',
+                ):
+                    path = runtime / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'fixture')
+                os.environ['HG_DATA_DIR'] = str(data)
+                signer = gateway.OwnedSigner(runtime)
+                with patch.object(gateway.subprocess, 'Popen', side_effect=processes) as popen, \
+                     patch.object(gateway, 'owned_listener', side_effect=[45678, 45679]), \
+                     patch.object(gateway.socket, 'create_connection', return_value=FakeConnection()):
+                    first_url = signer.start(threading.Event())
+                    first_token = signer.token
+                    self.assertEqual(first_url, 'http://127.0.0.1:45678')
+                    self.assertRegex(first_token, r'^[0-9a-f]{64}$')
+                    self.assertEqual(bytes(processes[0].stdin.data), (first_token + '\n').encode('ascii'))
+                    self.assertTrue(processes[0].stdin.closed)
+                    second_url = signer.start(threading.Event())
+                    second_token = signer.token
+                    self.assertEqual(second_url, 'http://127.0.0.1:45679')
+                    self.assertRegex(second_token, r'^[0-9a-f]{64}$')
+                    self.assertNotEqual(first_token, second_token)
+                    self.assertEqual(bytes(processes[1].stdin.data), (second_token + '\n').encode('ascii'))
+                    self.assertTrue(processes[1].stdin.closed)
+                    for index, call in enumerate(popen.call_args_list):
+                        command = ' '.join(str(part) for part in call.args[0])
+                        token = (first_token, second_token)[index]
+                        self.assertNotIn(token, command)
+                        self.assertNotIn(token, repr(call.kwargs))
+                        self.assertEqual(call.kwargs.get('stdin'), gateway.subprocess.PIPE)
+                    self.assertNotIn(first_token, os.environ.values())
+                    self.assertNotIn(second_token, os.environ.values())
+                    signer.close()
+                    self.assertIsNone(signer.token)
+        finally:
+            if previous_data is None:
+                os.environ.pop('HG_DATA_DIR', None)
+            else:
+                os.environ['HG_DATA_DIR'] = previous_data
+
+    def test_provider_installs_signer_token_before_identity_worker_starts(self):
+        gateway = self.gateway()
+        provider_module = sys.modules[gateway.Provider.__module__]
+        token = 'd' * 64
+        signer_url = 'http://127.0.0.1:23456'
+        sdk = types.SimpleNamespace(_API_HOSTS=(), SIGN_SERVERS=[], SIGN_TOKEN='')
+        account = types.SimpleNamespace()
+        seen = {}
+        original_import = provider_module.importlib.import_module
+        class FakeIdentityWorker:
+            def __init__(self, *_args, **_kwargs):
+                pass
+            def start(self):
+                seen['token'] = sdk.SIGN_TOKEN
+                seen['servers'] = list(sdk.SIGN_SERVERS)
+            def close(self):
+                pass
+        def fake_import(name, *args, **kwargs):
+            if name == 'vendor.hongguo': return sdk
+            if name == 'vendor.desktop_account': return account
+            return original_import(name, *args, **kwargs)
+        (ROOT / '_work').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(ROOT / '_work')) as work:
+            root = Path(work)
+            data = root / 'data'
+            runtime = root / 'runtime'
+            vault = Mock()
+            vault.return_value.load.side_effect = dict
+            registrar = types.SimpleNamespace(available=lambda: True, close=Mock())
+            with patch.dict(os.environ), \
+                 patch.object(provider_module.importlib, 'import_module', side_effect=fake_import), \
+                 patch.object(provider_module, 'SessionVault', vault), \
+                 patch.object(provider_module, 'OfficialWebSearch', return_value=Mock()), \
+                 patch.object(provider_module, 'cached_playback_hosts', return_value=()), \
+                 patch.object(provider_module, 'CandidateValidator', return_value=Mock(commit_guard=Mock())), \
+                 patch.object(provider_module, 'DeviceRegistrar', return_value=registrar), \
+                 patch.object(provider_module, 'IdentityWorker', FakeIdentityWorker), \
+                 patch.object(provider_module.threading.Thread, 'start'):
+                app = provider_module.Provider.from_runtime(data, runtime, signer_url, token)
+                try:
+                    self.assertEqual(seen['token'], token)
+                    self.assertEqual(seen['servers'], [signer_url])
+                    self.assertEqual(app.sdk.SIGN_TOKEN, token)
+                    self.assertEqual(app.sdk.SIGN_SERVERS, [signer_url])
+                finally:
+                    app.close()
+                with self.assertRaisesRegex(ValueError, 'Invalid signer authorization'):
+                    provider_module.Provider.from_runtime(data, runtime, signer_url, 'A' * 64)
 
     def test_restarted_signer_endpoint_must_be_loopback_http(self):
         gateway = self.gateway()
@@ -300,7 +649,7 @@ class PlaybackQueryTests(unittest.TestCase):
             'requests': types.SimpleNamespace(utils=types.SimpleNamespace(quote=__import__('urllib.parse', fromlist=['quote']).quote)),
             'time': time, '_hq_ensure_iid': lambda: None,
             '_PLAYBACK_QUERY_PATHS': ('/novel/player/',)})
-        return namespace['build_url'](path, now_ms=now_ms)
+        return namespace['build_url'](path, now_ms=now_ms, canonical_query=True)
 
     def test_player_route_gains_nonempty_manifest_version_code(self):
         url = self.build({'aid': '8662', 'version_code': '73932'})
@@ -323,6 +672,23 @@ class PlaybackQueryTests(unittest.TestCase):
         url = self.build({'aid': '8662', 'version_code': '73932'}, now_ms=1234567)
         self.assertTrue(url.endswith('&ts=1234&_rticket=1234567'))
 
+    def test_playback_query_encoding_matches_mobile_encodeURIComponent(self):
+        url = self.build({'resolution': '1280*2772', 'note': "!*'()"})
+        self.assertIn('resolution=1280*2772', url)
+        self.assertIn('note=%21*%27%28%29', url)
+
+    def test_playback_base_url_omits_ticket_until_v5_tuning(self):
+        namespace = functions(ROOT/'service/vendor/hongguo.py', {'build_url'}, {
+            'CFG': {'base_query': {'aid': '8662', 'version_code': '73932', 'resolution': '1280*2772'}}, '_pool': None,
+            'HOST': 'model-0.example',
+            'requests': types.SimpleNamespace(utils=types.SimpleNamespace(quote=__import__('urllib.parse', fromlist=['quote']).quote)),
+            'time': time, '_hq_ensure_iid': lambda: None,
+            '_PLAYBACK_QUERY_PATHS': ('/novel/player/',)})
+        url = namespace['build_url']('/novel/player/multi_video_model/v1/', include_ticket=False,
+                                     canonical_query=True)
+        self.assertEqual(url, 'https://model-0.example/novel/player/multi_video_model/v1/'
+                              '?aid=8662&version_code=73932&resolution=1280*2772&manifest_version_code=73932')
+
 
 class ModelRouteTests(unittest.TestCase):
     @staticmethod
@@ -332,6 +698,7 @@ class ModelRouteTests(unittest.TestCase):
             'video_model_tracks':lambda value:value.get('video_list',[]),
             'SG':types.SimpleNamespace(cache_get=lambda key:None,cache_key=lambda *args:args,cache_set=Mock()),
             'RiskControlError':type('RiskControlError',(Exception,),{}),'AuthExpiredError':type('AuthExpiredError',(Exception,),{}),
+            'V5SigningError':V5SigningError,
             'UpstreamResponseError':upstream,
             '_HQEmptyResponse':type('EmptyResponse',(),{'status_code':200,'content':b''})})
 
@@ -347,6 +714,23 @@ class ModelRouteTests(unittest.TestCase):
             'detail_page_version':0,'device_level':3,'disable_digg_stat':False,
             'need_all_video_definition':True,'need_mp4_align':False,'use_os_player':False,
             'use_server_dns':False,'video_platform':1024})
+
+    def test_v5_signer_failure_is_fatal_and_does_not_scan_fallback_contracts(self):
+        api=Mock(side_effect=V5SigningError('Owned V5 signing service is unavailable'))
+        namespace=self.namespace(api)
+        with self.assertRaises(V5SigningError):
+            namespace['get_video_tracks'](['12345678'],force=True)
+        api.assert_called_once()
+
+    def test_pending_identity_is_fatal_and_never_turns_playback_into_empty_model(self):
+        pending=RuntimeError('Committed device identity is unavailable')
+        pending.code='IDENTITY_NOT_COMMITTED'
+        api=Mock(side_effect=pending)
+        namespace=self.namespace(api)
+        with self.assertRaises(RuntimeError) as caught:
+            namespace['get_video_tracks'](['12345678'],force=True)
+        self.assertEqual(getattr(caught.exception,'code',None),'IDENTITY_NOT_COMMITTED')
+        api.assert_called_once()
 
     def test_single_video_route_accepts_explicit_content_type_and_exact_episode(self):
         vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
@@ -421,5 +805,34 @@ class PassportSigningTests(unittest.TestCase):
         sent=http.call_args.kwargs
         self.assertEqual(signer.call_args.args[2],sent['data'])
         self.assertEqual(sent['headers']['x-ss-stub'],hashlib.md5(sent['data']).hexdigest().upper())
+
+class BuildAndHardeningContractTests(unittest.TestCase):
+    def test_domestic_builder_cleans_workspace_release_compiles_and_checks_java8_bytecode(self):
+        source=(ROOT/'tools/build-domestic-signer.py').read_text(encoding='utf-8')
+        self.assertIn('shutil.rmtree(classes)',source)
+        self.assertIn('major >= 9',source)
+        self.assertIn("['--release', '8']",source)
+        self.assertIn("['-source', '8', '-target', '8']",source)
+        self.assertIn("struct.unpack('>H', raw[6:8])[0] != 52",source)
+        self.assertIn("relative.endswith('Test.class')",source)
+        self.assertIn("'unidbg' in relative.lower()",source)
+        self.assertIn('native/sign/src/com/hongguo/sign',source)
+
+    def test_v5_endpoint_only_catches_expected_failures(self):
+        source=(ROOT/'native/sign/src/com/hongguo/sign/V5SigningEndpoint.java').read_text(encoding='utf-8')
+        self.assertNotIn('catch (Throwable',source)
+        self.assertIn('catch (InvalidRequest',source)
+        self.assertIn('catch (IOException',source)
+        self.assertIn('catch (IllegalStateException',source)
+
+    def test_runtime_bootstrap_passes_signer_token_before_background_identity(self):
+        gateway=(ROOT/'service/gateway.py').read_text(encoding='utf-8')
+        provider=(ROOT/'service/provider.py').read_text(encoding='utf-8')
+        diagnostic=(ROOT/'tools/diagnose-progress-replay.py').read_text(encoding='utf-8')
+        self.assertIn('Provider.from_runtime(data, runtime, signer_url, signer.token)',gateway)
+        self.assertIn('Provider.from_runtime(WORK,RUNTIME,endpoint,signer.token)',diagnostic)
+        self.assertIn('sdk.SIGN_TOKEN = signer_token',provider)
+        self.assertLess(provider.index('sdk.SIGN_TOKEN = signer_token'),
+                        provider.index('worker.start()'))
 
 if __name__=='__main__':unittest.main()

@@ -33,7 +33,7 @@ events=[]
 start=time.monotonic()
 try:
     endpoint=signer.start(stop)
-    provider=Provider.from_runtime(WORK,RUNTIME,endpoint)
+    provider=Provider.from_runtime(WORK,RUNTIME,endpoint,signer.token)
     credentials=SessionVault(DATA/'account-session.dpapi').load()
     provider.account.load_session=lambda:credentials
     original=provider.account._call

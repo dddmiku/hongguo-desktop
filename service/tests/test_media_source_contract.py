@@ -58,6 +58,7 @@ def offline_sdk(http):
     hosts = ["https://model-" + str(index) + ".example" for index in range(8)]
     cache = {}
     signer = Mock(return_value={})
+    signing_error = type("V5SigningError", (RuntimeError,), {})
     safeguard = types.SimpleNamespace(
         cache_key=lambda *args: args, cache_get=lambda key: cache.get(key),
         cache_set=lambda key, value, **_options: cache.__setitem__(key, value),
@@ -66,14 +67,26 @@ def offline_sdk(http):
     def build_url(route, _query=None, host=None, **_options):
         return (host or hosts[0]) + route
 
+    def sign_v5(base_url, headers, body):
+        signer(base_url, headers, body)
+        signed = {"x-ss-req-ticket": "1800000000003", "x-khronos": "1800000000",
+                  "x-argus": "ANJJaw==", "x-gorgon": "a" * 52, "x-ladon": "a0nSAA==",
+                  "x-helios": "AAAA", "x-medusa": "AAAA"}
+        if body is not None:
+            signed["x-ss-stub"] = hashlib.md5(body).hexdigest().upper()
+        separator = "&" if "?" in base_url else "?"
+        return {"url": base_url + separator + "ts=1800000000&_rticket=1800000000003", "headers": signed}
+
     scope = {
         "json": json, "gzip": gzip, "hashlib": hashlib, "requests": requests,
         "time": types.SimpleNamespace(sleep=lambda _delay: None, time=lambda: 1760000000.0),
         "SG": safeguard, "CFG": {"session_headers": {}}, "_pool": None,
         "session_loader": None, "HOST": hosts[0], "_API_HOSTS": hosts,
+        "committed_identity_loader": lambda: None,
         "_api_host_pref": None, "_PLAYBACK_API_HOSTS": [], "_playback_host_pref": None,
         "_api_hosts_ordered": lambda: list(hosts),
-        "sign": signer, "build_url": build_url, "http_request": http,
+        "sign": signer, "sign_v5": sign_v5, "V5SigningError": signing_error,
+        "build_url": build_url, "http_request": http,
         "RiskControlError": RiskControlError, "AuthExpiredError": AuthExpiredError,
         "video_model_tracks": lambda model: model.get("video_list", []),
     }

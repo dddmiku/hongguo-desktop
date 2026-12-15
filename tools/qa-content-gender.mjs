@@ -83,7 +83,7 @@ const identityRecord = {
   cold_start_session_id: '55555555-5555-4555-8555-555555555555',
   identity_state: {
     schema_version: 1,
-    registry_revision: 1,
+    registry_revision: 2,
     generation: 2,
     phase: 'committed',
     session_validation_required: false,

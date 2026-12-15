@@ -86,6 +86,13 @@ class PublishTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.asset = self.root / "hongguo-1.1.0-setup.exe"
         self.asset.write_bytes(b"synthetic-installer")
+        self.source_copies = {}
+        for packaged_name, source_path in P.LICENSE_RESOURCES.items():
+            target = self.root / source_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = (ROOT / source_path).read_bytes()
+            target.write_bytes(data)
+            self.source_copies[packaged_name] = data
 
     def tearDown(self):
         self.directory.cleanup()
@@ -117,7 +124,14 @@ class PublishTests(unittest.TestCase):
         old.write_bytes(b"old build")
         return old
 
-    def archive_fixture(self, identity=b'{"registered":false}', missing=()):
+    def archive_fixture(self, identity=b'{"registered":false}', missing=(), empty=(), overrides=None):
+        payloads = {P.BUNDLED_DEVICE: identity}
+        payloads.update({name: b"x" for name in P.REQUIRED_RESOURCES})
+        payloads.update(self.source_copies)
+        payloads.update(overrides or {})
+        for name in empty:
+            payloads[name] = b""
+
         def archive(operation, kind, path, *members, stdout=None):
             if kind == "nsis":
                 self.assertEqual(path, self.asset)
@@ -128,17 +142,17 @@ class PublishTests(unittest.TestCase):
             self.assertEqual(kind, "7z")
             self.assertEqual(path.read_bytes(), b"inner")
             if operation == "x":
-                self.assertEqual(members, (P.BUNDLED_DEVICE,))
-                return identity
+                self.assertEqual(len(members), 1)
+                return payloads[members[0]]
             return b"".join(
-                ("Path = %s\r\nSize = %d\r\n\r\n" % (name, len(identity) if name == P.BUNDLED_DEVICE else 1)).encode()
+                ("Path = %s\r\nSize = %d\r\n\r\n" % (name, len(payloads[name]))).encode()
                 for name in members if name not in missing)
         return patch.object(P, "_archive", side_effect=archive)
 
     def test_installer_gate_reads_nested_payload_and_cleans_staging(self):
         with patch.object(P, "ROOT", self.root), self.archive_fixture() as archive:
             P.verify_installer(self.asset)
-            self.assertEqual(archive.call_count, 4)
+            self.assertEqual(archive.call_count, 4 + len(P.LICENSE_RESOURCES))
             self.assertFalse(any((self.root / "_work").iterdir()))
 
     def test_gate_refuses_shared_or_invalid_bundled_identity_before_credentials(self):
@@ -447,11 +461,29 @@ class PublishTests(unittest.TestCase):
                  r"resources\runtime\capture\domestic\libmetasec_ml.so",
                  r"resources\runtime\capture\domestic\libc++_shared.so",
                  r"resources\runtime\capture\domestic\sdk-metadata.bin",
-                 r"resources\runtime\licenses\registration-encoder.json")
+                 r"resources\runtime\licenses\registration-encoder.json",
+                 r"resources\THIRD_PARTY_NOTICES.md",
+                 r"resources\LICENSES\GPL-3.0-only.txt")
         for name in names:
             with self.subTest(resource=name), patch.object(P, "ROOT", self.root), \
                  self.archive_fixture(missing=(name,)), self.assertRaisesRegex(RuntimeError, "必需运行时"):
                 P.verify_installer(self.asset)
+
+    def test_packaged_licenses_must_be_nonempty_and_match_repository_bytes(self):
+        for name in P.LICENSE_RESOURCES:
+            for fixture, pattern in (({"missing": (name,)}, "必需运行时"),
+                                     ({"empty": (name,)}, "必需运行时"),
+                                     ({"overrides": {name: b"X" * len(self.source_copies[name])}}, "不一致")):
+                with self.subTest(resource=name, fixture=fixture), \
+                     patch.object(P, "ROOT", self.root), self.archive_fixture(**fixture), \
+                     self.assertRaisesRegex(RuntimeError, pattern):
+                    P.verify_installer(self.asset)
+
+    def test_electron_builder_ships_notice_and_licenses_outside_asar(self):
+        config = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+        entries = {(item["from"], item["to"]) for item in config["build"]["extraResources"]}
+        self.assertIn(("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"), entries)
+        self.assertIn(("LICENSES", "LICENSES"), entries)
 
     def test_public_version_is_never_modified(self):
         github = GitHub(self.release(draft=False, assets=[self.remote_asset(False)]))

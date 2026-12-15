@@ -201,6 +201,12 @@ class DeviceIdentityTests(unittest.TestCase):
                 try:
                     self.assertIs(app.device_identity_worker, worker.return_value)
                     worker.assert_called_once()
+                    self.assertIs(app.sdk.identity_loader.__self__, app.device_identity_store)
+                    self.assertEqual(app.sdk.identity_loader.__name__, "active_identity")
+                    self.assertIs(app.sdk.committed_identity_loader.__self__, app.device_identity_store)
+                    self.assertEqual(app.sdk.committed_identity_loader.__name__, "committed_identity")
+                    self.assertIs(app.account.identity_loader.__self__, app.device_identity_store)
+                    self.assertEqual(app.account.identity_loader.__name__, "active_identity")
                     yield app
                 finally:
                     app.close()
@@ -297,12 +303,18 @@ class DeviceIdentityTests(unittest.TestCase):
         active = store.active_identity()
         self.assertTrue(active["device_id"] == previous["device_id"])
         self.assertTrue(active["protocol_profile"] == old_profile)
+        with self.assertRaises(IdentityError) as pending:
+            store.committed_identity()
+        self.assertEqual(pending.exception.code, "IDENTITY_NOT_COMMITTED")
         with self.assertRaises(IdentityError):
             store.ensure_identity(self.register, lambda candidate: False, require_session_validation=True)
         self.assertTrue(store.active_identity()["device_id"] == previous["device_id"])
         self.assertTrue(store.active_identity()["protocol_profile"] == old_profile)
+        with self.assertRaises(IdentityError):
+            store.committed_identity()
         committed = store.ensure_identity(self.register, lambda candidate: True, require_session_validation=True)
         self.assertTrue(committed["protocol_profile"] == new_profile)
+        self.assertEqual(store.committed_identity(), committed)
         restarted = DeviceIdentityStore(directory, profile={"version_code": "99999"}).load_identity()
         self.assertTrue(restarted["protocol_profile"] == new_profile)
         self.assertTrue(restarted["device_id"] == committed["device_id"])

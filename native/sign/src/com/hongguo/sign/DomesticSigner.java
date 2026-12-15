@@ -19,6 +19,7 @@ import com.github.unidbg.virtualmodule.android.AndroidModule;
 import com.github.unidbg.virtualmodule.android.JniGraphics;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
@@ -275,6 +276,9 @@ public class DomesticSigner extends AbstractJni implements IOResolver<AndroidFil
         final java.io.PrintStream lifecycle=System.out;
         java.io.PrintStream quiet=new java.io.PrintStream(new java.io.OutputStream(){public void write(int value){}});
         System.setOut(quiet);System.setErr(quiet);
+        LoopbackHttpSupport.configureTimeouts();
+        final LoopbackHttpSupport.Guard requestGuard =
+                LoopbackHttpSupport.newGuard(LoopbackHttpSupport.readStartupToken(System.in));
         final File directory=new File(args[0]);
         System.setProperty("hongguo.sign.data",args[1]);
         final java.util.concurrent.BlockingQueue<Object[]> queue=new java.util.concurrent.ArrayBlockingQueue<>(128);
@@ -319,35 +323,76 @@ public class DomesticSigner extends AbstractJni implements IOResolver<AndroidFil
         },"hongguo-sdk");
         worker.setDaemon(true);worker.start();ready.get(40,java.util.concurrent.TimeUnit.SECONDS);
         com.sun.net.httpserver.HttpServer server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
-        server.createContext("/sign",exchange->{
-            byte[] response=null;int status=200;HeaderContract.SigningRequest request=null;
-            java.util.concurrent.CompletableFuture<java.util.Map<String,String>> future=null;
-            try {
-                if(!"POST".equals(exchange.getRequestMethod()))throw new IllegalArgumentException();
-                byte[] privateRaw=readAll(exchange.getRequestBody(),HeaderContract.MAX_REQUEST_BYTES);
-                try {request=HeaderContract.parseRequest(privateRaw);}
-                finally {java.util.Arrays.fill(privateRaw,(byte)0);}
-                future=new java.util.concurrent.CompletableFuture<>();
-                if(!queue.offer(new Object[]{request,future}))throw new IllegalStateException();
-                request=null;
-                java.util.Map<String,String> output=future.get(35,java.util.concurrent.TimeUnit.SECONDS);
-                try {response=com.alibaba.fastjson.JSON.toJSONBytes(output);}finally{output.clear();}
-            } catch(Throwable ignored) {
-                if(future!=null && !future.cancel(false) && !future.isCompletedExceptionally()) {
-                    java.util.Map<String,String> abandoned=future.getNow(null);
-                    if(abandoned!=null)abandoned.clear();
-                }
-                status=503;response="{\"error\":\"Signing failed\"}".getBytes(StandardCharsets.UTF_8);
-            }
-            finally {if(request!=null)request.close();}
-            try {
-                exchange.getResponseHeaders().add("Content-Type","application/json");
-                exchange.sendResponseHeaders(status,response.length);exchange.getResponseBody().write(response);
-            } finally {if(response!=null)java.util.Arrays.fill(response,(byte)0);exchange.close();}
-        });
-        server.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(8));server.start();
+        V5SigningEndpoint.configure(new PortableV5Backend(),requestGuard);
+        final java.util.concurrent.ExecutorService transport=LoopbackHttpSupport.newTransportExecutor();
+        final java.util.concurrent.ExecutorService v5Workers=LoopbackHttpSupport.newSigningExecutor("v5");
+        final java.util.concurrent.ExecutorService legacyWorkers=LoopbackHttpSupport.newSigningExecutor("sign");
+        // Register the longer /sign-v5 context explicitly; HttpServer selects the
+        // longest prefix, and each handler also verifies its exact request path.
+        server.createContext("/sign-v5",LoopbackHttpSupport.isolate(V5SigningEndpoint::handle,v5Workers));
+        server.createContext("/sign",LoopbackHttpSupport.isolate(
+                exchange->handleLegacySign(exchange,requestGuard,queue),legacyWorkers));
+        server.setExecutor(transport);server.start();
         lifecycle.println("SIGNER_READY 127.0.0.1:"+server.getAddress().getPort());
         Thread.currentThread().join();
+    }
+
+    static void handleLegacySign(com.sun.net.httpserver.HttpExchange exchange,
+                                 LoopbackHttpSupport.Guard requestGuard,
+                                 java.util.concurrent.BlockingQueue<Object[]> queue) {
+        byte[] privateRaw=null;
+        byte[] response=null;
+        boolean ownedResponse=false;
+        HeaderContract.SigningRequest request=null;
+        java.util.concurrent.CompletableFuture<java.util.Map<String,String>> future=null;
+        int status;
+        try {
+            try {
+                int route;
+                if(!"/sign".equals(exchange.getRequestURI().getPath())
+                        ||exchange.getRequestURI().getRawQuery()!=null)route=404;
+                else if(!"POST".equals(exchange.getRequestMethod()))route=405;
+                else route=LoopbackHttpSupport.validateHeaders(exchange,requestGuard);
+                if(route!=0) {
+                    status=route;
+                    response=LoopbackHttpSupport.fixedResponse(route);
+                } else {
+                    LoopbackHttpSupport.verifyDeclaredLength(
+                            exchange,HeaderContract.MAX_REQUEST_BYTES);
+                    privateRaw=LoopbackHttpSupport.readLimited(
+                            exchange.getRequestBody(),HeaderContract.MAX_REQUEST_BYTES);
+                    try {request=HeaderContract.parseRequest(privateRaw);}
+                    finally {java.util.Arrays.fill(privateRaw,(byte)0);privateRaw=null;}
+                    future=new java.util.concurrent.CompletableFuture<>();
+                    if(!queue.offer(new Object[]{request,future}))throw new IllegalStateException();
+                    request=null;
+                    java.util.Map<String,String> output=future.get(
+                            35,java.util.concurrent.TimeUnit.SECONDS);
+                    try {response=com.alibaba.fastjson.JSON.toJSONBytes(output);ownedResponse=true;}
+                    finally {output.clear();}
+                    status=200;
+                }
+            } catch(IllegalArgumentException|IOException ignored) {
+                status=400;
+                response=LoopbackHttpSupport.fixedResponse(status);
+            } catch(IllegalStateException|InterruptedException
+                    |java.util.concurrent.TimeoutException
+                    |java.util.concurrent.ExecutionException ignored) {
+                if(ignored instanceof InterruptedException)Thread.currentThread().interrupt();
+                status=503;
+                response=LoopbackHttpSupport.fixedResponse(status);
+            }
+            LoopbackHttpSupport.writeResponse(exchange,status,response,ownedResponse);
+        } finally {
+            if(future!=null) {
+                future.cancel(false);
+                java.util.Map<String,String> abandoned=future.getNow(null);
+                if(abandoned!=null)abandoned.clear();
+            }
+            if(request!=null)request.close();
+            if(privateRaw!=null)java.util.Arrays.fill(privateRaw,(byte)0);
+            exchange.close();
+        }
     }
     public void close() throws java.io.IOException {
         managerId=0L;httpManagerId=0L;httpManagerCallbackSeen=false;httpCallbacks.reset();

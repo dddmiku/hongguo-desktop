@@ -22,6 +22,7 @@ public final class HeaderContract {
     public static final int MAX_BODY_BYTES = 65536;
     public static final int MAX_HEADER_COUNT = 128;
     public static final int MAX_HEADER_BYTES = 65536;
+    public static final int MAX_URL_CHARS = 8192;
     private static final int MAX_NAME_CHARS = 256;
     private static final int MAX_VALUE_CHARS = 8192;
     private static final String INVALID_HEADER = "Invalid header contract";
@@ -146,14 +147,86 @@ public final class HeaderContract {
     }
 
     private static void validateUrl(String url) {
-        if (url == null || url.length() == 0 || url.length() > 8192 || !validValue(url)) throw requestError();
+        if (url == null || url.length() == 0 || url.length() > MAX_URL_CHARS || !validValue(url))
+            throw requestError();
         try {
             URI uri = new URI(url);
-            if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null)
+            int port = uri.getPort();
+            if (!"https".equals(uri.getScheme()) || !isTrustedHost(uri.getHost())
+                    || uri.getRawUserInfo() != null || uri.getRawFragment() != null
+                    || (port != -1 && port != 443))
                 throw requestError();
+            String rawPath = uri.getRawPath();
+            if (rawPath != null && !rawPath.isEmpty()
+                    && !canonicalPath(rawPath, uri.getPath())) throw requestError();
         } catch (java.net.URISyntaxException ignored) {
             throw requestError();
         }
+    }
+
+    static boolean isTrustedHost(String host) {
+        if (host == null || host.length() == 0 || host.length() > 253) return false;
+        String canonical = host.toLowerCase(Locale.ROOT);
+        for (String label : canonical.split("\\.", -1)) {
+            if (label.length() == 0 || label.length() > 63
+                    || label.charAt(0) == '-' || label.charAt(label.length() - 1) == '-') {
+                return false;
+            }
+            for (int index = 0; index < label.length(); index++) {
+                char character = label.charAt(index);
+                if (!((character >= 'a' && character <= 'z')
+                        || (character >= '0' && character <= '9') || character == '-')) {
+                    return false;
+                }
+            }
+        }
+        return trustedDomain(canonical, "fqnovel.com") || trustedDomain(canonical, "snssdk.com");
+    }
+
+    private static boolean trustedDomain(String host, String domain) {
+        if (host.equals(domain)) return true;
+        String suffix = "." + domain;
+        if (!host.endsWith(suffix)) return false;
+        String prefix = host.substring(0, host.length() - suffix.length());
+        return prefix.length() > 0 && !prefix.startsWith(".") && !prefix.endsWith(".")
+                && !prefix.contains("..");
+    }
+
+    static boolean isTrustedPlaybackPath(String rawPath, String decodedPath) {
+        if (!canonicalPath(rawPath, decodedPath)) return false;
+        for (String prefix : new String[] {
+                "/novel/player/multi_video_model/",
+                "/novel/player/video_model/",
+                "/reading/bookapi/video_tab/"
+        }) {
+            if (rawPath.startsWith(prefix) && rawPath.length() > prefix.length()) return true;
+        }
+        return false;
+    }
+
+    private static boolean canonicalPath(String rawPath, String decodedPath) {
+        if (rawPath == null || decodedPath == null || rawPath.length() == 0
+                || rawPath.length() > MAX_URL_CHARS || !rawPath.startsWith("/")
+                || !rawPath.equals(decodedPath) || rawPath.indexOf('\\') >= 0
+                || rawPath.indexOf("//") >= 0) return false;
+        for (int index = 0; index < rawPath.length(); index++) {
+            char character = rawPath.charAt(index);
+            if (character <= 0x20 || character == 0x7f) return false;
+        }
+        for (String segment : rawPath.split("/", -1)) {
+            if (".".equals(segment) || "..".equals(segment)) return false;
+        }
+        return true;
+    }
+
+    static boolean validDeviceId(String value) {
+        if (value == null || value.length() < 10 || value.length() > 24
+                || value.charAt(0) < '1' || value.charAt(0) > '9') return false;
+        for (int index = 1; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (character < '0' || character > '9') return false;
+        }
+        return true;
     }
 
     private static IllegalArgumentException headerError() { return new IllegalArgumentException(INVALID_HEADER); }
@@ -169,6 +242,13 @@ public final class HeaderContract {
         public synchronized int pairCount() {
             if (pairs == null) throw headerError();
             return pairs.length / 2;
+        }
+        private synchronized boolean onlyV5Headers() {
+            if (pairs == null) throw headerError();
+            for (int i = 0; i < pairs.length; i += 2) {
+                if (!"x-ss-stub".equalsIgnoreCase(pairs[i])) return false;
+            }
+            return true;
         }
         private synchronized ComparisonInputs comparisonInputs() {
             if(pairs==null)throw headerError();
@@ -204,6 +284,14 @@ public final class HeaderContract {
         public synchronized ComparisonInputs comparisonInputs() {
             if(headers==null)throw requestError();
             return headers.comparisonInputs();
+        }
+        synchronized boolean v5HeadersOnly() {
+            if (headers == null) throw requestError();
+            return headers.onlyV5Headers();
+        }
+        synchronized byte[] bodyForV5() {
+            if (headers == null) throw requestError();
+            return body == null ? null : body.clone();
         }
         public synchronized void close() {
             if (body != null) Arrays.fill(body, (byte) 0);
@@ -263,7 +351,7 @@ public final class HeaderContract {
                         String key = string(32);
                         if (!fields.add(key) || fields.size() > 3) throw requestError();
                         take(':');
-                        if ("url".equals(key)) url = string(8192);
+                        if ("url".equals(key)) url = string(MAX_URL_CHARS);
                         else if ("headers".equals(key)) headers = headers();
                         else if ("body_base64".equals(key)) bodyBase64 = string(87384);
                         else throw requestError();

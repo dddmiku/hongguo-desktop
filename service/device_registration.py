@@ -13,7 +13,7 @@ import ssl
 import subprocess
 import threading
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 import urllib.error
 import urllib.request
 import os
@@ -239,8 +239,19 @@ class DeviceRegistrar:
 class CandidateTransport:
     """Read-only probes signed under an explicit immutable candidate snapshot."""
     ALLOWED = frozenset(('/reading/bookapi/bookmall/tab/v', '/novel/player/multi_video_detail/v1/',
+        '/novel/player/multi_video_model/v1/',
         '/reading/bookapi/video_tab/video_model/v1/', '/reading/user/info/v',
         '/reading/bookapi/read_history/list/v', '/reading/bookapi/bookshelf/video/list/v'))
+
+    @staticmethod
+    def _playback_model_path(path):
+        return path.startswith(('/novel/player/video_model/', '/novel/player/multi_video_model/',
+                                '/reading/bookapi/video_tab/'))
+
+    @staticmethod
+    def _canonical_query(values):
+        encoder = lambda value: quote(str(value), safe='*~')
+        return '&'.join(f'{encoder(key)}={encoder(value)}' for key, value in values.items())
 
     def __init__(self, sdk, candidate):
         self.sdk, self.candidate = sdk, dict(candidate)
@@ -254,10 +265,14 @@ class CandidateTransport:
         if query and any(key in protected for key in query):
             raise IdentityError('SESSION_VALIDATION_FAILED')
         omitted = {'package', 'user-agent', 'sdk_version', 'sdk_version_code', 'sdk_target_version', 'sdk_flavor', 'git_hash'}
+        use_v5 = self._playback_model_path(path)
         values = {**self.sdk.CFG['base_query'], **{key: value for key, value in profile.items() if key not in omitted},
-                  **{key: self.candidate[key] for key in ('device_id', 'iid', 'cdid')}, **(query or {}),
-                  '_rticket': str(int(time.time() * 1000))}
-        url = 'https://' + self.sdk.HOST + path + '?' + urlencode(values)
+                  **{key: self.candidate[key] for key in ('device_id', 'iid', 'cdid')}, **(query or {})}
+        if use_v5:
+            url = 'https://' + self.sdk.HOST + path + '?' + self._canonical_query(values)
+        else:
+            values['_rticket'] = str(int(time.time() * 1000))
+            url = 'https://' + self.sdk.HOST + path + '?' + urlencode(values)
         headers = dict(self.sdk.CFG.get('session_headers') or {})
         # Never inherit the active account from global request state.
         for key in tuple(headers):
@@ -271,11 +286,25 @@ class CandidateTransport:
                     headers[target] = session[source]
         payload = None
         if body is not None:
-            payload = gzip.compress(json.dumps(body, separators=(',', ':'), ensure_ascii=False).encode(), mtime=0)
-            headers.update({'content-type': 'application/json; charset=utf-8', 'content-encoding': 'gzip',
-                            'x-ss-stub': hashlib.md5(payload).hexdigest().upper()})
+            encoded = json.dumps(body, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+            if use_v5:
+                # Verified raw JSON playback contract: no gzip and one shared byte buffer.
+                payload = encoded
+                headers['x-ss-stub'] = hashlib.md5(payload).hexdigest().upper()
+            else:
+                payload = gzip.compress(encoded, mtime=0)
+                headers.update({'content-type': 'application/json; charset=utf-8', 'content-encoding': 'gzip',
+                                'x-ss-stub': hashlib.md5(payload).hexdigest().upper()})
         try:
-            headers.update(self.sdk.sign(url, headers, payload))
+            if use_v5:
+                apply_headers = getattr(self.sdk, '_apply_playback_request_headers', None)
+                if callable(apply_headers):
+                    apply_headers(headers, path)
+                proof = self.sdk.sign_v5(url, headers, payload)
+                url = proof['url']
+                headers.update(proof['headers'])
+            else:
+                headers.update(self.sdk.sign(url, headers, payload))
             headers.pop('accept-encoding', None)
             response = self.sdk.http_request(method, url, data=payload, headers=headers,
                                              timeout=(5, 15), allow_redirects=False)
@@ -310,6 +339,54 @@ def _first_series(value, depth=0):
             if found:
                 return found
     return None
+
+
+def _normalize_candidate_model(raw):
+    for _ in range(4):
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError):
+                return None
+        if not isinstance(raw, dict):
+            return None
+        if 'video_model' in raw:
+            raw = raw['video_model']
+            continue
+        return raw if isinstance(raw.get('video_list'), list) else None
+    return None
+
+
+def _candidate_video_model(response, wanted):
+    """Find only the requested episode's model in verified nested response shapes."""
+    wanted = str(wanted)
+
+    def find(node, depth=0):
+        if depth > 6:
+            return None
+        if isinstance(node, dict):
+            declared = node.get('video_id') or node.get('vid')
+            if declared not in (None, '') and str(declared) == wanted:
+                model = _normalize_candidate_model(node)
+                if model is not None:
+                    return model
+            for key, value in node.items():
+                if str(key) == wanted:
+                    model = _normalize_candidate_model(value)
+                    if model is not None:
+                        return model
+            for value in node.values():
+                model = find(value, depth + 1)
+                if model is not None:
+                    return model
+        elif isinstance(node, list):
+            for value in node[:20]:
+                model = find(value, depth + 1)
+                if model is not None:
+                    return model
+        return None
+
+    return find(response)
 
 
 class CandidateValidator:
@@ -352,14 +429,50 @@ class CandidateValidator:
             vid = str(episode.get('vid') or '')
             if not vid.isdigit() or not 8 <= len(vid) <= 24 or self.stop.is_set():
                 return False
-            result = read('GET', '/reading/bookapi/video_tab/video_model/v1/',
-                          query={'video_id': vid, 'need_all_video_definition': '1'})
-            model = (result.get('data') or {}).get('video_model')
-            if isinstance(model, str):
-                model = json.loads(model)
-            # A reading item ID and TTVideoEngine's embedded vid are different namespaces.
-            tracks = self.sdk.video_model_tracks(model)
-            if not tracks or not any(track.get('main_url') for track in tracks):
+            content_type = 1004
+            mapper = getattr(self.sdk, '_content_type_for', None)
+            if callable(mapper):
+                try:
+                    content_type = mapper(video.get('content_type') or video.get('genre'), vid)
+                except Exception:
+                    content_type = 1004
+            model_body = {
+                'biz_param': {
+                    'detail_page_version': 0, 'device_level': 3, 'disable_digg_stat': False,
+                    'need_all_video_definition': True, 'need_mp4_align': False,
+                    'use_os_player': False, 'use_server_dns': False, 'video_platform': 1024,
+                },
+                'mixed_video_id_map': {str(content_type): [vid]},
+            }
+            model = None
+            try:
+                result = read('POST', '/novel/player/multi_video_model/v1/', body=model_body)
+                model = _candidate_video_model(result, vid)
+            except Exception:
+                model = None
+            tracks = self._candidate_tracks(model)
+            if not tracks:
+                # The current player POST is authoritative. The older video_tab
+                # GET is optional recovery only and must never be required when
+                # the verified POST succeeds.
+                try:
+                    result = read('GET', '/reading/bookapi/video_tab/video_model/v1/',
+                                  query={'video_id': vid, 'need_all_video_definition': '1'})
+                    data = result.get('data') if isinstance(result, dict) else None
+                    declared = None
+                    if isinstance(data, dict):
+                        declared = data.get('video_id') or data.get('vid')
+                    if isinstance(result, dict):
+                        declared = declared or result.get('video_id') or result.get('vid')
+                    if declared in (None, '') or str(declared) == vid:
+                        fallback = data.get('video_model') if isinstance(data, dict) else None
+                        fallback = _normalize_candidate_model(fallback)
+                        if fallback is not None:
+                            model = fallback
+                            tracks = self._candidate_tracks(model)
+                except Exception:
+                    tracks = []
+            if not tracks:
                 return False
             if session.get('cookie') or session.get('token'):
                 if self.stop.is_set():
@@ -386,6 +499,19 @@ class CandidateValidator:
             return False
         finally:
             session.clear()
+
+    def _candidate_tracks(self, model):
+        if model is None:
+            return []
+        extractor = getattr(self.sdk, 'video_model_tracks', None)
+        if not callable(extractor):
+            return []
+        tracks = extractor(model)
+        if not isinstance(tracks, list):
+            return []
+        return [track for track in tracks
+                if isinstance(track, dict) and isinstance(track.get('main_url'), str)
+                and track.get('main_url').startswith(('https://', 'http://'))]
 
     @contextmanager
     def commit_guard(self):

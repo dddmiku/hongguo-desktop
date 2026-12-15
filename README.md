@@ -26,7 +26,9 @@ Windows PC 的源码、下载、更新和反馈在本仓库独立维护。Androi
 
 在 [GitHub Releases](https://github.com/dddmiku/hongguo-desktop/releases) 下载最新 `hongguo-*-setup.exe`，按向导安装。正式安装包内置 Python、Java 和 FFmpeg。
 
-**设备初始化与平稳更新**
+**当前版本与平稳更新**
+
+1.5.28 接入当前可用播放接口与便携 V5 播放签名：批量多模型、player bucket、单视频模型和 `video_tab` 兼容路径只接受当前请求的精确视频 ID；本机设备身份按安装执行一次性 revision 1→2 迁移，提交前保留旧身份，提交后覆盖及跨版本更新复用同一记录，账号、历史、收藏、设置和设备数据保持不变。本版同时包含内容偏好、内容/签名服务异常恢复、同集任务重试和下一集瞬态失败恢复。接入便携 V5 播放签名组件；该组件包含按 GPL-3.0-only 处理的 THL portable 参考实现衍生代码，来源、对应源码和完整许可文本见 `THIRD_PARTY_NOTICES.md` 与 `LICENSES/GPL-3.0-only.txt`。
 
 1.5.27 在 PC 设置中新增「网络连接」，可选择「直连」或「跟随系统代理」，默认直连。代理订阅影响搜索、片单或播放时保持直连即可；切换会立即生效并重建本地播放服务，账号、历史、收藏、设置和设备记录保持不变。首次启动设备初始化期间，内容请求会等待初始化完成后继续，避免探索片库首次进入报错。本版只改 PC 客户端，TV 未改动。
 
@@ -113,6 +115,8 @@ python -m unittest discover -s service/tests -v
 
 开发验收还需在实际 Electron 客户端上检查片单、播放、切集、主题和本地库。短信登录和安全验证需要使用实际账号单独验收。界面预览见 [截图目录](docs/screenshots/)。
 
+1.5.28 的自动测试规模、已确认实现事实及仍待主控最终填写/执行的源文件扫描、安装包、覆盖安装与真实播放验收见 [验收记录](docs/verification.md)；未运行项不记为已验证。
+
 GitHub Actions 在 Windows 上运行类型检查、前端/主进程测试和 Python 服务测试。手动触发工作流并勾选安装包构建后，下载运行时、构建 NSIS 安装包并作为 Actions artifact 保存；工作流不会自动公开发布 Release。
 
 ## 版本迭代
@@ -139,4 +143,8 @@ tools/               构建与运行时准备工具
 docs/                架构、迁移及真实客户端截图
 ```
 
-内容适配层复用了现有协议 SDK 和签名依赖；界面、Electron 外壳、服务网关、媒体任务和本地存储均在新仓库中维护。第三方依赖包括 Python、JRE、FFmpeg、PyAV 与签名组件，其许可证随运行时保留；这些依赖不是本项目原创代码。更详细的边界见 [架构说明](docs/architecture.md)。
+内容适配层复用了现有协议 SDK 和签名依赖；界面、Electron 外壳、服务网关、媒体任务和本地存储均在新仓库中维护。第三方依赖包括 Python、JRE、FFmpeg、PyAV 与签名组件，其许可证随运行时保留；这些依赖不是本项目原创代码。接入便携 V5 播放签名组件；该组件包含按 GPL-3.0-only 处理的 THL portable 参考实现衍生代码，来源、对应源码与完整许可文本见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [LICENSES/GPL-3.0-only.txt](LICENSES/GPL-3.0-only.txt)。
+
+兼容性验证参考了第三方客户端 `yangbin1322/hongguo-player` 的公开行为；该仓库未声明 LICENSE，且只发布安装包、不含源代码。本项目未复制、修改或随包分发其代码、二进制、图标或其它资源。行为对照文件：`hongguo-v1.2.37-windows-amd64.exe`（Windows x64，33,005,056 字节，SHA-256 `1b139ffd28b34c71574721db0539a71e956bc9867f71faa00ac8b323fecc0297`），仅用于公开行为与协议兼容性验证，不随本项目分发。
+
+更详细的边界见 [架构说明](docs/architecture.md)。

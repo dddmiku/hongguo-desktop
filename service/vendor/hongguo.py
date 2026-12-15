@@ -1,6 +1,7 @@
 # Adapted protocol leaf SDK; provenance: service/vendor/README.md.
 """Content protocol leaf SDK for the managed desktop gateway. Signing is supplied only by its owned loopback signer; no emulator or captured user session fallback."""
 import sys, os, json, time, hashlib, re, subprocess, threading, gzip, base64
+from urllib.parse import unquote, urlsplit
 import urllib3
 import requests
 from network import create_session
@@ -51,8 +52,10 @@ HOST = CFG['api_host']
 _pool = None
 session_loader = None
 identity_loader = None
+committed_identity_loader = None
 IMAGE_SHRINK = 'W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1h\nZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d\n'
 SIGN_SERVERS = [s.strip() for s in (os.environ.get('SIGN_SERVER') or '').split(',') if s.strip()]
+SIGN_TOKEN = ''
 SIGN_LIST = (os.environ.get('HG_SIGN_LIST') or '').strip().lower() in ('1', 'true', 'yes', 'on')
 _sign_rr = [0]
 _sign_rr_lock = threading.Lock()
@@ -71,9 +74,67 @@ def _sign_session():
         _tls.sign = s
     return s
 
+def _sign_auth_headers():
+    token = globals().get('SIGN_TOKEN', '')
+    if not token:
+        return {}
+    if not isinstance(token, str) or re.fullmatch(r'[0-9a-f]{64}', token) is None:
+        raise RuntimeError('Owned signing service is not configured')
+    return {'Authorization': 'Bearer ' + token}
+
+def _trusted_api_host(host):
+    if (not isinstance(host, str) or not host or len(host) > 253
+            or host.startswith('.') or host.endswith('.') or '..' in host):
+        return False
+    host = host.lower()
+    for label in host.split('.'):
+        if (not label or len(label) > 63 or label.startswith('-') or label.endswith('-')
+                or re.fullmatch(r'[a-z0-9-]+', label) is None):
+            return False
+    for domain in ('fqnovel.com', 'snssdk.com'):
+        if host == domain or (host.endswith('.' + domain) and len(host) > len(domain) + 1):
+            return True
+    return False
+
+def _canonical_api_path(path):
+    if (not isinstance(path, str) or not path.startswith('/') or '//' in path
+            or '\\' in path or '%' in path):
+        return False
+    if any(ord(ch) <= 32 or ord(ch) > 126 for ch in path):
+        return False
+    return all(segment not in ('.', '..') for segment in path.split('/'))
+
+def _valid_signing_url(url):
+    if not isinstance(url, str) or not url.startswith('https://') or not 1 <= len(url) <= 8192:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (parsed.scheme != 'https' or not _trusted_api_host(parsed.hostname)
+            or parsed.username is not None or parsed.password is not None
+            or parsed.fragment or '#' in url or port not in (None, 443)
+            or not _canonical_api_path(parsed.path)):
+        return False
+    return url.count('?') <= 1
+
+def _trusted_v5_path(path):
+    if not _canonical_api_path(path):
+        return False
+    return any(path.startswith(prefix) and len(path) > len(prefix)
+               for prefix in ('/novel/player/multi_video_model/',
+                              '/novel/player/video_model/',
+                              '/reading/bookapi/video_tab/'))
+
 def sign(url, headers, body=None):
     if not SIGN_SERVERS:
         raise RuntimeError('Owned signing service is not configured')
+    if not _valid_signing_url(url):
+        raise RuntimeError('Invalid signing request')
+    auth_headers = _sign_auth_headers()
     session = _sign_session()
     payload = {'url': url, 'headers': headers}
     if body is not None:
@@ -81,7 +142,8 @@ def sign(url, headers, body=None):
     for _ in range(len(SIGN_SERVERS)):
         base = _next_sign_server()
         try:
-            response = session.post(base.rstrip('/') + '/sign', json=payload, timeout=40)
+            response = session.post(base.rstrip('/') + '/sign', json=payload,
+                                    headers=auth_headers, timeout=40)
             response.raise_for_status()
             result = response.json()
             if isinstance(result, dict) and 'error' not in result and {'x-argus', 'x-gorgon', 'x-khronos'} <= {str(key).lower() for key in result}:
@@ -89,6 +151,170 @@ def sign(url, headers, body=None):
         except Exception:
             continue
     raise RuntimeError('Owned signing service is unavailable')
+
+_V5_SECURITY_HEADERS = frozenset(('x-argus', 'x-gorgon', 'x-helios', 'x-khronos', 'x-ladon', 'x-medusa'))
+
+class V5SigningError(RuntimeError):
+    """Playback signing failed; callers must not fall back to the retired signer."""
+
+def _v5_query_pairs(raw_query):
+    if not raw_query:
+        return []
+    pairs = []
+    seen = set()
+    for component in raw_query.split('&'):
+        name, separator, value = component.partition('=')
+        if not name or not separator or '?' in component:
+            return None
+        try:
+            decoded_name = unquote(name, encoding='utf-8', errors='strict')
+            decoded_value = unquote(value, encoding='utf-8', errors='strict')
+        except UnicodeError:
+            return None
+        if (decoded_name in seen or decoded_name in ('ts', '_rticket')
+                or any(ord(char) < 32 or ord(char) == 127 for char in decoded_name + decoded_value)):
+            return None
+        if _v5_encode_component(decoded_name) != name or _v5_encode_component(decoded_value) != value:
+            return None
+        seen.add(decoded_name)
+        pairs.append((decoded_name, decoded_value))
+    return pairs
+
+def _v5_encode_component(value):
+    raw = value.encode('utf-8')
+    return ''.join(
+        chr(byte) if (48 <= byte <= 57 or 65 <= byte <= 90 or 97 <= byte <= 122
+                      or byte in (45, 46, 95, 126, 42)) else f'%{byte:02X}'
+        for byte in raw)
+
+def _v5_valid_base_url(url):
+    if not _valid_signing_url(url) or url.count('?') != 1:
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if not _trusted_v5_path(parsed.path):
+        return False
+    pairs = _v5_query_pairs(parsed.query)
+    if not pairs:
+        return False
+    device_ids = [value for name, value in pairs if name == 'device_id']
+    return len(device_ids) == 1 and re.fullmatch(r'[1-9][0-9]{9,23}', device_ids[0]) is not None
+
+def _v5_request_headers(headers):
+    if not isinstance(headers, dict):
+        return None
+    stub = headers.get('x-ss-stub')
+    if stub is not None and (not isinstance(stub, str) or re.fullmatch(r'[0-9A-Fa-f]{32}', stub) is None):
+        return None
+    # Cookies, tokens and account headers are never forwarded to the signer.
+    return {'x-ss-stub': stub} if stub is not None else {}
+
+def _v5_validated_response(result, base_url, body):
+    def invalid():
+        raise V5SigningError('Owned V5 signing service returned an invalid response')
+    if not isinstance(result, dict) or set(result) != {'url', 'headers'}:
+        invalid()
+    final_url, signed = result.get('url'), result.get('headers')
+    if not isinstance(final_url, str) or not isinstance(signed, dict):
+        invalid()
+    try:
+        base, final = urlsplit(base_url), urlsplit(final_url)
+        base_port, final_port = base.port, final.port
+    except ValueError:
+        invalid()
+    if (final.scheme != 'https' or final.username is not None or final.password is not None
+            or final.fragment or final.netloc != base.netloc or final.path != base.path
+            or final_port not in (None, 443) or base_port not in (None, 443)):
+        invalid()
+    if base.query:
+        if not final.query.startswith(base.query + '&'):
+            invalid()
+        tail = final.query[len(base.query) + 1:]
+    else:
+        tail = final.query
+    tuned = re.fullmatch(r'ts=([0-9]{1,12})&_rticket=([0-9]{1,16})', tail)
+    if tuned is None:
+        invalid()
+    timestamp, ticket = tuned.groups()
+    expected_names = set(_V5_SECURITY_HEADERS) | {'x-ss-req-ticket'}
+    if body is not None:
+        expected_names.add('x-ss-stub')
+    if set(signed) != expected_names:
+        invalid()
+    for value in signed.values():
+        if (not isinstance(value, str) or len(value) > 8192
+                or re.search(r'[\x00-\x1f\x7f]', value)):
+            invalid()
+    if signed['x-khronos'] != timestamp or signed['x-ss-req-ticket'] != ticket:
+        invalid()
+    if re.fullmatch(r'[0-9A-Fa-f]{52}', signed['x-gorgon']) is None:
+        invalid()
+    for name, byteorder in (('x-argus', 'little'), ('x-ladon', 'big')):
+        try:
+            raw = base64.b64decode(signed[name], validate=True)
+        except Exception:
+            invalid()
+        if len(raw) != 4 or int.from_bytes(raw, byteorder) != int(timestamp):
+            invalid()
+    for name, minimum in (('x-helios', 36), ('x-medusa', 100)):
+        try:
+            raw = base64.b64decode(signed[name], validate=True)
+        except Exception:
+            invalid()
+        if len(raw) < minimum:
+            invalid()
+    if body is not None:
+        if signed['x-ss-stub'] != hashlib.md5(body).hexdigest().upper():
+            invalid()
+    elif 'x-ss-stub' in signed:
+        invalid()
+    return final_url, dict(signed)
+
+def sign_v5(base_url, headers, body=None):
+    """Sign one playback request and return the tuned URL plus signer-owned headers."""
+    if not SIGN_SERVERS:
+        raise V5SigningError('Owned V5 signing service is not configured')
+    if not _v5_valid_base_url(base_url):
+        raise V5SigningError('Invalid V5 signing request')
+    request_headers = _v5_request_headers(headers)
+    if request_headers is None or (body is not None and not isinstance(body, (bytes, bytearray))):
+        raise V5SigningError('Invalid V5 signing request')
+    raw_body = None if body is None else bytes(body)
+    if raw_body is None:
+        if request_headers:
+            raise V5SigningError('Invalid V5 signing request')
+    elif (request_headers.get('x-ss-stub') != hashlib.md5(raw_body).hexdigest().upper()):
+        raise V5SigningError('Invalid V5 signing request')
+    payload = {'url': base_url, 'headers': request_headers}
+    if raw_body is not None:
+        payload['body_base64'] = base64.b64encode(raw_body).decode('ascii')
+    try:
+        auth_headers = _sign_auth_headers()
+    except RuntimeError:
+        raise V5SigningError('Owned V5 signing service is unavailable') from None
+    session = _sign_session()
+    invalid_response = False
+    for _ in range(len(SIGN_SERVERS)):
+        base = _next_sign_server()
+        try:
+            response = session.post(base.rstrip('/') + '/sign-v5', json=payload,
+                                    headers=auth_headers, timeout=15)
+            response.raise_for_status()
+            try:
+                final_url, signed = _v5_validated_response(response.json(), base_url, raw_body)
+            except V5SigningError:
+                invalid_response = True
+                continue
+            return {'url': final_url, 'headers': signed}
+        except V5SigningError:
+            raise
+        except Exception:
+            continue
+    if invalid_response:
+        raise V5SigningError('Owned V5 signing service returned an invalid response')
+    raise V5SigningError('Owned V5 signing service is unavailable')
 
 _HQ_DEVICE_TYPE = os.environ.get('HG_DEVICE_TYPE') or 'PGT-AN10'
 _HQ_USER_AGENT = os.environ.get('HG_USER_AGENT') or 'com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)'
@@ -187,7 +413,8 @@ def identity_query(snapshot):
     return query
 
 
-def build_url(path, extra=None, host=None, identity=None, now_ms=None):
+def build_url(path, extra=None, host=None, identity=None, now_ms=None, include_ticket=True,
+              canonical_query=False):
     if not callable(globals().get('identity_loader')):
         _hq_ensure_iid()
     q = dict(CFG['base_query'])
@@ -201,10 +428,14 @@ def build_url(path, extra=None, host=None, identity=None, now_ms=None):
         # Prefer the configured manifest code; fall back to the client version so
         # the parameter is still nonempty for older configs.
         q['manifest_version_code'] = str(q.get('manifest_version_code') or q.get('version_code') or '')
-    stamp = int(now_ms) if now_ms is not None else int(time.time() * 1000)
-    q['ts'] = str(stamp // 1000)
-    q['_rticket'] = str(stamp)
-    qs = '&'.join((f"{k}={requests.utils.quote(str(v), safe='')}" for k, v in q.items()))
+    if include_ticket:
+        stamp = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        q['ts'] = str(stamp // 1000)
+        q['_rticket'] = str(stamp)
+    # V5 playback uses encodeURIComponent plus !'() escaped, leaving '*' and
+    # '~' literal. Every other request keeps the existing encoder unchanged.
+    encoder = lambda value: requests.utils.quote(str(value), safe="*~" if canonical_query else "")
+    qs = '&'.join((f"{encoder(k)}={encoder(v)}" for k, v in q.items()))
     return f'https://{host or HOST}{path}?{qs}'
 
 def _is_playback_model_path(path):
@@ -213,6 +444,27 @@ def _is_playback_model_path(path):
         '/novel/player/multi_video_model/',
         '/reading/bookapi/video_tab/',
     ))
+
+def _requires_committed_identity(path):
+    return isinstance(path, str) and (
+        _is_playback_model_path(path) or path.startswith('/reading/bookapi/search/'))
+
+def _request_identity(path):
+    if _requires_committed_identity(path):
+        loader = globals().get('committed_identity_loader')
+        if not callable(loader):
+            error = RuntimeError('Committed device identity is unavailable')
+            error.code = 'IDENTITY_NOT_COMMITTED'
+            raise error
+        return loader()
+    return identity_snapshot()
+
+def _raise_if_identity_error(error):
+    if getattr(error, 'code', None) in {
+        'IDENTITY_NOT_COMMITTED', 'IDENTITY_CORRUPT', 'IDENTITY_STORAGE_UNAVAILABLE',
+        'IDENTITY_BUSY', 'IDENTITY_SCHEMA_UNSUPPORTED',
+    }:
+        raise error
 
 
 def _apply_playback_request_headers(headers, path, now_ms=None):
@@ -232,9 +484,11 @@ def _apply_playback_request_headers(headers, path, now_ms=None):
 
 
 def _api_once(method, path, body, extra_query, signed=True, host=None):
-    snapshot = identity_snapshot()
+    snapshot = _request_identity(path)
     now_ms = int(time.time() * 1000)
-    url = build_url(path, extra_query, host, identity=snapshot, now_ms=now_ms)
+    use_v5 = signed and _is_playback_model_path(path)
+    url = build_url(path, extra_query, host, identity=snapshot, now_ms=now_ms,
+                    include_ticket=not use_v5, canonical_query=use_v5)
     headers = dict(CFG['session_headers'])
     profile = (snapshot or {}).get('protocol_profile') or {}
     if profile.get('user-agent'):
@@ -261,7 +515,11 @@ def _api_once(method, path, body, extra_query, signed=True, host=None):
             headers['content-encoding'] = 'gzip'
         headers['x-ss-stub'] = hashlib.md5(data).hexdigest().upper()
     _apply_playback_request_headers(headers, path, now_ms)
-    if signed:
+    if use_v5:
+        proof = sign_v5(url, headers, data)
+        url = proof['url']
+        headers.update(proof['headers'])
+    elif signed:
         headers.update(sign(url, headers, data))
     SG.throttle.wait()
     r = http_request(method, url, data=data, headers=headers, timeout=30)
@@ -702,15 +960,19 @@ def get_video_urls(vids, force=False):
                 _hq_vm = (_hq_j.get('data') or {}).get('video_model')
                 if _hq_vm:
                     _hq_got[str(_hq_v)] = {'video_model': _hq_vm}
-            except Exception:
+            except Exception as error:
+                _raise_if_identity_error(error)
                 continue
         if not _hq_got:
             try:
                 j = api('POST', '/novel/player/multi_video_model/v1/', body=body)
                 _hq_got = j.get('data') or {}
+            except V5SigningError:
+                raise
             except (RiskControlError, UpstreamResponseError):
                 _hq_got = {}
-            except Exception:
+            except Exception as error:
+                _raise_if_identity_error(error)
                 _hq_got = {}
         if not _hq_got and batch:
             raise UpstreamResponseError(_HQEmptyResponse())
@@ -783,9 +1045,10 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 model = _single_video_model(response, str(_hq_v))
                 if isinstance(model, dict) and video_model_tracks(model):
                     _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
-        except (RiskControlError, AuthExpiredError):
+        except (RiskControlError, AuthExpiredError, V5SigningError):
             raise
-        except Exception:
+        except Exception as error:
+            _raise_if_identity_error(error)
             _hq_got = {}
         if len(_hq_got) < len(batch):
             modern = {**body, 'dr_scene': 'player',
@@ -794,9 +1057,10 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 response = api('POST', '/novel/player/multi_video_model/player/v1', body=modern,
                     max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
                 collect(response.get('data') or {})
-            except (RiskControlError, AuthExpiredError):
+            except (RiskControlError, AuthExpiredError, V5SigningError):
                 raise
-            except Exception:
+            except Exception as error:
+                _raise_if_identity_error(error)
                 pass
         for _hq_v in batch:
             if str(_hq_v) in _hq_got:
@@ -811,9 +1075,10 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 model = _single_video_model(response, str(_hq_v))
                 if isinstance(model, dict) and video_model_tracks(model):
                     _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
-            except (RiskControlError, AuthExpiredError):
+            except (RiskControlError, AuthExpiredError, V5SigningError):
                 raise
-            except Exception:
+            except Exception as error:
+                _raise_if_identity_error(error)
                 pass
         for _hq_v in batch:
             if str(_hq_v) in _hq_got:
@@ -842,9 +1107,10 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                             _hq_model = None
                     if isinstance(_hq_model, dict) and video_model_tracks(_hq_model):
                         _hq_got[str(_hq_v)] = {'video_model': json.dumps(_hq_model, ensure_ascii=False)}
-            except (RiskControlError, AuthExpiredError):
+            except (RiskControlError, AuthExpiredError, V5SigningError):
                 raise
-            except Exception:
+            except Exception as error:
+                _raise_if_identity_error(error)
                 pass
             if str(_hq_v) in _hq_got:
                 continue
@@ -855,9 +1121,10 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 _hq_vm = (_hq_j.get('data') or {}).get('video_model')
                 if _hq_vm:
                     _hq_got[str(_hq_v)] = {'video_model': _hq_vm}
-            except (RiskControlError, AuthExpiredError):
+            except (RiskControlError, AuthExpiredError, V5SigningError):
                 raise
-            except Exception:
+            except Exception as error:
+                _raise_if_identity_error(error)
                 continue
         if not _hq_got and force and host_snapshot:
             # Some active mirrors no longer serve batch player routes while the
@@ -880,9 +1147,10 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                     if isinstance(_hq_model, dict) and video_model_tracks(_hq_model):
                         _hq_got[str(batch[0])] = {'video_model': json.dumps(_hq_model, ensure_ascii=False)}
                         break
-                except (RiskControlError, AuthExpiredError):
+                except (RiskControlError, AuthExpiredError, V5SigningError):
                     raise
-                except Exception:
+                except Exception as error:
+                    _raise_if_identity_error(error)
                     continue
         if not _hq_got and batch:
             raise UpstreamResponseError(_HQEmptyResponse())

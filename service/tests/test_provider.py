@@ -9,6 +9,7 @@ import json
 import tempfile
 import ast
 import unittest
+import uuid
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 from gateway import create_app
 from provider import CatalogCache, Provider, ProviderError, RequestCache, SessionVault, normalize_series
-from device_identity import IdentityError
+from device_identity import DeviceIdentityStore, IdentityError, RegistrationResult
 
 
 class ProviderTests(unittest.TestCase):
@@ -94,6 +95,63 @@ class ProviderTests(unittest.TestCase):
             self.provider._read("读取筛选条件", loader)
         self.assertEqual(caught.exception.code, "UPSTREAM_UNAVAILABLE")
         self.assertEqual(len(calls), 1)
+
+    def pending_search_provider(self):
+        directory = self.work / ("search-identity-" + uuid.uuid4().hex)
+        directory.mkdir(parents=True, exist_ok=True)
+        legacy = {"device_id": "401", "iid": "501", "cdid": str(uuid.uuid4()),
+                  "registered": True, "source": "bundled",
+                  "normal_session_id": str(uuid.uuid4()) + "#1",
+                  "cold_start_session_id": str(uuid.uuid4())}
+        (directory / "desktop-device.json").write_text(json.dumps(legacy), encoding="utf-8")
+        store = DeviceIdentityStore(directory, profile={"version_code": "74732", "version_name": "7.4.7.32"})
+        store.prepare(require_session_validation=False)
+        attempts, used = [], []
+        def search_page(query, **_options):
+            attempts.append(query)
+            identity = store.committed_identity()
+            used.append(identity["device_id"])
+            return {"items": [{"id": "12345678", "title": "提交后的搜索", "cover": "",
+                               "intro": "", "totalEpisodes": 1, "tags": [], "actors": [], "score": ""}],
+                    "hasMore": False, "offset": 1, "passback": "", "search_id": "fixture", "complete": True}
+        sdk = types.SimpleNamespace(search_page=search_page)
+        provider = Provider(self.work / ("search-provider-" + uuid.uuid4().hex), sdk, self.account)
+        self.addCleanup(provider.close)
+        return store, legacy, attempts, used, provider
+
+    def test_search_waits_for_committed_identity_and_retries_after_commit(self):
+        store, legacy, attempts, used, provider = self.pending_search_provider()
+        self.assertEqual(store.active_identity()["device_id"], legacy["device_id"])
+        with self.assertRaises(IdentityError) as pending:
+            store.committed_identity()
+        self.assertEqual(pending.exception.code, "IDENTITY_NOT_COMMITTED")
+        waits, committed = [], []
+        def wait(timeout):
+            waits.append(timeout)
+            committed.append(store.ensure_identity(lambda seed: RegistrationResult.from_response(
+                {"device_id": "7011", "install_id": "7101"}, http_status=200)))
+            return True
+        provider.device_identity_worker = types.SimpleNamespace(wait=wait, close=Mock())
+        result = provider.search("迁移窗口")
+        self.assertEqual(result["items"][0]["title"], "提交后的搜索")
+        self.assertEqual(result["source"], "mobile-drama")
+        self.assertEqual(attempts, ["迁移窗口", "迁移窗口"])
+        self.assertEqual(used, ["7011"])
+        self.assertNotIn(legacy["device_id"], used)
+        self.assertEqual(waits, [15.0])
+        self.assertEqual(committed[0]["device_id"], "7011")
+        self.assertEqual(store.committed_identity(), committed[0])
+
+    def test_search_pending_identity_timeout_is_error_not_empty_results(self):
+        _store, legacy, attempts, used, provider = self.pending_search_provider()
+        provider.device_identity_worker = types.SimpleNamespace(
+            wait=Mock(return_value=False), close=Mock())
+        with self.assertRaises(ProviderError) as caught:
+            provider.search("迁移窗口")
+        self.assertEqual(caught.exception.code, "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(attempts, ["迁移窗口"])
+        self.assertEqual(used, [])
+        self.assertNotIn(legacy["device_id"], used)
 
     @staticmethod
     def raw_history(start, count, updated_at=1790000000000):

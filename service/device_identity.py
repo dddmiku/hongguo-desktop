@@ -539,6 +539,18 @@ class DeviceIdentityStore:
                     **{key: record[key] for key, _ in _SESSION_FIELDS if record.get(key)}}
         raise IdentityError("IDENTITY_NOT_COMMITTED")
 
+    def committed_identity(self):
+        """Return only the independently registered tuple; never the legacy fallback.
+
+        Search and playback must not bind requests to the previous tuple while
+        a revision migration is pending. Account and detail readers keep using
+        ``active_identity`` so they remain available during that window.
+        """
+        record, _ = self._load(recover=False)
+        if record is None or record.get(_STATE, {}).get("phase") != "committed":
+            raise IdentityError("IDENTITY_NOT_COMMITTED")
+        return self._identity(record)
+
     def _check_candidate(self, candidate, record):
         for key, forbidden in self.forbidden_hashes.items():
             if hashlib.sha256(candidate[key].encode()).hexdigest() in forbidden:
