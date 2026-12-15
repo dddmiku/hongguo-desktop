@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -184,8 +186,9 @@ class GatewayCoverTests(unittest.TestCase):
         factory = SessionFactory()
         manager = self.cover_manager(factory)
         client = self.client(manager)
-        first = client.get("/catalog/cover", params={"url": VALID},
-                           headers={"Authorization": "Bearer " + TOKEN})
+        with patch.dict(os.environ, {"HG_PROXY_MODE": "system"}, clear=False):
+            first = client.get("/catalog/cover", params={"url": VALID},
+                               headers={"Authorization": "Bearer " + TOKEN})
         self.assertEqual(first.status_code, 200)
         self.assertEqual(first.headers["content-type"], "image/jpeg")
         self.assertEqual(first.headers["cache-control"], "private, max-age=86400")

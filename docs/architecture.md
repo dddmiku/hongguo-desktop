@@ -31,6 +31,8 @@ flowchart LR
 
 1.5.26 为上游切换的 HEIC 封面增加专用链路：渲染层只把受支持 CDN 的 HEIC/HEIF URL 映射为 `hongguo-cover://` 自定义协议；主进程验证后经本机随机令牌调用内容服务，不把服务令牌放进图片 URL。内容服务仅允许白名单 HTTPS 封面，逐跳校验重定向，限制 URL 长度、超时、响应体积、像素和边长，清除 Cookie/Authorization 等环境凭据，使用 Windows 信任证书和系统代理，最多 12 路并行把封面转换为 RGB JPEG 并写入独立的哈希文件 LRU 缓存。旧 JPEG/PNG 封面继续直接加载，旧片单与历史不需要迁移或清空。头像等非 HEIC 图片路径不变。
 
+1.5.27 在 PC 设置中加入 `proxyMode: direct | system`，默认 `direct`。直连时渲染层 Chromium session、Python 内容接口、官网搜索/播放线路、扫码登录、封面下载、设备注册、线路清单更新、更新检查和安装包下载都显式禁用环境与 Windows 代理；本机签名和回环网关始终直连。`system` 保留 Requests/urllib 对 Windows 和环境代理的发现，并继续使用 Windows 信任根。保存切换时先更新 Chromium session、关闭旧连接池，再重建 Python 子进程并传入 `HG_PROXY_MODE`，使线程本地 Session、封面和注册请求按新策略重新建立；切换失败恢复旧设置。旧 `library.json` 缺少该字段时按直连读取，不迁移或清除任何账号、历史、收藏、设备数据。
+
 播放镜像优先级由 `service/api-runtime.json` 的数据清单维护。启动时立即读取经过结构和官方域名白名单校验的本地缓存；过期时在后台通过固定 HTTPS 地址拉取小型 manifest，核对 schema、单调 revision、大小、重定向和 `fqnovel.com` / 官方 `reading.snssdk.com` 主机名后原子缓存。清单只包含 host priority，不接受 URL、路径、请求参数、签名算法或可执行代码；下载失败时继续用缓存及内置镜像。播放请求仍冻结独立主机快照，账号/风控错误不做镜像绕过；协议或签名变化仍需经审核的应用更新。
 
 ## 每次安装的设备数据

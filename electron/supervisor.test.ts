@@ -135,6 +135,23 @@ describe('内容服务进程监督', () => {
     const stop = service.stop(); workers[0].exit(); await stop;
   });
 
+  it('重启服务时先等待旧进程退出，再以新代理模式启动并继续请求', async () => {
+    const service = supervisor();
+    const ready = service.start(); await turn(); workers[0].announce(54001); await ready;
+    const firstSpawn = mocks.spawn.mock.calls[0][2].env.HG_PROXY_MODE;
+    expect(firstSpawn).toBe('direct');
+    const restart = service.restart('system'); await turn();
+    expect(workers[0].stdin.end).toHaveBeenCalledTimes(1);
+    const pending = service.request('/health');
+    workers[0].exit();
+    for (let i = 0; i < 8; i++) await turn();
+    expect(workers).toHaveLength(2);
+    expect(mocks.spawn.mock.calls[1][2].env.HG_PROXY_MODE).toBe('system');
+    workers[1].announce(54002); await restart; await pending;
+    expect(fetch).toHaveBeenLastCalledWith('http://127.0.0.1:54002/health', expect.any(Object));
+    const stop = service.stop(); workers[1].exit(); await stop;
+  });
+
   it('only fetches converter images for allowlisted HEIC covers with bounded JPEG bytes', async () => {
     const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
     const fetchMock = vi.fn(async () => new Response(jpeg, { headers: { 'Content-Type': 'image/jpeg; charset=binary' } }));

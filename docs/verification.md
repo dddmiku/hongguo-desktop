@@ -1,3 +1,17 @@
+# 1.5.27 PC 网络代理设置验收
+
+2026-12-15（Asia/Shanghai），Windows 10 x64。本轮只修改 PC 客户端；TV 仓库 `git status --short` 为空，未改动 TV。
+
+- `npm run verify`：45 个测试文件、494/494 通过；`python -X utf8 -B tools/run-service-tests.py`：559 项 OK（skipped=7）；工具套件 83/83 通过。
+- 服务层网络策略单测：默认/非法/缺失 `HG_PROXY_MODE` 均按直连；`direct` 下 `create_session`、`web_search`、`qr_login`、封面下载、`api_runtime_config` 与设备注册均不读取环境/系统代理；`local=True` 在 `system` 模式仍直连；`system` 模式保留环境代理与 CA bundle；真实 TLS fixture 确认直连不触碰本地代理、系统模式仍按 CONNECT 代理。
+- Electron 主进程单测：设置只接受 `direct`/`system`，旧数据默认直连；`session.setProxy` 与 `closeAllConnections` 顺序正确；切换模式时先等待旧 Python 子进程退出，再以新 `HG_PROXY_MODE` 启动，期间并发请求等待新世代；设置保存串行化，切换期间其它设置会排在代理切换之后落盘；服务重启后会补跑被中断的旧数据迁移与账号初始化。
+- 首次启动设备初始化的响应性问题：新档案注册约需 7 秒，测试复现了过早进入探索片库会提示分类加载失败；`Provider._read` 现在会在 `IDENTITY_NOT_COMMITTED` 时等待有界初始化结果并重试一次，超时或失败仍返回固定安全错误，不吞掉业务错误。
+- 最终打包版真实 Electron + 真实本地服务 QA（`tools/qa-proxy-settings.mjs`，独立 `_work/proxy-settings-qa-final2` 档案，不读取正式用户数据）：14/14 通过。覆盖默认直连、启动阶段先切系统代理再切回直连、真实探索片库（18 部）、运行中切换代理与 Python 服务 PID 重建、代理切换期间并发保存其它设置串行落盘、重启保留直连、真实搜索（9 部）以及页面无运行时异常。
+- 最终安装器 `_work/release-1.5.27-final/hongguo-1.5.27-setup.exe` 为 267801793 字节，SHA-256 `e2d64c34470536fdd65686ca04d24d69252eadcb4b7babf54dce6f6fddfc0bb8`。NSIS 内嵌归档 CRC 通过，独立提取后 3121 个文件与 `release/win-unpacked` 逐字节一致；`app.asar` 独立解包后 68 个 renderer 文件、4 个 Electron 主进程文件、30 个服务文件与工作区构建/源码逐字节一致，版本 1.5.27。固定运行时不变：3015 个文件、`release/runtime-win-x64.zip` SHA-256 `6419cb74c34f69e80b9ec97fadb7c768b69901db90cd5bb7b2ee035af1788a29`。
+- 证据：`_work/release-1.5.27-final/qa-proxy-result.json`、`settings-network.png`、`content-audit.json`、`verify.log`、`service-tests.log`、`tools-tests.log`。
+
+本轮未修改 Windows 系统代理设置，也未覆盖正式安装的用户档案；`system` 模式的真实环境代理路径由离线 fixture 与受控真实 TLS 测试验证。未在用户本机既有代理订阅进程下实测播放，因该场景依赖用户当前代理配置；直连默认值及切换后的真实内容读取与搜索已通过最终打包版验证。
+
 # 1.5.26 HEIC 封面恢复与滚动自动续页验收
 
 2026-12-15（Asia/Shanghai），Windows 10 x64。使用独立合成数据与已登记的自有匿名 QA 数据，不读取、覆盖或清理正式用户档案。

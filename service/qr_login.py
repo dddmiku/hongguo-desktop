@@ -17,6 +17,7 @@ import time
 from urllib.parse import urljoin, urlsplit
 
 import requests
+import network
 
 
 ORIGIN = "https://hongguoduanju.com"
@@ -97,7 +98,7 @@ class OfficialQrTransport:
     """One isolated requests cookie jar per attempt; no browser dependency."""
     def __init__(self, session=None):
         self.http = session or requests.Session()
-        self.http.trust_env = False
+        network.configure_session(self.http)
         self.http.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Origin": ORIGIN, "Referer": ORIGIN + "/", "Accept": "application/json"})

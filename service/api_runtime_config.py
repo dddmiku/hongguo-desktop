@@ -8,6 +8,10 @@ import re
 import time
 from urllib.parse import urlsplit
 import urllib.request
+try:
+    import network
+except ImportError:
+    from . import network
 
 MANIFEST_URL = "https://raw.githubusercontent.com/dddmiku/hongguo-desktop/main/service/api-runtime.json"
 MANIFEST_HOST = "raw.githubusercontent.com"
@@ -108,5 +112,5 @@ def load_playback_hosts(data_dir, builtin_hosts, *, opener=None, now=None):
 
 def _open_manifest(url):
     request=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"hongguo-desktop-api-config"})
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener=urllib.request.build_opener(network.urllib_proxy_handler())
     return opener.open(request,timeout=2.5)

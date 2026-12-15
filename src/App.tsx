@@ -19,7 +19,7 @@ const loadPlayer=()=>import('./components/Player');
 const Player = lazy(loadPlayer);
 
 type Page = CatalogPage | 'favorites' | 'history' | 'account' | 'settings';
-const defaults: Preferences = { theme: 'dark', quality: 'auto', rate: 1, autoplay: true, volume: .8, cacheGB: 4, closeToTray: true, bossKey: 'Ctrl+Shift+B' };
+const defaults: Preferences = { theme: 'dark', quality: 'auto', rate: 1, autoplay: true, volume: .8, cacheGB: 4, closeToTray: true, bossKey: 'Ctrl+Shift+B', proxyMode: 'direct' };
 const emptyLibrary: Library = { history: [], favorites: [] };
 const nav = [{ id: 'discover', title: '发现', icon: Compass }, { id: 'recommend', title: '为你推荐', icon: Sparkles }, { id: 'rank', title: '排行榜', icon: Trophy }, { id: 'browse', title: '探索片库', icon: Layers3 }];
 

@@ -19,6 +19,10 @@ import urllib.request
 import os
 import uuid
 from contextlib import contextmanager
+try:
+    import network
+except ImportError:
+    from . import network
 
 try:
     from .device_identity import DeviceIdentityStore, IdentityError, RegistrationResult
@@ -134,7 +138,11 @@ class DeviceRegistrar:
     @staticmethod
     def _post(url, payload, headers):
         # Registration is anonymous and never follows a credential-setting redirect.
-        opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        opener = urllib.request.build_opener(
+            _NoRedirect(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            network.urllib_proxy_handler(),
+        )
         request = urllib.request.Request(url, data=payload, headers=headers, method='POST')
         try:
             with opener.open(request, timeout=20) as response:

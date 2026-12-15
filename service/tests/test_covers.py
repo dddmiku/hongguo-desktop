@@ -124,6 +124,7 @@ class FakeFactory:
 
     def __call__(self):
         session = FakeSession(self)
+        covers.network.configure_session(session)
         with self.lock:
             self.sessions.append(session)
         return session
@@ -204,7 +205,8 @@ class CoverManagerTests(CoverCase):
         response = FakeResponse(source, content_type="image/heic")
         factory = FakeFactory([response])
         manager = self.manager(factory)
-        output = manager.get(URL_ONE)
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "system"}, clear=False):
+            output = manager.get(URL_ONE)
         self.assertTrue(output.startswith(b"\xff\xd8"))
         with Image.open(io.BytesIO(output)) as decoded:
             self.assertEqual(decoded.format, "JPEG")
@@ -230,6 +232,17 @@ class CoverManagerTests(CoverCase):
         self.assertEqual([path.name for path in files], [cover_cache_key(URL_ONE) + ".jpg"])
         self.assertEqual(files[0].read_bytes(), output)
         self.assertNotIn("fixture-one", files[0].name)
+
+    def test_direct_cover_fetch_never_uses_ambient_proxy(self):
+        response = FakeResponse(heic_bytes())
+        factory = FakeFactory([response])
+        manager = self.manager(factory)
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "direct"}, clear=False):
+            manager.get(URL_ONE)
+        session = factory.sessions[0]
+        self.assertFalse(session.trust_env)
+        self.assertFalse(hasattr(session, "environment_url"))
+        self.assertEqual(session.get_calls[0][1]["proxies"], {})
 
     def test_default_factory_is_network_create_session(self):
         factory = FakeFactory([FakeResponse(heic_bytes())])

@@ -217,6 +217,11 @@ button,a,input { touch-action:manipulation; }
 .theme-option.active { border-color:var(--brand); background:rgba(var(--brand-rgb),.05); }
 .theme-option>span { display:flex; align-items:center; gap:7px; font-size:11px; padding:10px 3px 1px; }
 .theme-option>span>svg:last-child:not(:first-child) { margin-left:auto; color:var(--brand); }
+.proxy-option { min-height:96px; display:flex; flex-direction:column; justify-content:center; gap:7px; }
+.theme-option.proxy-option>span { display:flex; align-items:center; gap:7px; padding:0; font-size:12px; }
+.proxy-option-title>svg:last-child:not(:first-child) { margin-left:auto; color:var(--brand); }
+.proxy-option small { color:var(--muted); font-size:10px; line-height:1.7; }
+.proxy-note { color:var(--muted); font-size:10px; line-height:1.8; padding:0 0 14px; }
 .theme-preview { height:68px; border-radius:6px; background:#14141a; border:1px solid #ffffff08; position:relative; padding:13px 11px 8px 24%; display:flex; gap:5px; overflow:hidden; }
 .theme-preview:before { content:""; position:absolute; top:0; left:0; width:20%; height:100%; background:#24242c; }
 .theme-preview:after { content:""; position:absolute; left:24%; right:8%; top:7px; height:3px; background:#ffffff18; border-radius:2px; }

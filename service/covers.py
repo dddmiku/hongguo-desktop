@@ -364,8 +364,10 @@ class CoverManager:
             response = None
             try:
                 session = (self.session_factory or network.create_session)()
-                settings = session.merge_environment_settings(current, {}, True, True, None)
-                proxies = settings.get("proxies") or {}
+                proxies = {}
+                if getattr(session, "trust_env", False):
+                    settings = session.merge_environment_settings(current, {}, True, True, None)
+                    proxies = settings.get("proxies") or {}
                 # Preserve the resolved Windows/environment proxy, but prevent
                 # Requests from reading ~/.netrc or adding endpoint cookies.
                 session.trust_env = False

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, nativeTheme, dialog, screen, net, protocol } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, nativeTheme, dialog, screen, net, protocol, session } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { Store } from './store';
@@ -12,6 +12,7 @@ import {normalizeMediaRequestFailure,type MediaRequestResult} from '../shared/me
 import { readLegacy } from './migration';
 import { createUpdateFetch, readUpdateInfo, UpdateInstaller } from './updater';
 import {PipWindow} from './pip-window';
+import { applyProxyMode } from './proxy';
 import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Session, Settings } from '../shared/contracts';
 import { COVER_PROTOCOL, decodeCoverProxyUrl } from '../shared/cover-url';
 
@@ -30,6 +31,7 @@ let librarySync:LibrarySyncController;
 let historySync:HistorySynchronizer;
 let pipWindow:PipWindow;
 let playbackDiagnostics:PlaybackDiagnostics;
+let settingsSaveQueue:Promise<unknown>=Promise.resolve();
 const bootStartedAtMs=Date.now();let rendererContextGeneration=0;
 const savePlaybackSnapshot=(snapshot:PlaybackTraceSnapshot,observer:'renderer'|'main')=>{
   const safe=sanitizePlaybackTraceSnapshot(snapshot);
@@ -117,7 +119,8 @@ async function boot(){
   store=new Store(path.join(data,'library.json'));await store.load();
   playbackDiagnostics=new PlaybackDiagnostics(data);
   const backendTrace=new PlaybackTrace({sink:snapshot=>savePlaybackSnapshot(snapshot,'main').then(()=>{})});
-  supervisor=new Supervisor(root,runtime,data,{diagnostic:event=>backendTrace.record({...event,observer:'main'})});
+  supervisor=new Supervisor(root,runtime,data,{proxyMode:store.settings().proxyMode,diagnostic:event=>backendTrace.record({...event,observer:'main'})});
+  await applyProxyMode(session.defaultSession, store.settings().proxyMode);
   if (!coverProtocolInstalled) {
     coverProtocolInstalled = true;
     protocol.handle(COVER_PROTOCOL, async request => {
@@ -153,6 +156,32 @@ async function boot(){
       await historyCheckpointWrite;
     },
   });
+  let serviceInitialized=false;
+  let serviceInitialization:Promise<void>|undefined;
+  function initializeServiceState():Promise<void>{
+    if(serviceInitialized)return Promise.resolve();
+    if(serviceInitialization)return serviceInitialization;
+    const run=(async()=>{
+      try{
+        await migrateLegacy(data);
+        await refreshIdentity();
+        ensureInitialLibrarySync();
+        serviceInitialized=true;
+      }finally{
+        serviceInitialization=undefined;
+      }
+    })();
+    serviceInitialization=run;
+    return run;
+  }
+  function reinitializeAfterRestart(){
+    void (async()=>{
+      if(serviceInitialization){
+        try{await serviceInitialization;}catch{}
+      }
+      if(!serviceInitialized)await initializeServiceState();
+    })().catch(()=>{});
+  }
   window=new BrowserWindow({width:1440,height:960,minWidth:940,minHeight:640,show:!startHidden,frame:false,title:'红果桌面',backgroundColor:'#101014',icon:windowIcon(),webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,...(backgroundQA?{backgroundThrottling:false,offscreen:true}:{})}});
   pipWindow=new PipWindow(window,bounds=>screen.getDisplayMatching(bounds).workArea);
   window.webContents.on('did-start-navigation',(_event,_url,isInPlace,isMainFrame)=>{if(isMainFrame&&!isInPlace){rendererContextGeneration++;pipWindow.exit();}});
@@ -164,7 +193,34 @@ async function boot(){
   window.on('minimize',()=>visibility(false));window.on('restore',()=>visibility(true));
   if(!backgroundQA){tray=new Tray(windowIcon());tray.setToolTip('红果桌面');tray.setContextMenu(Menu.buildFromTemplate([{label:'打开红果桌面',click:()=>{window.show();window.focus();}},{type:'separator'},{label:'退出',click:()=>app.quit()}]));tray.on('double-click',()=>{window.show();window.focus();});}
   handle('api:request',async(route:string,options={})=>{if(typeof route!=='string'||!allowed.test(route)||route.length>3000)throw new Error('无效接口');if(JSON.stringify(options).length>100000)throw new Error('请求内容过大');const result=await supervisor.request(route,options);if(route==='/account/login'||route==='/account/logout'||route==='/account/mfa/verify'||(/^\/account\/qr\/[a-f0-9]{32}$/.test(route)&&(result as {status?:string})?.status==='confirmed')){await refreshIdentity();ensureInitialLibrarySync();}return result;});
-  handle('settings:get',()=>store.settings());handle('settings:save',async(value:Partial<Settings>)=>{const old=store.settings();const settings=await store.saveSettings(value);if(value.bossKey!==undefined&&value.bossKey!==old.bossKey){try{setBossKey(settings);}catch(e){await store.saveSettings({bossKey:old.bossKey});try{setBossKey(old);}catch{}throw e;}}nativeTheme.themeSource=settings.theme;if(value.cacheGB!==undefined)await supervisor.request('/media/cache/settings',{method:'POST',body:{cacheGB:settings.cacheGB}}).catch(()=>{});return settings;});
+  handle('settings:get',()=>store.settings());
+  handle('settings:save',(value:Partial<Settings>)=>{
+    if(quitting)return Promise.reject(new Error('客户端正在退出'));
+    const run=async()=>{
+      const old=store.settings();
+      const settings=await store.saveSettings(value);
+      if(value.bossKey!==undefined&&value.bossKey!==old.bossKey){try{setBossKey(settings);}catch(e){await store.saveSettings({bossKey:old.bossKey});try{setBossKey(old);}catch{}throw e;}}
+      nativeTheme.themeSource=settings.theme;
+      if(settings.proxyMode!==old.proxyMode){
+        try{
+          await applyProxyMode(session.defaultSession,settings.proxyMode);
+          await supervisor.restart(settings.proxyMode);
+        }catch(e){
+          await store.saveSettings({proxyMode:old.proxyMode});
+          await applyProxyMode(session.defaultSession,old.proxyMode).catch(()=>{});
+          await supervisor.restart(old.proxyMode).catch(()=>{});
+          reinitializeAfterRestart();
+          throw new Error('网络模式切换失败，已恢复之前的设置');
+        }
+        reinitializeAfterRestart();
+      }
+      if(value.cacheGB!==undefined)await supervisor.request('/media/cache/settings',{method:'POST',body:{cacheGB:settings.cacheGB}}).catch(()=>{});
+      return settings;
+    };
+    const result=settingsSaveQueue.catch(()=>{}).then(run);
+    settingsSaveQueue=result.catch(()=>{});
+    return result;
+  });
   handle('library:get',()=>store.library(currentUid));
   handle('media:request',async(route:string,options:Record<string,unknown>={}):Promise<MediaRequestResult<unknown>>=>{
     try{
@@ -236,7 +292,7 @@ async function boot(){
   handle('update:download', info => updater.download(info));
   nativeTheme.themeSource=store.settings().theme;if(!backgroundQA)try{setBossKey(store.settings());}catch{}
   await window.loadFile(path.join(app.getAppPath(),'dist','index.html'));
-  void supervisor.start().then(async()=>{await migrateLegacy(data);await refreshIdentity();ensureInitialLibrarySync();}).catch(()=>{});
+  void supervisor.start().then(()=>initializeServiceState()).catch(()=>{});
   const timer=setInterval(()=>void pump(),5000);timer.unref();
 }
 if(!app.requestSingleInstanceLock())app.quit();else{

@@ -25,6 +25,7 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
+import network
 import danmaku as danmaku_contract
 from favorite_sync import set_favorite as reconcile_favorite
 from api_runtime_config import cached_playback_hosts, load_playback_hosts
@@ -396,9 +397,11 @@ class Provider:
         os.environ.update(HG_DATA_DIR=str(data_dir), HG_RUNTIME_DIR=str(runtime_dir),
                           HONGGUO_DATA_DIR=str(data_dir), HONGGUO_CONTENT_CONFIG=str(data_dir / "content-config.json"),
                           SIGN_SERVER=signer_url, IMPERSONATE="", DEVICE_POOL_SIZE="0")
-        for name in ("REDIS_URL", "API_KEYS", "HONGGUO_PROXY", "HONGGUO_ACCOUNT_FILE", "HONGGUO_DEVICE_FILE",
-                     "HONGGUO_MFA_FILE", "HONGGUO_ACCOUNT_LOG", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-                     "http_proxy", "https_proxy", "all_proxy"):
+        names = ["REDIS_URL", "API_KEYS", "HONGGUO_PROXY", "HONGGUO_ACCOUNT_FILE", "HONGGUO_DEVICE_FILE",
+                 "HONGGUO_MFA_FILE", "HONGGUO_ACCOUNT_LOG"]
+        if network.proxy_mode() != "system":
+            names += ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+        for name in names:
             os.environ.pop(name, None)
         config = {"api_host": "api5-normal-sinfonlineb.fqnovel.com", "base_query": {
             "aid": "8662", "app_name": "novelread", "version_code": "73932", "version_name": "7.3.9.32",
@@ -408,6 +411,9 @@ class Provider:
             "x-tt-store-region": "cn", "x-tt-store-region-src": "did", "passport-sdk-version": "5051452"}}
         (data_dir / "content-config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
         sdk = importlib.import_module("vendor.hongguo")
+        # Never honor a stale legacy proxy override; HG_PROXY_MODE is the only
+        # desktop network policy, including for a process that reused a module.
+        sdk.HONGGUO_PROXY = ""
         # Load only previously validated host priorities synchronously, then
         # refresh the small data-only manifest in the background. A GitHub
         # outage never blocks service startup or prevents use of built-in routes.
@@ -498,8 +504,32 @@ class Provider:
             raise
         except requests.Timeout:
             raise ProviderError("UPSTREAM_TIMEOUT", f"{label}连接超时，请稍后重试", 504) from None
-        except Exception:
+        except Exception as error:
+            # A fresh install registers its device in the background. If the
+            # user opens Discover before that completes, wait for the bounded
+            # one-shot initialization instead of leaving the page stuck on a
+            # transient error that requires a manual reload.
+            if (getattr(error, "code", None) == "IDENTITY_NOT_COMMITTED"
+                    and self._wait_for_identity()):
+                try:
+                    return loader()
+                except ProviderError:
+                    raise
+                except requests.Timeout:
+                    raise ProviderError("UPSTREAM_TIMEOUT", f"{label}连接超时，请稍后重试", 504) from None
+                except Exception:
+                    pass
             raise ProviderError("UPSTREAM_UNAVAILABLE", f"暂时无法{label}，请稍后重试") from None
+
+    def _wait_for_identity(self, timeout=15.0):
+        worker = getattr(self, "device_identity_worker", None)
+        wait = getattr(worker, "wait", None)
+        if not callable(wait):
+            return False
+        try:
+            return bool(wait(timeout))
+        except Exception:
+            return False
 
     @staticmethod
     def _genre(genre):

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 from gateway import create_app
 from provider import CatalogCache, Provider, ProviderError, RequestCache, SessionVault, normalize_series
+from device_identity import IdentityError
 
 
 class ProviderTests(unittest.TestCase):
@@ -69,6 +70,30 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.provider.detail("12345678")["episodes"][1]["vid"], "23456790")
         self.provider.detail("12345678")
         self.sdk.get_episodes.assert_called_once()
+
+    def test_initial_content_read_waits_for_device_identity_then_retries(self):
+        calls = []
+        def loader():
+            calls.append(1)
+            if len(calls) == 1:
+                raise IdentityError("IDENTITY_NOT_COMMITTED")
+            return {"ok": True}
+        waited = []
+        self.provider.device_identity_worker = types.SimpleNamespace(wait=lambda timeout: waited.append(timeout) or True, close=Mock())
+        self.assertEqual(self.provider._read("读取筛选条件", loader), {"ok": True})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(waited, [15.0])
+
+    def test_identity_wait_timeout_keeps_safe_provider_error(self):
+        calls = []
+        def loader():
+            calls.append(1)
+            raise IdentityError("IDENTITY_NOT_COMMITTED")
+        self.provider.device_identity_worker = types.SimpleNamespace(wait=lambda timeout: False, close=Mock())
+        with self.assertRaises(ProviderError) as caught:
+            self.provider._read("读取筛选条件", loader)
+        self.assertEqual(caught.exception.code, "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(len(calls), 1)
 
     @staticmethod
     def raw_history(start, count, updated_at=1790000000000):

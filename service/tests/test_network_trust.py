@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import socketserver
 import ssl
@@ -19,6 +20,7 @@ import threading
 import types
 import unittest
 from unittest.mock import patch
+from unittest.mock import Mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -158,8 +160,28 @@ def ambient_proxy(proxy_url, environment=None):
 
 
 class NetworkFactoryTests(unittest.TestCase):
-    def test_external_factory_keeps_ambient_proxy_and_required_verification(self):
-        with network.create_session() as session:
+    def test_direct_is_default_and_ignores_ambient_proxy_and_environment_ca(self):
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "direct"}, clear=False):
+            with network.create_session() as session:
+                self.assertFalse(session.trust_env)
+                with ambient_proxy("http://127.0.0.1:1", {"REQUESTS_CA_BUNDLE": "invalid-fixture-ca"}):
+                    options = session.merge_environment_settings("https://fixture.invalid", {}, False, True, None)
+                self.assertEqual(options["proxies"], {})
+                self.assertIs(options["verify"], True)
+                self.assertIsInstance(session.get_adapter("https://fixture.invalid"), network.SystemTrustAdapter)
+
+    def test_missing_or_invalid_proxy_mode_stays_direct(self):
+        for value in (None, "", "invalid", "auto"):
+            with self.subTest(value=value):
+                environment = {} if value is None else {"HG_PROXY_MODE": value}
+                with patch.dict("os.environ", environment, clear=False):
+                    if value is None:
+                        os.environ.pop("HG_PROXY_MODE", None)
+                    with network.create_session() as session:
+                        self.assertFalse(session.trust_env)
+
+    def test_system_factory_keeps_ambient_proxy_and_required_verification(self):
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "system"}, clear=False), network.create_session() as session:
             self.assertTrue(session.trust_env)
             self.assertIsInstance(session.get_adapter("https://fixture.invalid"), network.SystemTrustAdapter)
             with ambient_proxy("http://127.0.0.1:1"):
@@ -173,7 +195,8 @@ class NetworkFactoryTests(unittest.TestCase):
                 self.assertTrue(context.check_hostname)
 
     def test_local_factory_ignores_ambient_proxy_and_ca_bundle_override(self):
-        with network.create_session(local=True) as session:
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "system"}, clear=False), \
+                network.create_session(local=True) as session:
             self.assertFalse(session.trust_env)
             with ambient_proxy("http://127.0.0.1:1", {"REQUESTS_CA_BUNDLE": "invalid-fixture-ca"}):
                 options = session.merge_environment_settings("https://127.0.0.1", {}, False, True, None)
@@ -181,16 +204,65 @@ class NetworkFactoryTests(unittest.TestCase):
             self.assertIs(options["verify"], True)
 
     def test_external_factory_preserves_explicit_environment_ca_bundle(self):
-        with network.create_session() as session:
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "system"}, clear=False), network.create_session() as session:
             with ambient_proxy("http://127.0.0.1:1", {"REQUESTS_CA_BUNDLE": "controlled-fixture-ca"}):
                 options = session.merge_environment_settings("https://fixture.invalid", {}, False, True, None)
             self.assertEqual(options["verify"], "controlled-fixture-ca")
 
     def test_other_platforms_keep_requests_trust_behavior(self):
         with patch.object(network, "sys", types.SimpleNamespace(platform="linux")):
-            with network.create_session() as session:
-                self.assertIsNone(session.get_adapter("https://fixture.invalid")._system_context)
-                self.assertTrue(session.trust_env)
+            with patch.dict("os.environ", {"HG_PROXY_MODE": "system"}, clear=False):
+                with network.create_session() as session:
+                    self.assertIsNone(session.get_adapter("https://fixture.invalid")._system_context)
+                    self.assertTrue(session.trust_env)
+            with patch.dict("os.environ", {"HG_PROXY_MODE": "direct"}, clear=False):
+                with network.create_session() as session:
+                    self.assertIsNone(session.get_adapter("https://fixture.invalid")._system_context)
+                    self.assertFalse(session.trust_env)
+
+    def test_urllib_handler_matches_direct_and_system_modes(self):
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "direct"}, clear=False):
+            self.assertEqual(network.urllib_proxy_handler().proxies, {})
+            self.assertEqual(network.urllib_proxy_handler(local=True).proxies, {})
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "system"}, clear=False):
+            self.assertEqual(network.urllib_proxy_handler(local=True).proxies, {})
+            with patch("urllib.request.getproxies", return_value={"https": "http://fixture:7900"}):
+                self.assertEqual(network.urllib_proxy_handler().proxies, {"https": "http://fixture:7900"})
+                self.assertEqual(network.urllib_proxy_handler(local=True).proxies, {})
+                from api_runtime_config import _open_manifest
+                with patch("urllib.request.build_opener") as build:
+                    try: _open_manifest("https://fixture.invalid/manifest.json")
+                    except Exception: pass
+                    self.assertNotEqual(build.call_args.args[0].proxies, {})
+        with patch.dict("os.environ", {"HG_PROXY_MODE": "direct"}, clear=False):
+            from api_runtime_config import _open_manifest
+            with patch("urllib.request.build_opener") as build:
+                try: _open_manifest("https://fixture.invalid/manifest.json")
+                except Exception: pass
+                self.assertEqual(build.call_args.args[0].proxies, {})
+
+    def test_web_search_and_qr_login_apply_the_same_policy(self):
+        from web_search import OfficialWebSearch
+        from qr_login import OfficialQrTransport
+        for mode, expected in (("direct", False), ("system", True)):
+            with self.subTest(mode=mode), patch.dict("os.environ", {"HG_PROXY_MODE": mode}, clear=False):
+                session = types.SimpleNamespace(trust_env=not expected, headers={}, get=Mock())
+                with patch("web_search.requests.Session", return_value=session):
+                    search = OfficialWebSearch()
+                    # Only the session boundary is under test; the HTTP result is intentionally malformed.
+                    session.get.side_effect = ValueError("fixture stop")
+                    with self.assertRaises(Exception):
+                        search.suggestions("fixture")
+                self.assertEqual(session.trust_env, expected)
+                http = types.SimpleNamespace(headers={}, cookies=requests.cookies.RequestsCookieJar(), get=Mock(), close=Mock())
+                transport = OfficialQrTransport(http)
+                self.assertEqual(http.trust_env, expected)
+                transport.close()
+                real = requests.Session()
+                network.configure_session(real)
+                self.assertEqual(real.trust_env, expected)
+                self.assertIsInstance(real.get_adapter("https://fixture.invalid"), network.SystemTrustAdapter)
+                real.close()
 
     def test_explicit_ca_path_is_not_replaced_by_system_context(self):
         with network.create_session() as session:
@@ -288,7 +360,8 @@ class NetworkTlsTests(unittest.TestCase):
         if trusted:
             context.load_verify_locations(cadata=self.root_pem)
         with patch.object(network, "sys", types.SimpleNamespace(platform="win32")), \
-             patch.object(network, "ssl", types.SimpleNamespace(create_default_context=lambda: context)):
+             patch.object(network, "ssl", types.SimpleNamespace(create_default_context=lambda: context)), \
+             patch.dict(os.environ, {"HG_PROXY_MODE": "system"}, clear=False):
             session = network.create_session()
         with session:
             yield session
@@ -341,6 +414,19 @@ class NetworkTlsTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
         self.assertEqual(self.proxy.connects, 1)
         self.assertEqual(self.proxy.tls_replies, 1)
+
+    def test_real_direct_session_never_contacts_the_system_proxy(self):
+        context = type(self).real_default_context()
+        context.load_verify_locations(cadata=self.root_pem)
+        with ambient_proxy(self.proxy.url), \
+             patch.object(network, "sys", types.SimpleNamespace(platform="win32")), \
+             patch.object(network, "ssl", types.SimpleNamespace(create_default_context=lambda: context)), \
+             patch.dict(os.environ, {"HG_PROXY_MODE": "direct"}, clear=False), \
+             network.create_session() as direct:
+                with self.assertRaises(requests.RequestException):
+                    direct.get("https://controlled.invalid/fixture", timeout=(1, 1))
+                self.assertEqual(direct.merge_environment_settings("https://controlled.invalid", {}, False, True, None)["proxies"], {})
+        self.assertEqual(self.proxy.connects, 0)
 
 
 if __name__ == "__main__":

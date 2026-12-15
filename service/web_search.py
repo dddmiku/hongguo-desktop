@@ -8,6 +8,7 @@ import threading
 import time
 import requests
 from urllib.parse import urlsplit
+import network
 
 ORIGIN='https://hongguoduanju.com'
 
@@ -41,7 +42,7 @@ class OfficialWebSearch:
         else:
             session=getattr(self.local,'session',None)
             if session is None:
-                session=requests.Session();session.trust_env=False
+                session=requests.Session();network.configure_session(session)
                 session.headers.update({'User-Agent':'Mozilla/5.0','Referer':ORIGIN+'/'})
                 self.local.session=session
             for attempt in range(2):
@@ -270,7 +271,7 @@ class OfficialWebSearch:
             body={'item_id':str(vid)}
             if path.endswith('/play-info'):body.update(series_id=str(series_id),definition=quality if quality!='auto' else '720p')
             try:
-                client=requests.Session();client.trust_env=False
+                client=requests.Session();network.configure_session(client)
                 with client:
                     response=client.post(ORIGIN+path,params={'aid':'8662'},json=body,headers=headers,timeout=(4,8),allow_redirects=False)
                 # The anonymous website route can reject this desktop request

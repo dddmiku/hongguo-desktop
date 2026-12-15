@@ -5,8 +5,9 @@ import fs from 'node:fs/promises';
 import { APP_VERSION } from '../shared/meta';
 import type {PlaybackTraceInput} from '../shared/playback-diagnostics';
 import { isHeicCoverUrl } from '../shared/cover-url';
+import type { ProxyMode } from '../shared/contracts';
 
-type SupervisorOptions = { startupTimeoutMs?: number; shutdownTimeoutMs?: number; killTimeoutMs?: number;diagnostic?:(event:PlaybackTraceInput)=>unknown };
+type SupervisorOptions = { startupTimeoutMs?: number; shutdownTimeoutMs?: number; killTimeoutMs?: number; proxyMode?: ProxyMode; diagnostic?:(event:PlaybackTraceInput)=>unknown };
 const MAX_COVER_BYTES = 4 * 1024 * 1024;
 class ContentRequestError extends Error {
   constructor(message:string,readonly kind:'http'|'protocol',readonly status:number,readonly code:string){super(message);this.name='ContentRequestError';}
@@ -22,10 +23,12 @@ export class Supervisor {
   private closing = new WeakMap<ChildProcessWithoutNullStreams, Promise<void>>();
   private generation = 0;
   private stopping = false;
+  private restarting?: Promise<void>;
   private logLines: string[] = [];
   private startupTimeoutMs: number;
   private shutdownTimeoutMs: number;
   private killTimeoutMs: number;
+  private proxyMode: ProxyMode;
   private diagnostic:SupervisorOptions['diagnostic'];
   private requestGeneration=0;
 
@@ -33,6 +36,7 @@ export class Supervisor {
     this.startupTimeoutMs = options.startupTimeoutMs ?? 65000;
     this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5000;
     this.killTimeoutMs = options.killTimeoutMs ?? 5000;
+    this.proxyMode = options.proxyMode === 'system' ? 'system' : 'direct';
     this.diagnostic=options.diagnostic;
   }
 
@@ -46,26 +50,34 @@ export class Supervisor {
   }
 
   async start(): Promise<void> {
+    if (this.restarting) await this.restarting;
+    return this.startUnlocked();
+  }
+
+  private async startUnlocked(): Promise<void> {
     if (this.stopping) throw new Error('客户端正在退出');
     if (this.ready) return this.ready;
     const generation = ++this.generation;
-    const attempt = this.launch(generation);
+    const attempt = this.launch(generation, this.proxyMode);
     this.ready = attempt;
     try { await attempt; }
     catch (error) { if (this.ready === attempt) this.ready = undefined; throw error; }
   }
 
-  private async launch(generation: number): Promise<void> {
+  private async launch(generation: number, proxyMode: ProxyMode): Promise<void> {
     // 失败的 ready 可以重试，但旧进程的退出必须先得到确认。
     if (this.child && this.exited(this.child)) { this.child = undefined; this.teardown = undefined; }
     await this.teardown;
     if (this.stopping) throw new Error('客户端正在退出');
+    if (this.generation !== generation) throw new Error('内容服务配置已变更');
     if (this.child) await this.closeChild(this.child);
+    if (this.generation !== generation) throw new Error('内容服务配置已变更');
     return new Promise<void>((resolve, reject) => {
       const worker = spawn(path.join(this.runtime, 'python', 'python.exe'), ['-I', '-B', path.join(this.root, 'gateway.py')], {
         windowsHide: true,
         env: { ...process.env, HG_API_TOKEN: this.token, HG_DATA_DIR: this.data,
-          HG_RUNTIME_DIR: this.runtime, HG_APP_VERSION: APP_VERSION, HG_VERSION: APP_VERSION, PYTHONUNBUFFERED: '1' },
+          HG_RUNTIME_DIR: this.runtime, HG_APP_VERSION: APP_VERSION, HG_VERSION: APP_VERSION,
+          HG_PROXY_MODE: proxyMode, PYTHONUNBUFFERED: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.child = worker;
@@ -150,6 +162,7 @@ export class Supervisor {
   }
 
   async request<T>(route: string, options: { method?: string; body?: unknown; timeout?: number } = {}): Promise<T> {
+    if (this.restarting) await this.restarting;
     if (this.stopping) throw new Error('客户端正在退出');
     await this.start();
     if (this.stopping) throw new Error('客户端正在退出');
@@ -176,6 +189,7 @@ export class Supervisor {
   /** Fetch a pre-validated HEIC cover through the authenticated local converter. */
   async coverImage(source: string): Promise<{ body: Uint8Array; contentType: 'image/jpeg' }> {
     if (!isHeicCoverUrl(source)) throw new Error('封面地址不受支持');
+    if (this.restarting) await this.restarting;
     if (this.stopping) throw new Error('客户端正在退出');
     await this.start();
     if (this.stopping) throw new Error('客户端正在退出');
@@ -213,6 +227,45 @@ export class Supervisor {
       else if (this.teardown) await this.teardown;
     })();
     return this.stopTask;
+  }
+
+  /**
+   * Replace the Python child with one launched under a new proxy policy.
+   * In-flight loopback requests wait for the new generation rather than
+   * observing a stale port or a half-configured process.
+   */
+  restart(mode: ProxyMode): Promise<void> {
+    if (this.stopping) return Promise.reject(new Error('客户端正在退出'));
+    const next = mode === 'system' ? 'system' : 'direct';
+    const run = async () => {
+      const pending = this.ready;
+      // Invalidate a launch that has not spawned yet; stop any live child so
+      // its pending start settles before the replacement is launched.
+      this.generation++;
+      if (this.child) await this.stopCurrentChild();
+      else if (this.teardown) await this.teardown;
+      if (pending) await pending.catch(() => {});
+      if (this.child) await this.stopCurrentChild();
+      this.ready = undefined;
+      this.proxyMode = next;
+      await this.startUnlocked();
+    };
+    const task = (this.restarting ?? Promise.resolve()).catch(() => {}).then(run);
+    const settled = task.finally(() => { if (this.restarting === settled) this.restarting = undefined; });
+    this.restarting = settled;
+    return settled;
+  }
+
+  private async stopCurrentChild(): Promise<void> {
+    this.port = 0;
+    const child = this.child;
+    if (child) {
+      this.teardown = this.closeChild(child);
+      await this.teardown;
+    } else if (this.teardown) {
+      await this.teardown;
+    }
+    this.ready = undefined;
   }
 
   async diagnostics() {
