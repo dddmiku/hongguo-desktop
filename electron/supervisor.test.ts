@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { Supervisor } from './supervisor';
 
@@ -13,6 +16,9 @@ class Child extends EventEmitter {
   signalCode: string | null = null;
   constructor(readonly pid: number | undefined) { super(); }
   announce(port: number) { this.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'ready', port }) + '\n')); }
+  diagnostic(event: string, extra: Record<string, unknown> = {}) {
+    this.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'diagnostic', event, ...extra }) + '\n'));
+  }
   exit(code = 0) { this.exitCode = code; this.emit('exit', code); this.emit('close', code); }
 }
 
@@ -150,6 +156,122 @@ describe('内容服务进程监督', () => {
     workers[1].announce(54002); await restart; await pending;
     expect(fetch).toHaveBeenLastCalledWith('http://127.0.0.1:54002/health', expect.any(Object));
     const stop = service.stop(); workers[1].exit(); await stop;
+  });
+
+  it('服务退出窗口内的本地网络失败只自动恢复并重试一次', async () => {
+    const service = supervisor();
+    const ready = service.start(); await turn(); workers[0].announce(54001); await ready;
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'replacement', phase: 'preparing' }) });
+    vi.stubGlobal('fetch', fetchMock);
+    workers[0].diagnostic('service_shutting_down');
+    const pending = service.request('/media/session', { method: 'POST', body: { episode: 6 } });
+    for (let i = 0; i < 6; i++) await turn();
+    expect(workers[0].stdin.end).toHaveBeenCalledTimes(1);
+    workers[0].exit();
+    for (let i = 0; i < 10; i++) await turn();
+    expect(workers).toHaveLength(2);
+    workers[1].announce(54002);
+    await expect(pending).resolves.toEqual({ id: 'replacement', phase: 'preparing' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenLastCalledWith('http://127.0.0.1:54002/media/session', expect.any(Object));
+    const stop = service.stop(); workers[1].exit(); await stop;
+  });
+
+  it('service_exit_0 后的本地网络失败会重启并重试媒体请求', async () => {
+    const service = supervisor();
+    const ready = service.start(); await turn(); workers[0].announce(54001); await ready;
+    let rejectFetch!: (error: unknown) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFetch = reject; }))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'untitled-6', phase: 'preparing' }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = service.request('/media/session', { method: 'POST', body: { episode: 6 } });
+    for (let i = 0; i < 5; i++) await turn();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    workers[0].exit(0);
+    rejectFetch(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }));
+    for (let i = 0; i < 10; i++) await turn();
+    expect(workers).toHaveLength(2);
+    workers[1].announce(54002);
+    await expect(pending).resolves.toEqual({ id: 'untitled-6', phase: 'preparing' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenLastCalledWith('http://127.0.0.1:54002/media/session', expect.any(Object));
+    const stop = service.stop(); workers[1].exit(); await stop;
+  });
+
+  it('退出窗口恢复后的再次失败不会形成重试风暴', async () => {
+    const service = supervisor();
+    const ready = service.start(); await turn(); workers[0].announce(54001); await ready;
+    const failure = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+    const fetchMock = vi.fn().mockRejectedValue(failure);
+    vi.stubGlobal('fetch', fetchMock);
+    workers[0].diagnostic('service_shutting_down');
+    const pending = service.request('/catalog/home').catch(error => error);
+    for (let i = 0; i < 6; i++) await turn();
+    workers[0].exit();
+    for (let i = 0; i < 10; i++) await turn();
+    expect(workers).toHaveLength(2);
+    workers[1].announce(54002);
+    expect(await pending).toBe(failure);
+    await turn();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(workers).toHaveLength(2);
+    const stop = service.stop(); workers[1].exit(); await stop;
+  });
+
+  it('健康服务网络失败和媒体任务错误不触发自动重启', async () => {
+    const service = supervisor();
+    const ready = service.start(); await turn(); workers[0].announce(54001); await ready;
+    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('fetch failed'));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(service.request('/catalog/home')).rejects.toThrow('fetch failed');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(workers).toHaveLength(1);
+    workers[0].diagnostic('service_shutting_down');
+    fetchMock.mockResolvedValueOnce({
+      ok: false, status: 429,
+      json: async () => ({ error: { code: 'MEDIA_BUSY', message: '媒体队列已满，请稍后重试' } }),
+    });
+    await expect(service.request('/media/session', { method: 'POST', body: { episode: 1 } }))
+      .rejects.toThrow('媒体队列已满');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(workers[0].stdin.end).not.toHaveBeenCalled();
+    fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
+    await expect(service.request('/media/session/release', { method: 'DELETE' })).rejects.toThrow('fetch failed');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(workers).toHaveLength(1);
+    expect(workers[0].stdin.end).not.toHaveBeenCalled();
+    fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
+    await expect(service.request('/account/login', { method: 'POST', body: { mobile: 'fixture', code: '000000' } }))
+      .rejects.toThrow('fetch failed');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(workers).toHaveLength(1);
+    expect(workers[0].stdin.end).not.toHaveBeenCalled();
+    const stop = service.stop(); workers[0].exit(); await stop;
+  });
+
+  it('ready之后仍只记录固定白名单诊断事件', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'hongguo-supervisor-'));
+    const service = new Supervisor('service', 'runtime', directory, {
+      startupTimeoutMs: 100, shutdownTimeoutMs: 50, killTimeoutMs: 50,
+    });
+    try {
+      const ready = service.start(); await turn(); workers[0].announce(54001); await ready;
+      workers[0].diagnostic('signer_exit_code_70', { detail: 'must-not-leak' });
+      workers[0].diagnostic('user_token_secret');
+      workers[0].diagnostic('signer_restarted');
+      const file = await service.diagnostics();
+      const text = await fs.readFile(file, 'utf8');
+      expect(text).toContain('"event":"signer_exit_code_70"');
+      expect(text).toContain('"event":"signer_restarted"');
+      expect(text).not.toContain('must-not-leak');
+      expect(text).not.toContain('user_token_secret');
+      const stop = service.stop(); workers[0].exit(); await stop;
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
   });
 
   it('only fetches converter images for allowlisted HEIC covers with bounded JPEG bytes', async () => {

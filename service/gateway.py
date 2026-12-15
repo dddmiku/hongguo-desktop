@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -300,6 +301,23 @@ class OwnedSigner:
         self.process = None
         self.stdout_port = None
 
+    @staticmethod
+    def _terminate(process):
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        except OSError:
+            pass
+
     def start(self, stop):
         java = self.root / "jre" / "bin" / ("java.exe" if os.name == "nt" else "java")
         jar = self.root / "sign" / "unidbg-sign.jar"
@@ -308,58 +326,187 @@ class OwnedSigner:
         data = Path(os.environ.get("HG_DATA_DIR") or self.root.parent / "_work" / "sign-data")
         temporary = data / "signer-temp"
         temporary.mkdir(parents=True, exist_ok=True)
+        previous = self.process
+        self._terminate(previous)
+        self.process = None
+        self.stdout_port = None
+        if stop.is_set():
+            raise SignerStartError("startup_interrupted")
         if not java.is_file() or not jar.is_file() or not domestic.is_file() or any(
                 not (assets / name).is_file() for name in ("libmetasec_ml.so", "libc++_shared.so", "sdk-metadata.bin")):
-            raise RuntimeError("Signing runtime is missing")
-        self.process = subprocess.Popen([str(java), "-Djava.net.preferIPv4Stack=true", "--add-opens",
+            raise SignerStartError("runtime_missing")
+        process = subprocess.Popen([str(java), "-Djava.net.preferIPv4Stack=true", "--add-opens",
             "java.base/java.lang=ALL-UNNAMED", "-Xmx512m", "-XX:+ExitOnOutOfMemoryError",
             "-Djava.io.tmpdir=" + str(temporary), "-Djna.tmpdir=" + str(temporary),
             "-Dhongguo.sign.data=" + str(data), "-cp", os.pathsep.join((str(domestic), str(jar))),
             "com.hongguo.sign.DomesticSigner", str(assets), str(data)], cwd=jar.parent, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.process = process
+        if stop.is_set():
+            self._terminate(process)
+            self.process = None
+            raise SignerStartError("startup_interrupted")
 
         def drain():
-            for line in iter(self.process.stdout.readline, b""):
+            for line in iter(process.stdout.readline, b""):
                 text = line.decode("utf-8", "replace")
                 match = re.search(r"(?:127\.0\.0\.1|localhost):([1-9][0-9]{0,4})", text)
-                if match:
+                if match and self.process is process:
                     self.stdout_port = int(match.group(1))
         threading.Thread(target=drain, daemon=True, name="signer-output").start()
         deadline = time.monotonic() + 45
-        while time.monotonic() < deadline and not stop.is_set():
-            if self.process.poll() is not None:
-                raise RuntimeError("Signing process exited")
-            # Windows 11 26H2 may report dwState 0/1 for live listeners; the
-            # table stays authoritative for loopback validation when it works,
-            # and the signer's own SIGNER_READY port is the fallback (issue #1).
-            port = (owned_listener(self.process.pid) or self.stdout_port) if os.name == "nt" else self.stdout_port
-            if port:
-                # The signer only exposes /sign (no /health). Prove readiness
-                # with a TCP connect: any accepted loopback connection means the
-                # HTTP listener owned by this PID is up.
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=2):
-                        return f"http://127.0.0.1:{port}"
-                except OSError:
-                    pass
-            stop.wait(.05)
-        raise RuntimeError("Signing startup was interrupted or timed out")
+        try:
+            while time.monotonic() < deadline and not stop.is_set():
+                if process.poll() is not None:
+                    raise SignerStartError("process_exited")
+                # Windows 11 26H2 may report dwState 0/1 for live listeners; the
+                # table stays authoritative for loopback validation when it works,
+                # and the signer's own SIGNER_READY port is the fallback (issue #1).
+                port = (owned_listener(self.process.pid) or self.stdout_port) if os.name == "nt" else self.stdout_port
+                if port:
+                    # The signer only exposes /sign (no /health). Prove readiness
+                    # with a TCP connect: any accepted loopback connection means the
+                    # HTTP listener owned by this PID is up.
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=2):
+                            if stop.is_set():
+                                raise SignerStartError("startup_interrupted")
+                            return f"http://127.0.0.1:{port}"
+                    except OSError:
+                        pass
+                stop.wait(.05)
+            raise SignerStartError("startup_interrupted" if stop.is_set() else "startup_timeout")
+        except Exception as error:
+            self._terminate(process)
+            if self.process is process:
+                self.process = None
+            if isinstance(error, SignerStartError):
+                raise
+            reason = "endpoint_invalid" if "endpoint" in str(error).lower() or "loopback" in str(error).lower() else "startup_failed"
+            raise SignerStartError(reason) from None
 
     def alive(self):
-        return self.process is not None and self.process.poll() is None
+        process = self.process
+        return process is not None and process.poll() is None
+
+    def exit_code(self):
+        process = self.process
+        return None if process is None else process.poll()
 
     def close(self):
         process = self.process
         if process is None:
             return
-        if process.poll() is None:
-            process.terminate()
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=2)
+        self._terminate(process)
+
+
+class SignerStartError(RuntimeError):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def signer_exit_event(code):
+    """Return a fixed, anonymous diagnostic event for a signer exit."""
+    if isinstance(code, int):
+        if -255 <= code < 0:
+            return f"signer_exit_signal_{-code}"
+        if code < 0:
+            code &= 0xffffffff
+        if 0 <= code <= 0xffffffff:
+            return f"signer_exit_code_{code}"
+    return "signer_exit_unknown"
+
+
+def set_signer_url(provider, url):
+    """Point the loaded SDK at the restarted signer, restricted to loopback HTTP."""
+    parsed = urlsplit(str(url))
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not port
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        raise ValueError("Signer endpoint must be loopback HTTP")
+    normalized = f"http://127.0.0.1:{port}"
+    sdk = getattr(provider, "sdk", None)
+    servers = getattr(sdk, "SIGN_SERVERS", None)
+    if not isinstance(servers, list):
+        raise ValueError("Signing client is not configured")
+    lock = getattr(sdk, "_sign_rr_lock", None)
+    if lock is not None:
+        with lock:
+            servers[:] = [normalized]
+    else:
+        servers[:] = [normalized]
+    os.environ["SIGN_SERVER"] = normalized
+    return normalized
+
+
+class SignerWatchdog:
+    """Restart a crashed signer a bounded number of times without killing playback."""
+
+    def __init__(self, signer, update_url, report, *, delays=(0.25, 1.0, 3.0),
+                 healthy_after=10.0, poll_interval=0.25, clock=time.monotonic):
+        self.signer = signer
+        self.update_url = update_url
+        self.report = report
+        self.delays = tuple(max(0.0, float(delay)) for delay in delays)
+        self.healthy_after = max(0.0, float(healthy_after))
+        self.poll_interval = max(0.001, float(poll_interval))
+        self.clock = clock
+
+    @staticmethod
+    def _failure_reason(error):
+        reason = error.reason if isinstance(error, SignerStartError) else "unknown"
+        return reason if re.fullmatch(r"[a-z_]{1,32}", reason) else "unknown"
+
+    def run(self, stop):
+        failures = 0
+        exit_reported = False
+        started = self.clock()
+        while not stop.wait(self.poll_interval):
+            if self.signer.alive():
+                if failures and self.clock() - started >= self.healthy_after:
+                    failures = 0
+                continue
+            if not exit_reported:
+                self.report(signer_exit_event(self.signer.exit_code()))
+                exit_reported = True
+            if failures >= len(self.delays):
+                self.report("signer_unavailable")
+                return False
+            delay = self.delays[failures]
+            failures += 1
+            if stop.wait(delay):
+                return True
+            try:
+                url = self.signer.start(stop)
+                if stop.is_set():
+                    self.signer.close()
+                    return True
+                try:
+                    self.update_url(url)
+                except Exception:
+                    self.signer.close()
+                    if stop.is_set():
+                        return True
+                    self.report("signer_restart_failed_endpoint_rejected")
+                    continue
+            except Exception as error:
+                if stop.is_set():
+                    return True
+                self.report("signer_restart_failed_" + self._failure_reason(error))
+                continue
+            if stop.is_set():
+                self.signer.close()
+                return True
+            exit_reported = False
+            started = self.clock()
+            self.report("signer_restarted")
+        return True
 
 
 def main():
@@ -371,9 +518,30 @@ def main():
     stop, finished = threading.Event(), threading.Event()
     signer = OwnedSigner(runtime)
     state = {"server": None, "provider": None, "media": None, "covers": None}
+    protocol_lock = threading.Lock()
+    shutdown_reported = threading.Event()
+
+    def emit(payload):
+        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        with protocol_lock:
+            try:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                pass
+
+    def report(event):
+        if re.fullmatch(r"[a-z0-9_]{1,64}", event):
+            emit({"type": "diagnostic", "event": event})
+
+    def report_shutdown():
+        stop.set()
+        if not shutdown_reported.is_set():
+            shutdown_reported.set()
+            report("service_shutting_down")
 
     def shutdown():
-        stop.set()
+        report_shutdown()
         signer.close()
         if state["provider"]:
             state["provider"].close()
@@ -392,7 +560,7 @@ def main():
             while os.read(0, 1):
                 pass
         finally:
-            stop.set()
+            report_shutdown()
             # Terminate the signer before waiting for any slow download worker.
             signer.close()
             if state["provider"]:
@@ -415,6 +583,7 @@ def main():
         if stop.is_set():
             return
         provider = Provider.from_runtime(data, runtime, signer_url)
+        set_signer_url(provider, signer_url)
         state["provider"] = provider
         from media import MediaManager
         import uvicorn
@@ -433,16 +602,12 @@ def main():
         def announce():
             while not stop.wait(.02):
                 if server.started:
-                    sys.stdout.write(json.dumps({"type": "ready", "port": port}) + "\n")
-                    sys.stdout.flush()
+                    emit({"type": "ready", "port": port})
                     break
         threading.Thread(target=announce, daemon=True, name="gateway-ready").start()
 
         def signer_watch():
-            while not stop.wait(.25):
-                if not signer.alive():
-                    shutdown()
-                    return
+            SignerWatchdog(signer, lambda url: set_signer_url(provider, url), report).run(stop)
         threading.Thread(target=signer_watch, daemon=True, name="signer-watch").start()
         server.run(sockets=[listener])
     finally:

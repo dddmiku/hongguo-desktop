@@ -21,6 +21,7 @@ export class Supervisor {
   private teardown?: Promise<void>;
   private stopTask?: Promise<void>;
   private closing = new WeakMap<ChildProcessWithoutNullStreams, Promise<void>>();
+  private draining = new WeakSet<ChildProcessWithoutNullStreams>();
   private generation = 0;
   private stopping = false;
   private restarting?: Promise<void>;
@@ -93,7 +94,7 @@ export class Supervisor {
       };
       const timer = setTimeout(() => fail('内容服务启动超时，请在设置里导出诊断后重试'), this.startupTimeoutMs);
       worker.stdout.on('data', (chunk: Buffer) => {
-        if (settled || !current() || this.stopping) return;
+        if (!current()) return;
         buffer += chunk.toString();
         if (buffer.length > 65536) buffer = buffer.slice(-8192);
         let end: number;
@@ -101,9 +102,14 @@ export class Supervisor {
           const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
           try {
             const data = JSON.parse(line);
-            if (data.type === 'ready' && Number.isInteger(data.port) && data.port > 0 && data.port < 65536) {
+            if (!settled && data.type === 'ready' && Number.isInteger(data.port) && data.port > 0 && data.port < 65536) {
               this.port = data.port; clearTimeout(timer); settled = true;
-              this.log('service_ready'); resolve(); return;
+              this.log('service_ready'); resolve(); continue;
+            }
+            if (data.type === 'diagnostic' && typeof data.event === 'string'
+                && /^(?:service_shutting_down|signer_(?:exit_(?:code_[0-9]{1,10}|signal_[0-9]{1,3}|unknown)|restart_failed_[a-z_]{1,32}|restarted|unavailable))$/.test(data.event)) {
+              if (data.event === 'service_shutting_down') this.draining.add(worker);
+              this.log(data.event);
             }
           } catch { /* 只解析协议行，不把潜在账号诊断文本存入日志。 */ }
         }
@@ -162,20 +168,70 @@ export class Supervisor {
   }
 
   async request<T>(route: string, options: { method?: string; body?: unknown; timeout?: number } = {}): Promise<T> {
+    return this.sendRequest(route, options, true);
+  }
+
+  private localNetworkFailure(error: unknown): boolean {
+    if (!(error instanceof Error)) return false;
+    if (error.name === 'TimeoutError' || error.name === 'AbortError' || /timeout/i.test(error.message)) return false;
+    const cause = (error as Error & { cause?: { code?: unknown } }).cause;
+    const code = typeof cause?.code === 'string' ? cause.code : '';
+    if (/timeout/i.test(code)) return false;
+    return error.name === 'TypeError'
+      || /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up/i.test(error.message)
+      || ['ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED'].includes(code);
+  }
+
+  private serviceExitObserved(worker: ChildProcessWithoutNullStreams): boolean {
+    return this.draining.has(worker) || this.exited(worker) || this.child !== worker;
+  }
+
+  private exitRecoveryAllowed(route: string, options: { method?: string }): boolean {
+    const method = String(options.method || 'GET').toUpperCase();
+    return method === 'GET' || (method === 'POST' && route === '/media/session');
+  }
+
+  private async recoverExitedService(worker: ChildProcessWithoutNullStreams): Promise<boolean> {
+    if (this.stopping) return false;
+    if (this.restarting) {
+      try { await this.restarting; } catch { return false; }
+      return !this.stopping;
+    }
+    if (this.child && this.child !== worker && !this.exited(this.child)) return true;
+    try {
+      await this.restart(this.proxyMode);
+      return !this.stopping;
+    } catch {
+      return false;
+    }
+  }
+
+  private async sendRequest<T>(route: string, options: { method?: string; body?: unknown; timeout?: number }, allowExitRecovery: boolean): Promise<T> {
     if (this.restarting) await this.restarting;
     if (this.stopping) throw new Error('客户端正在退出');
     await this.start();
     if (this.stopping) throw new Error('客户端正在退出');
+    const worker = this.child;
     const media=route.startsWith('/media/session'),jobGeneration=++this.requestGeneration;
     const episode=typeof options.body==='object'&&options.body!==null?(options.body as {episode?:number}).episode:undefined;
     const record=(event:PlaybackTraceInput)=>{if(media)try{this.diagnostic?.({...event,stage:'transport',jobGeneration,episode});}catch{}};
     record({stage:'transport',action:options.method==='POST'?'create':options.method==='DELETE'?'release':'read'});
     let response:Response;
-    try{response = await fetch(`http://127.0.0.1:${this.port}${route}`, {
-      method: options.method || 'GET', headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: AbortSignal.timeout(Math.min(options.timeout || 45000, 180000)),
-    });}catch(error){record({stage:'transport',action:this.stopping?'cancel':'error',reason:this.stopping?'released':error instanceof Error&&/timeout/i.test(error.message)?'timeout':'network-failed'});throw error;}
+    try {
+      response = await fetch(`http://127.0.0.1:${this.port}${route}`, {
+        method: options.method || 'GET', headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        signal: AbortSignal.timeout(Math.min(options.timeout || 45000, 180000)),
+      });
+    } catch (error) {
+      record({stage:'transport',action:this.stopping?'cancel':'error',reason:this.stopping?'released':error instanceof Error&&/timeout/i.test(error.message)?'timeout':'network-failed'});
+      if (allowExitRecovery && this.exitRecoveryAllowed(route, options) && worker && !this.stopping
+          && this.localNetworkFailure(error) && this.serviceExitObserved(worker)
+          && await this.recoverExitedService(worker)) {
+        return this.sendRequest(route, options, false);
+      }
+      throw error;
+    }
     record({stage:'transport',action:'response',httpStatus:response.status});
     let data:any;
     try{data=await response.json();}catch{record({stage:'transport',action:this.stopping?'cancel':'error',httpStatus:response.status,reason:this.stopping?'released':'transport-failed'});throw new ContentRequestError('媒体服务返回异常，请重试当前集',response.ok?'protocol':'http',response.status,'MEDIA_RESPONSE_INVALID');}

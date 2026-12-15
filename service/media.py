@@ -20,7 +20,7 @@ from fastapi import Body, HTTPException, Query, Request
 from fastapi.responses import Response
 
 _FILE = re.compile(r"(?:index\.m3u8|init\.mp4|seg[0-9]{6}\.m4s)")
-_KEY = re.compile(r"[0-9a-f]{64}(?:\.part)?")
+_KEY = re.compile(r"[0-9a-f]{64}(?:\.part|\.[0-9a-f]{16}\.part)?")
 _OWNER = "hongguo-media-v1"
 _QUALITIES = {"auto", "1080p", "720p", "540p", "480p", "360p"}
 
@@ -56,6 +56,7 @@ class _Job:
     video_codec: str = ""
     size_bytes: int = 0
     evicting: bool = False
+    wait_for: object = None
 
 
 @dataclass
@@ -173,14 +174,22 @@ class MediaManager:
             job = self.jobs.get(key)
             if job is not None and job.evicting:
                 raise MediaBusy("媒体缓存正在清理，请稍后重试")
+            previous = None
             if job is not None and job.phase in ("error", "cancelled"):
                 if not job.done.is_set():
-                    raise MediaBusy("上一任务正在结束，请稍后重试")
+                    # A cancelled task can still be unwinding an upstream read or
+                    # encoder process. Start a distinct replacement job instead
+                    # of rejecting an immediate retry for the same episode; the
+                    # replacement waits for the old task to finish, and both use
+                    # separate .part directories so cleanup cannot cross.
+                    previous = job
                 job = None
             if job is None:
                 if self.pending >= self.max_pending:
                     raise MediaBusy("媒体队列已满，请稍后重试")
-                job = _Job(key, sid, episode, quality, self.root / (key + ".part"), accept_hevc=accept_hevc)
+                directory = self.root / f"{key}.{uuid.uuid4().hex[:16]}.part"
+                job = _Job(key, sid, episode, quality, directory, accept_hevc=accept_hevc,
+                           wait_for=previous)
                 self.jobs[key] = job
                 self.pending += 1
                 job.future = self.pool.submit(self._run, job)
@@ -330,6 +339,10 @@ class MediaManager:
     def _run(self, job):
         source = None
         try:
+            if job.wait_for is not None:
+                while not job.wait_for.done.wait(.05):
+                    if job.stop.is_set():
+                        raise MediaCancelled()
             if job.stop.is_set():
                 raise MediaCancelled()
             source = Path(self.provider.source(job.series_id, job.episode, job.quality,

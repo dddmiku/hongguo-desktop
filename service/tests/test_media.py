@@ -110,18 +110,26 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(manager.cache_status()["active"], 0)
         self.assertFalse(list(manager.root.glob("*.part")))
 
-    def test_cancelled_source_finishing_returns_busy_not_resource_not_found_then_can_play(self):
+    def test_cancelled_source_finishing_is_replaced_without_429_or_concurrent_work(self):
         from gateway import create_app
         import secrets
 
         class FinishingSource(Provider):
             def source(self, sid, episode, quality, cancelled):
+                with self.guard:
+                    self.calls += 1
+                    self.active += 1
+                    self.peak = max(self.peak, self.active)
                 self.started.set()
-                if not self.release.wait(3):
-                    raise RuntimeError("test cancellation gate timed out")
-                if cancelled():
-                    raise RuntimeError("cancelled source")
-                return self.path
+                try:
+                    if not self.release.wait(3):
+                        raise RuntimeError("test cancellation gate timed out")
+                    if cancelled():
+                        raise RuntimeError("cancelled source")
+                    return self.path
+                finally:
+                    with self.guard:
+                        self.active -= 1
 
         provider = FinishingSource(self.source, hold=True)
         manager = self.manager(provider)
@@ -135,18 +143,40 @@ class MediaTests(unittest.TestCase):
             self.assertTrue(provider.started.wait(2))
             cancelled = client.delete("/media/session/" + first.json()["id"], headers=headers)
             self.assertEqual(cancelled.status_code, 200)
-            busy = client.post("/media/session", json=payload, headers=headers)
-            self.assertEqual(busy.status_code, 429)
-            self.assertEqual(busy.headers.get("Retry-After"), "1")
-            self.assertEqual(busy.json()["error"]["code"], "MEDIA_BUSY")
-            self.assertIn("上一任务正在结束", busy.json()["error"]["message"])
+            replacement = client.post("/media/session", json=payload, headers=headers)
+            self.assertEqual(replacement.status_code, 200)
+            first_job = manager.sessions[first.json()["id"]].job
+            replacement_job = manager.sessions[replacement.json()["id"]].job
+            self.assertIsNot(first_job, replacement_job)
+            self.assertIs(replacement_job.wait_for, first_job)
+            self.assertNotEqual(first_job.directory, replacement_job.directory)
+            self.assertEqual(provider.calls, 1, "replacement must wait for the cancelled task")
+            self.assertEqual(provider.peak, 1)
             provider.release.set()
             wait_for(lambda: manager.pending == 0)
-            second = client.post("/media/session", json=payload, headers=headers)
-            self.assertEqual(second.status_code, 200)
-            wait_for(lambda: manager.get(second.json()["id"])["phase"] == "complete")
+            wait_for(lambda: manager.get(replacement.json()["id"])["phase"] == "complete")
+            self.assertEqual(provider.calls, 2)
+            self.assertEqual(provider.peak, 1)
+            self.assertFalse(first_job.directory.exists())
+            self.assertTrue((manager.root / replacement_job.key).is_dir())
         finally:
             provider.release.set()
+
+    def test_cancelled_replacement_never_starts_or_removes_old_work(self):
+        provider = Provider(self.source, hold=True)
+        manager = self.manager(provider)
+        first = manager.create("12345678", 1)
+        self.assertTrue(provider.started.wait(2))
+        manager.cancel(first["id"])
+        replacement = manager.create("12345678", 1)
+        replacement_job = manager.sessions[replacement["id"]].job
+        manager.cancel(replacement["id"])
+        provider.release.set()
+        wait_for(lambda: manager.pending == 0)
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(provider.peak, 1)
+        self.assertEqual(replacement_job.phase, "cancelled")
+        self.assertFalse(replacement_job.directory.exists())
 
     def test_permission_failure_preserves_fixed_business_reason_without_raw_source_details(self):
         from provider import ProviderError
@@ -452,11 +482,15 @@ class MediaTests(unittest.TestCase):
         own_partial = manager.root / ("a" * 64 + ".part")
         own_partial.mkdir()
         (own_partial / "part").write_text("owned")
+        current_partial = manager.root / ("b" * 64 + "." + "c" * 16 + ".part")
+        current_partial.mkdir()
+        (current_partial / "part").write_text("owned")
         foreign = manager.root / "user-files"
         foreign.mkdir()
         (foreign / "note.txt").write_text("keep")
         restored = self.manager()
         self.assertFalse(own_partial.exists())
+        self.assertFalse(current_partial.exists())
         self.assertTrue((foreign / "note.txt").exists())
         self.assertEqual(restored.create("12345678", 1)["phase"], "complete")
         self.assertEqual(restored.provider.calls, 0)
