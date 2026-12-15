@@ -1,5 +1,5 @@
 """Catch request-body/signature divergence and loss of mobile playback identity."""
-import ast,base64,ctypes,gzip,hashlib,json,re,socket,struct,time,types,unittest
+import ast,base64,ctypes,gzip,hashlib,json,os,re,socket,struct,sys,threading,time,types,unittest
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -126,6 +126,133 @@ class SignerPortDiscoveryTests(unittest.TestCase):
         source=(ROOT/'service/gateway.py').read_text(encoding='utf-8')
         self.assertNotIn('sys.stdin.buffer.read(1)', source)
         self.assertIn('while os.read(0, 1):', source)
+
+
+class SignerRecoveryTests(unittest.TestCase):
+    def gateway(self):
+        path = str(ROOT / 'service')
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        import gateway
+        return gateway
+
+    def test_exit_codes_become_fixed_anonymous_diagnostics(self):
+        gateway = self.gateway()
+        self.assertEqual(gateway.signer_exit_event(70), 'signer_exit_code_70')
+        self.assertEqual(gateway.signer_exit_event(3221225477), 'signer_exit_code_3221225477')
+        self.assertEqual(gateway.signer_exit_event(-1073741819), 'signer_exit_code_3221225477')
+        self.assertEqual(gateway.signer_exit_event(-9), 'signer_exit_signal_9')
+        self.assertEqual(gateway.signer_exit_event(None), 'signer_exit_unknown')
+        self.assertEqual(gateway.signer_exit_event('not-a-code'), 'signer_exit_unknown')
+
+    def test_restarted_signer_endpoint_must_be_loopback_http(self):
+        gateway = self.gateway()
+        sdk = types.SimpleNamespace(SIGN_SERVERS=['http://127.0.0.1:1'], _sign_rr_lock=threading.Lock())
+        provider = types.SimpleNamespace(sdk=sdk)
+        previous = os.environ.get('SIGN_SERVER')
+        try:
+            self.assertEqual(gateway.set_signer_url(provider, 'http://127.0.0.1:23456/'),
+                             'http://127.0.0.1:23456')
+            self.assertEqual(sdk.SIGN_SERVERS, ['http://127.0.0.1:23456'])
+            self.assertEqual(os.environ['SIGN_SERVER'], 'http://127.0.0.1:23456')
+            for rejected in (
+                'http://192.168.1.5:23456', 'https://127.0.0.1:23456', 'http://localhost:23456',
+                'http://127.0.0.1:0', 'http://127.0.0.1:70000', 'http://user@127.0.0.1:23456',
+                'http://127.0.0.1:23456/path', 'http://127.0.0.1:23456?query=1',
+            ):
+                with self.subTest(rejected=rejected), self.assertRaises(ValueError):
+                    gateway.set_signer_url(provider, rejected)
+                self.assertEqual(sdk.SIGN_SERVERS, ['http://127.0.0.1:23456'])
+        finally:
+            if previous is None:
+                os.environ.pop('SIGN_SERVER', None)
+            else:
+                os.environ['SIGN_SERVER'] = previous
+
+    def test_watchdog_restarts_once_and_rewrites_loopback_url(self):
+        gateway = self.gateway()
+        class FakeSigner:
+            starts = 0
+            running = False
+            def alive(self): return self.running
+            def exit_code(self): return 70
+            def start(self, stop):
+                self.starts += 1
+                self.running = True
+                return 'http://127.0.0.1:49152'
+            def close(self): self.running = False
+        signer = FakeSigner()
+        stop, events, urls = threading.Event(), [], []
+        def report(event):
+            events.append(event)
+            if event == 'signer_restarted':
+                stop.set()
+        watchdog = gateway.SignerWatchdog(
+            signer, urls.append, report,
+            delays=(0.001, 0.002, 0.003), poll_interval=0.001,
+        )
+        self.assertTrue(watchdog.run(stop))
+        self.assertEqual(signer.starts, 1)
+        self.assertEqual(urls, ['http://127.0.0.1:49152'])
+        self.assertEqual(events, ['signer_exit_code_70', 'signer_restarted'])
+
+    def test_watchdog_has_bounded_backoff_and_reports_terminal_unavailable(self):
+        gateway = self.gateway()
+        class DeadSigner:
+            starts = 0
+            def alive(self): return False
+            def exit_code(self): return 3221225477
+            def start(self, stop):
+                self.starts += 1
+                raise gateway.SignerStartError('runtime_missing')
+            def close(self): pass
+        signer, events = DeadSigner(), []
+        watchdog = gateway.SignerWatchdog(
+            signer, lambda url: None, events.append,
+            delays=(0.001, 0.001, 0.001), poll_interval=0.001,
+        )
+        self.assertFalse(watchdog.run(threading.Event()))
+        self.assertEqual(signer.starts, 3)
+        self.assertEqual(events, [
+            'signer_exit_code_3221225477',
+            'signer_restart_failed_runtime_missing',
+            'signer_restart_failed_runtime_missing',
+            'signer_restart_failed_runtime_missing',
+            'signer_unavailable',
+        ])
+
+    def test_watchdog_closes_rejected_non_loopback_restart_endpoint(self):
+        gateway = self.gateway()
+        class FakeSigner:
+            starts = 0
+            closed = 0
+            running = False
+            def alive(self): return self.running
+            def exit_code(self): return 70
+            def start(self, stop):
+                self.starts += 1
+                self.running = True
+                return 'http://192.168.1.9:49152'
+            def close(self):
+                self.closed += 1
+                self.running = False
+        signer, events = FakeSigner(), []
+        sdk = types.SimpleNamespace(SIGN_SERVERS=['http://127.0.0.1:1'], _sign_rr_lock=threading.Lock())
+        provider = types.SimpleNamespace(sdk=sdk)
+        watchdog = gateway.SignerWatchdog(
+            signer, lambda url: gateway.set_signer_url(provider, url), events.append,
+            delays=(0.001, 0.001), poll_interval=0.001,
+        )
+        self.assertFalse(watchdog.run(threading.Event()))
+        self.assertEqual(signer.starts, 2)
+        self.assertEqual(signer.closed, 2)
+        self.assertEqual(sdk.SIGN_SERVERS, ['http://127.0.0.1:1'])
+        self.assertEqual(events, [
+            'signer_exit_code_70',
+            'signer_restart_failed_endpoint_rejected',
+            'signer_restart_failed_endpoint_rejected',
+            'signer_unavailable',
+        ])
 
 
 class PlaybackQueryTests(unittest.TestCase):
