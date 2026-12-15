@@ -243,7 +243,7 @@ class CatalogCache:
                 return
             now = time.time()
             for key, entry in list(saved["entries"].items())[-capacity:]:
-                if key not in {"discover:" + genre for genre in GENRES} or not isinstance(entry, dict):
+                if not isinstance(key, str) or not re.fullmatch(r"discover:(?:short_play|comic_series|ai_series)(?::[01])?", key) or not isinstance(entry, dict):
                     continue
                 at = float(entry.get("at", 0))
                 if not math.isfinite(at) or not 0 <= now - at <= max_age:
@@ -538,6 +538,13 @@ class Provider:
         return genre
 
     @staticmethod
+    def _gender(value):
+        gender = str(value or "")
+        if gender not in {"", "0", "1"}:
+            raise ProviderError("INPUT_INVALID", "内容受众偏好不正确", 400)
+        return gender
+
+    @staticmethod
     def _list(rows):
         result, seen = [], set()
         for row in rows or []:
@@ -550,15 +557,20 @@ class Provider:
                 result.append(series)
         return result
 
-    def home(self, genre="short_play", cursor="", mode="discover", refresh=False):
+    def home(self, genre="short_play", cursor="", mode="discover", refresh=False, gender=""):
         self._genre(genre)
         if mode not in {"discover", "recommend"}:
             raise ProviderError("INPUT_INVALID", "推荐页面不正确", 400)
+        gender = self._gender(gender)
         if mode == "discover" or genre != "short_play":
-            page = self.catalog_cache.get("discover:" + genre,
-                lambda: self._read("读取片单", lambda: self._list(self.sdk.browse(genre, sort="hot_score", max_items=30))),
+            key = "discover:" + genre + (":" + gender if gender else "")
+            options = {"gender": gender} if gender else {}
+            page = self.catalog_cache.get(key,
+                lambda: self._read("读取片单", lambda: self._list(self.sdk.browse(genre, sort="hot_score", max_items=30, **options))),
                 refresh=refresh)
             return {**page, "hasMore": False, "cursor": ""}
+        if gender:
+            return self._gender_recommend(genre, gender, cursor, refresh)
         session, offset = "", 0
         if cursor:
             try:
@@ -580,6 +592,49 @@ class Provider:
                     "offset": next_offset}, separators=(",", ":")).encode()).decode().rstrip("=")
         return {"items": items, "hasMore": bool(items) and next_offset > offset,
                 "cursor": next_cursor if next_offset > offset else ""}
+
+    def _gender_recommend(self, genre, gender, cursor, refresh):
+        if not isinstance(cursor, str) or len(cursor) > 1024:
+            raise ProviderError("INPUT_INVALID", "推荐游标已失效，请刷新", 400)
+        page_reader = getattr(self.sdk, "browse_page", None)
+        if not page_reader:
+            key = ("home-gender-fallback", genre, gender)
+            if refresh:
+                self.cache.invalidate(key)
+            def read():
+                if cursor:
+                    raise ProviderError("CURSOR_EXPIRED", "推荐片单已更新，请刷新后继续", 400)
+                rows = self._read("读取推荐", lambda: self.sdk.browse(
+                    genre, sort="hot_score", gender=gender, max_items=30))
+                return {"items": self._list(rows), "hasMore": False, "cursor": ""}
+            return self.cache.get(key, 30, read)
+        key = ("home-gender-page", genre, gender, cursor)
+        if refresh:
+            self.cache.invalidate(key)
+        def load():
+            offset, shown = 0, []
+            if cursor:
+                old = self.cache.get(("home-gender-cursor", cursor), PAGINATION_TTL_SECONDS, lambda: None)
+                if not isinstance(old, dict) or old.get("scope") != [genre, gender]:
+                    raise ProviderError("CURSOR_EXPIRED", "推荐片单已更新，请刷新后继续", 400)
+                try:
+                    offset, shown = int(old["offset"]), list(old["shown"])
+                except (KeyError, TypeError, ValueError):
+                    raise ProviderError("CURSOR_EXPIRED", "推荐片单已更新，请刷新后继续", 400) from None
+                if offset < 0 or offset > 10000 or len(shown) > 500 or any(not isinstance(item, str) for item in shown):
+                    raise ProviderError("CURSOR_EXPIRED", "推荐片单已更新，请刷新后继续", 400)
+            data = self._read("读取推荐", lambda: page_reader(
+                genre, sort="hot_score", offset=offset, shown=shown, gender=gender))
+            items = self._list(data.get("items") or [])
+            has_more = bool(data.get("hasMore")) and bool(items)
+            next_cursor = ""
+            if has_more:
+                next_cursor = secrets.token_hex(12)
+                state = {"scope": [genre, gender], "offset": data.get("offset", offset + len(items)),
+                         "shown": data.get("shown", shown)}
+                self.cache.get(("home-gender-cursor", next_cursor), PAGINATION_TTL_SECONDS, lambda: state)
+            return {"items": items, "hasMore": has_more, "cursor": next_cursor}
+        return self.cache.get(key, 30, load)
 
     def search(self, query, cursor='', refresh=False):
         query = str(query or "").strip()
@@ -668,13 +723,14 @@ class Provider:
                     **({'warning': '部分搜索结果暂未补齐'} if not getattr(rows, 'complete', True) else {})}
         return self.cache.get(('suggestions', query), 30, load, cacheable=lambda result: 'warning' not in result)
 
-    def rank(self, board="hot", genre="short_play", cursor="", refresh=False, limit=None):
+    def rank(self, board="hot", genre="short_play", cursor="", refresh=False, limit=None, gender=""):
         if genre != "series":
             self._genre(genre)
         if board not in ({"recommend", "new"} if genre == "series" else {"hot", "new", "recommend"}):
             raise ProviderError("INPUT_INVALID", "榜单不正确", 400)
         if not isinstance(cursor, str) or len(cursor) > 80:
             raise ProviderError("INPUT_INVALID", "榜单分页不正确", 400)
+        gender = self._gender(gender)
         if genre == "series":
             if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50):
                 raise ProviderError("INPUT_INVALID", "榜单每页数量不正确", 400)
@@ -682,10 +738,14 @@ class Provider:
         if cursor:
             raise ProviderError("INPUT_INVALID", "这项榜单暂不支持分页", 400)
         def read():
-            rows = self.sdk.rank(board, limit=50) if genre == "comic_series" else self.sdk.browse(
-                    genre, sort="online_time" if board == "new" else "hot_score", max_items=50)
+            if genre == "comic_series" and not gender:
+                rows = self.sdk.rank(board, limit=50)
+            else:
+                options = {"gender": gender} if gender else {}
+                rows = self.sdk.browse(genre, sort="online_time" if board == "new" else "hot_score",
+                                       max_items=50, **options)
             return self._list(rows)
-        key = ("rank", board, genre)
+        key = ("rank", board, genre, gender)
         if refresh:
             self.cache.invalidate(key)
         return {"items": self.cache.get(key, 120, lambda: self._read("读取排行榜", read))}

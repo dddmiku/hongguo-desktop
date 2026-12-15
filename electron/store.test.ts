@@ -1,6 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import {Store,mergeHistory,validateSettings} from './store';
-import {mkdtemp,rm,readFile,mkdir} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,writeFile,mkdir} from 'node:fs/promises';
 import path from 'node:path';
 import type {HistoryItem,Series} from '../shared/contracts';
 const series:Series={id:'1234567890123456789',title:'测试剧',cover:'',intro:'',totalEpisodes:30,tags:[],actors:[]};
@@ -32,6 +32,28 @@ describe('本机存储',()=>{
       expect(reloaded.settings().proxyMode).toBe('system');
       reloaded.close();
     } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+  it('内容偏好只接受全部/男频/女频，旧设置回落全部并持久化', async () => {
+    expect(validateSettings({ contentGender: 'all' })).toEqual({ contentGender: 'all' });
+    expect(validateSettings({ contentGender: 'male' })).toEqual({ contentGender: 'male' });
+    expect(validateSettings({ contentGender: 'female' })).toEqual({ contentGender: 'female' });
+    expect(validateSettings({ contentGender: 'other' as never })).toEqual({});
+    const root = path.resolve('_work');
+    await mkdir(root, { recursive: true });
+    const dir = await mkdtemp(path.join(root, 'gender-settings-'));
+    const file = path.join(dir, 'library.json');
+    try {
+      await writeFile(file, JSON.stringify({ schema: 2, settings: { theme: 'light' }, libraries: {}, outbox: {} }), 'utf8');
+      const store = new Store(file);
+      await store.load();
+      expect(store.settings().contentGender).toBe('all');
+      await store.saveSettings({ contentGender: 'female' });
+      const reloaded = new Store(file);
+      await reloaded.load();
+      expect(reloaded.settings().contentGender).toBe('female');
+      reloaded.close();
+      store.close();
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
   it('云端收藏缺少演员时保留本机演员，仍按云端确定收藏成员', async () => {
     const root = path.resolve('_work');

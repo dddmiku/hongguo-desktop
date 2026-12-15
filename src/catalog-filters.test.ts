@@ -115,4 +115,43 @@ describe('真实分类查询与返回状态', () => {
     expect(items[0].id).toBe('category_0');
     expect(prioritizeCategoryOptions(items, 'missing')).toEqual(items);
   });
+  it('全局受众映射为真实请求参数，只在发现、推荐和非系列榜单追加', async () => {
+    const { catalogRankRoute, catalogRoute, contentGenderFilter } = await import('./catalog-filters');
+    expect(contentGenderFilter('all')).toBe('');
+    expect(contentGenderFilter('male')).toBe('1');
+    expect(contentGenderFilter('female')).toBe('0');
+    expect(catalogRoute('discover', '', 'short_play', selected, 'short_play', '1'))
+      .toBe('/catalog/home?genre=short_play&mode=discover&gender=1');
+    expect(catalogRoute('recommend', '', 'short_play', selected, 'short_play', '0'))
+      .toBe('/catalog/home?genre=short_play&mode=recommend&gender=0');
+    expect(catalogRoute('rank', '', 'short_play', selected, 'short_play', '1'))
+      .toBe('/catalog/rank?board=hot&genre=short_play&gender=1');
+    expect(catalogRoute('rank', '', 'short_play', selected, 'series', '1'))
+      .toBe('/catalog/rank?board=recommend&genre=series');
+    expect(catalogRankRoute('new', 'comic_series', '0'))
+      .toBe('/catalog/rank?board=new&genre=comic_series&gender=0');
+    expect(catalogRankRoute('new', 'series', '0'))
+      .toBe('/catalog/rank?board=new&genre=series');
+  });
+  it('探索片库默认跟随全局受众，手动选择后独立于全局设置', async () => {
+    let helper = await import('./catalog-filters');
+    const initial = helper.readCatalogSelection('browse:short_play');
+    expect(helper.resolveCatalogSelection(initial, 'all').gender).toBe('');
+    expect(helper.resolveCatalogSelection(initial, 'male').gender).toBe('1');
+    expect(helper.resolveCatalogSelection(initial, 'female').gender).toBe('0');
+    const themed = helper.updateCatalogSelection(initial, { theme: 'cate_5000' });
+    expect(themed.genderManual).toBeUndefined();
+    expect(helper.resolveCatalogSelection(themed, 'female').gender).toBe('0');
+    const manualMale = helper.updateCatalogSelection(initial, { gender: '1' });
+    expect(manualMale.genderManual).toBe(true);
+    expect(helper.resolveCatalogSelection(manualMale, 'female').gender).toBe('1');
+    const manualAll = helper.updateCatalogSelection(manualMale, { gender: '' });
+    expect(manualAll.genderManual).toBe(true);
+    expect(helper.resolveCatalogSelection(manualAll, 'female').gender).toBe('');
+    helper.saveCatalogSelection('browse:short_play', manualAll);
+    vi.resetModules();
+    helper = await import('./catalog-filters');
+    expect(helper.readCatalogSelection('browse:short_play')).toMatchObject({ gender: '', genderManual: true });
+    expect(helper.resolveCatalogSelection(helper.readCatalogSelection('browse:short_play'), 'female').gender).toBe('');
+  });
 });

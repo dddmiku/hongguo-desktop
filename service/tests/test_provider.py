@@ -222,6 +222,57 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.provider.home("short_play", mode="recommend")["items"][0]["id"], "34567890")
         self.sdk.feed.assert_called_once()
 
+    def test_content_gender_reaches_discover_and_rank_with_separate_caches(self):
+        self.sdk.browse.side_effect = lambda *args, **kwargs: [{
+            "series_id": "12345678" if kwargs.get("gender") == "1" else "23456789",
+            "title": "男频剧" if kwargs.get("gender") == "1" else "女频剧"}]
+        male = self.provider.home("short_play", gender="1")
+        female = self.provider.home("short_play", gender="0")
+        self.assertEqual(male["items"][0]["title"], "男频剧")
+        self.assertEqual(female["items"][0]["title"], "女频剧")
+        self.assertEqual(self.sdk.browse.call_args_list[0].kwargs["gender"], "1")
+        self.assertEqual(self.sdk.browse.call_args_list[1].kwargs["gender"], "0")
+        self.provider.rank("hot", "short_play", gender="0")
+        self.assertEqual(self.sdk.browse.call_args.kwargs["gender"], "0")
+        self.sdk.rank = Mock(return_value=[{"series_id": "23456789", "title": "女频漫剧"}])
+        ranked = self.provider.rank("new", "comic_series", gender="0")
+        self.assertEqual(ranked["items"][0]["title"], "女频剧")
+        self.sdk.rank.assert_not_called()
+        self.assertEqual(self.sdk.browse.call_args.kwargs["gender"], "0")
+        self.assertEqual(self.sdk.browse.call_args.kwargs["sort"], "online_time")
+        calls = self.sdk.browse.call_count
+        with self.assertRaises(ProviderError):
+            self.provider.home("short_play", gender="2")
+        with self.assertRaises(ProviderError):
+            self.provider.rank("hot", "short_play", gender="all")
+        self.assertEqual(self.sdk.browse.call_count, calls)
+
+    def test_gendered_recommendation_uses_category_pages_instead_of_unfiltered_feed(self):
+        self.sdk.browse_page = Mock(return_value={
+            "items": [{"series_id": "12345678", "title": "女频推荐"}],
+            "offset": 18, "shown": ["12345678"], "hasMore": True})
+        first = self.provider.home("short_play", mode="recommend", gender="0")
+        self.assertEqual(first["items"][0]["title"], "女频推荐")
+        self.assertTrue(first["hasMore"])
+        self.assertTrue(first["cursor"])
+        self.sdk.feed.assert_not_called()
+        self.assertEqual(self.sdk.browse_page.call_args.kwargs,
+                         {"sort": "hot_score", "offset": 0, "shown": [], "gender": "0"})
+        self.provider.home("short_play", mode="recommend", gender="0", cursor=first["cursor"])
+        self.assertEqual(self.sdk.browse_page.call_args.kwargs["offset"], 18)
+        self.assertEqual(self.sdk.browse_page.call_args.kwargs["shown"], ["12345678"])
+        self.assertEqual(self.sdk.browse_page.call_args.kwargs["gender"], "0")
+        calls = self.sdk.browse_page.call_count
+        with self.assertRaises(ProviderError) as error:
+            self.provider.home("short_play", mode="recommend", gender="1", cursor=first["cursor"])
+        self.assertEqual(error.exception.code, "CURSOR_EXPIRED")
+        self.assertEqual(self.sdk.browse_page.call_count, calls)
+
+    def test_gendered_recommendation_falls_back_to_one_shot_browse_for_legacy_sdk(self):
+        self.provider.home("short_play", mode="recommend", gender="1")
+        self.sdk.feed.assert_not_called()
+        self.sdk.browse.assert_called_once_with("short_play", sort="hot_score", gender="1", max_items=30)
+
     def test_series_ranking_is_a_rank_only_official_category(self):
         self.sdk.api = Mock(return_value={"code": 0, "data": {"cell_view": {
             "cell_data": [{"video_data": [{"series_id": "12345678", "title": "测试系列",
@@ -943,6 +994,19 @@ class CatalogCacheTests(unittest.TestCase):
         self.assertFalse(self.cache().values)
         self.path.write_text(json.dumps({"schema": 1, "entries": {"recommend:account-id": {"at": time.time(), "items": [self.row]}}}), encoding="utf-8")
         self.assertFalse(self.cache().values)
+        self.path.write_text(json.dumps({"schema": 1, "entries": {"discover:short_play:2": {"at": time.time(), "items": [self.row]}}}), encoding="utf-8")
+        self.assertFalse(self.cache().values)
+
+    def test_gender_variant_is_restored_as_public_discovery_cache(self):
+        self.path.write_text(json.dumps({"schema": 1, "entries": {
+            "discover:short_play:1": {"at": time.time(), "items": [self.row]},
+            "discover:comic_series:0": {"at": time.time(), "items": [{**self.row, "id": "23456789"}]},
+        }}), encoding="utf-8")
+        cache = self.cache()
+        loader = Mock(side_effect=RuntimeError("network disconnected"))
+        self.assertTrue(cache.get("discover:short_play:1", loader)["cached"])
+        self.assertTrue(cache.get("discover:comic_series:0", loader)["cached"])
+        loader.assert_not_called()
 
     def test_cache_omits_credentials_and_has_finite_capacity(self):
         cache = self.cache(capacity=2)
@@ -1033,6 +1097,15 @@ class GatewayTests(unittest.TestCase):
         client = TestClient(create_app(provider, self.token))
         self.assertEqual(client.get("/catalog/home?refresh=true", headers=self.headers).status_code, 200)
         provider.home.assert_called_once_with("short_play", "", "discover", refresh=True)
+
+    def test_home_and_rank_forward_content_gender_only_when_supplied(self):
+        provider = types.SimpleNamespace(home=Mock(return_value={"items": []}),
+                                         rank=Mock(return_value={"items": []}))
+        client = TestClient(create_app(provider, self.token))
+        self.assertEqual(client.get("/catalog/home?gender=0", headers=self.headers).status_code, 200)
+        provider.home.assert_called_once_with("short_play", "", "discover", refresh=False, gender="0")
+        self.assertEqual(client.get("/catalog/rank?genre=short_play&board=hot&gender=1", headers=self.headers).status_code, 200)
+        provider.rank.assert_called_once_with("hot", "short_play", "", refresh=False, limit=None, gender="1")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-import type { Genre } from '../shared/contracts';
+import type { ContentGender, Genre } from '../shared/contracts';
 import type { CatalogFilterGroup, CatalogFilterOption, CatalogFilters } from './catalog-cache';
 
 export type CatalogPage = 'discover' | 'recommend' | 'rank' | 'browse' | 'search';
@@ -6,7 +6,7 @@ export type RankGenre = Genre | 'series';
 export function rankBoards(genre: RankGenre): { id: 'hot' | 'new' | 'recommend'; title: string }[] {
   return genre === 'series' ? [{ id: 'recommend', title: '推荐榜' }, { id: 'new', title: '新季榜' }] : [{ id: 'hot', title: '热播榜' }, { id: 'new', title: '新剧榜' }];
 }
-export interface CatalogSelection { board: string; sort: string; theme: string; setting: string; background: string; gender: string; days: string; status: string; style: string; expanded: boolean; }
+export interface CatalogSelection { board: string; sort: string; theme: string; setting: string; background: string; gender: string; genderManual?: boolean; days: string; status: string; style: string; expanded: boolean; }
 export type CategoryKey = 'theme' | 'setting' | 'background' | 'gender' | 'days' | 'status' | 'style';
 export const categoryKeys: Record<string, CategoryKey> = { category_dim_theme: 'theme', category_dim_role: 'setting', category_dim_epoch: 'background', gender: 'gender', online_time: 'days', creation_status: 'status', category_dim_art_style: 'style' };
 const defaults: CatalogSelection = { board: 'hot', sort: 'hot_score', theme: '', setting: '', background: '', gender: '', days: '', status: '', style: '', expanded: false };
@@ -29,6 +29,7 @@ export function readCatalogSelection(scope: string): CatalogSelection {
         for (const field of ['theme', 'setting', 'background', 'gender', 'days', 'status', 'style'] as const) if (typeof value[field] === 'string' && /^[A-Za-z0-9_-]{0,80}$/.test(value[field])) clean[field] = value[field];
         if (['hot_score', 'online_time', 'hot_collect'].includes(value.sort)) clean.sort = value.sort;
         if (rankBoards(key === 'rank:series' ? 'series' : 'short_play').some(board => board.id === value.board)) clean.board = value.board;
+        if (value.genderManual === true) clean.genderManual = true;
         clean.expanded = value.expanded === true;
         preferences.set(key.slice(0, 80), clean);
       }
@@ -39,9 +40,31 @@ export function readCatalogSelection(scope: string): CatalogSelection {
 
 export function saveCatalogSelection(scope: string, value: CatalogSelection) {
   if (scope.startsWith('discover:')) return;
-  preferences.delete(scope); preferences.set(scope, { ...value });
+  const clean = { ...value };
+  if (clean.genderManual !== true) delete clean.genderManual;
+  preferences.delete(scope); preferences.set(scope, clean);
   while (preferences.size > 16) preferences.delete(preferences.keys().next().value!);
   try { localStorage.setItem(STORAGE, JSON.stringify([...preferences])); } catch { /* Navigation still retains in memory. */ }
+}
+
+export function contentGenderFilter(value: ContentGender | undefined): string {
+  return value === 'male' ? '1' : value === 'female' ? '0' : '';
+}
+
+/** Manual audience selection wins; otherwise the library follows the global preference. */
+export function resolveCatalogSelection(value: CatalogSelection, preference: ContentGender = 'all'): CatalogSelection {
+  const manual = value.genderManual === true || (value.genderManual === undefined && !!value.gender);
+  return manual ? value : { ...value, gender: contentGenderFilter(preference) };
+}
+
+/** Keep inherited audience out of stored filters; only an explicit audience click marks it manual. */
+export function updateCatalogSelection(current: CatalogSelection, patch: Partial<CatalogSelection>): CatalogSelection {
+  const value = { ...current, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'gender')) {
+    if (patch.genderManual === false) delete value.genderManual;
+    else value.genderManual = true;
+  }
+  return value;
 }
 
 export function catalogGroups(filters?: CatalogFilters): CatalogFilterGroup[] {
@@ -62,12 +85,16 @@ export function prioritizeCategoryOptions(options: CatalogFilterOption[], select
   return current ? [current, ...options.filter(option => option !== current)] : [...options];
 }
 
-export function catalogRoute(page: CatalogPage, query: string, genre: Genre, value: CatalogSelection, rankGenre: RankGenre = genre) {
+export function catalogRoute(page: CatalogPage, query: string, genre: Genre, value: CatalogSelection, rankGenre: RankGenre = genre, gender = '') {
   if (page === 'search') return `/catalog/search?q=${encodeURIComponent(query)}`;
-  if (page === 'rank') return `/catalog/rank?board=${rankGenre === 'series' && value.board !== 'new' ? 'recommend' : value.board}&genre=${rankGenre}`;
+  if (page === 'rank') return catalogRankRoute(rankGenre === 'series' && value.board !== 'new' ? 'recommend' : value.board, rankGenre, gender);
   if (page === 'browse') {
     const base = `/catalog/browse?genre=${genre}&sort=${value.sort}&theme=${encodeURIComponent(value.theme)}&setting=${encodeURIComponent(value.setting)}&background=${encodeURIComponent(value.background)}`;
     return base + (['gender', 'days', 'status', 'style'] as const).filter(key => !!value[key]).map(key => `&${key}=${encodeURIComponent(value[key])}`).join('');
   }
-  return `/catalog/home?genre=${genre}&mode=${page === 'recommend' ? 'recommend' : 'discover'}`;
+  return `/catalog/home?genre=${genre}&mode=${page === 'recommend' ? 'recommend' : 'discover'}` + (gender ? `&gender=${encodeURIComponent(gender)}` : '');
+}
+
+export function catalogRankRoute(board: string, genre: RankGenre, gender = '') {
+  return `/catalog/rank?board=${board}&genre=${genre}` + (gender && genre !== 'series' ? `&gender=${encodeURIComponent(gender)}` : '');
 }

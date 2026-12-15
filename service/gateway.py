@@ -110,8 +110,10 @@ def create_app(provider, token, media_manager=None, signer_ok=lambda: True, cove
 
     @app.get("/catalog/home")
     def home(genre: str = Query("short_play", max_length=32), cursor: str = Query("", max_length=1024),
-             mode: str = Query("discover", max_length=32), refresh: bool = Query(False)):
-        return provider.home(genre, cursor, mode, refresh=refresh)
+             mode: str = Query("discover", max_length=32), refresh: bool = Query(False),
+             gender: str = Query("", max_length=80)):
+        options = {"gender": gender} if gender else {}
+        return provider.home(genre, cursor, mode, refresh=refresh, **options)
 
     @app.get("/catalog/search")
     def search(q: str = Query(..., min_length=1, max_length=80),cursor: str=Query('',max_length=80),refresh:bool=Query(False)):
@@ -124,8 +126,9 @@ def create_app(provider, token, media_manager=None, signer_ok=lambda: True, cove
     @app.get("/catalog/rank")
     def rank(board: str = Query("hot", max_length=32), genre: str = Query("short_play", max_length=32),
              cursor: str = Query("", max_length=80), refresh: bool = Query(False),
-             limit: int | None = Query(None, ge=1, le=50)):
-        return provider.rank(board, genre, cursor, refresh=refresh, limit=limit)
+             limit: int | None = Query(None, ge=1, le=50), gender: str = Query("", max_length=80)):
+        options = {"gender": gender} if gender else {}
+        return provider.rank(board, genre, cursor, refresh=refresh, limit=limit, **options)
 
     @app.get("/catalog/browse")
     def browse(genre: str = Query("short_play", max_length=32), sort: str = Query("hot_score", max_length=32),

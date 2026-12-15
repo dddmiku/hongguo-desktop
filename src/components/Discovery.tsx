@@ -1,18 +1,19 @@
 import { ArrowRight, Bookmark, Check, ChevronLeft, ChevronRight, Film, Play, RefreshCw, Sparkles, TrendingUp } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { Genre, HistoryItem, Series } from '../../shared/contracts';
+import type { ContentGender, Genre, HistoryItem, Series } from '../../shared/contracts';
 import { readCatalog, writeCatalog } from '../catalog-cache';
 import type { CatalogResult } from '../catalog-cache';
+import { catalogRankRoute, contentGenderFilter } from '../catalog-filters';
 import { discoverySections } from '../discovery-sections';
 import { continueWatchingLabel } from '../history-query';
 import { message, Poster } from './ui';
 import './Discovery.css';
 
 export type DiscoveryDestination = 'browse' | 'rank' | 'recommend';
-interface Props { items: Series[]; genre: Genre; history: HistoryItem[]; favorites: Set<string>; reload: number; onOpen: (series: Series, play?: boolean, progress?: HistoryItem) => void; onFavorite: (series: Series) => void; onNavigate?: (page: DiscoveryDestination, genre?: Genre) => void; }
+interface Props { items: Series[]; genre: Genre; contentGender: ContentGender; history: HistoryItem[]; favorites: Set<string>; reload: number; onOpen: (series: Series, play?: boolean, progress?: HistoryItem) => void; onFavorite: (series: Series) => void; onNavigate?: (page: DiscoveryDestination, genre?: Genre) => void; }
 interface Board { items: Series[]; loading: boolean; error: string; }
-const keyFor = (board: 'hot' | 'new', genre: Genre) => `/catalog/rank?board=${board}&genre=${genre}`;
-const cachedBoard = (board: 'hot' | 'new', genre: Genre): Board => ({ items: readCatalog(keyFor(board, genre))?.items || [], loading: true, error: '' });
+const keyFor = (board: 'hot' | 'new', genre: Genre, gender = '') => catalogRankRoute(board, genre, gender);
+const cachedBoard = (board: 'hot' | 'new', genre: Genre, gender = ''): Board => ({ items: readCatalog(keyFor(board, genre, gender))?.items || [], loading: true, error: '' });
 
 function PosterTile({ series, favorite, onOpen, onFavorite }: { series: Series; favorite: boolean; onOpen: () => void; onFavorite: () => void }) {
   return <article className="series-card discovery-poster-card" data-series-id={series.id}><button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} /><span className="poster-label">{series.totalEpisodes > 0 ? `${series.totalEpisodes} 集` : '连载中'}</span><span className="poster-play"><Play size={25} fill="currentColor" /></span></button><div className="series-info"><button className="series-title" onClick={onOpen}>{series.title}</button><button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={15} /> : <Bookmark size={15} />}</button><p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '打开看看故事'}</p></div></article>;
@@ -22,28 +23,29 @@ export function DiscoverySkeleton() {
   return <div className="discovery-content" aria-label="正在准备发现片单"><div className="discovery-hero skeleton" /><section className="discovery-section"><div className="discovery-heading-skeleton skeleton" /><div className="discovery-hot-list">{Array.from({ length: 6 }, (_, i) => <div className="discovery-hot-skeleton skeleton" key={i} />)}</div></section></div>;
 }
 
-export default function Discovery({ items, genre, history, favorites, reload, onOpen, onFavorite, onNavigate }: Props) {
-  const [boards, setBoards] = useState(() => ({ genre, hot: cachedBoard('hot', genre), new: cachedBoard('new', genre) }));
-  const current = boards.genre === genre ? boards : { genre, hot: cachedBoard('hot', genre), new: cachedBoard('new', genre) };
+export default function Discovery({ items, genre, contentGender, history, favorites, reload, onOpen, onFavorite, onNavigate }: Props) {
+  const gender = contentGenderFilter(contentGender), boardScope = `${genre}:${gender}`;
+  const [boards, setBoards] = useState(() => ({ scope: boardScope, hot: cachedBoard('hot', genre, gender), new: cachedBoard('new', genre, gender) }));
+  const current = boards.scope === boardScope ? boards : { scope: boardScope, hot: cachedBoard('hot', genre, gender), new: cachedBoard('new', genre, gender) };
   const [retry, setRetry] = useState(0);
   const latestStrip = useRef<HTMLDivElement>(null);
   const [stripNavigation, setStripNavigation] = useState({ left: false, right: false });
   useEffect(() => {
     let cancelled = false;
-    setBoards({ genre, hot: cachedBoard('hot', genre), new: cachedBoard('new', genre) });
+    setBoards({ scope: boardScope, hot: cachedBoard('hot', genre, gender), new: cachedBoard('new', genre, gender) });
     const timer = setTimeout(() => {
       for (const board of ['hot', 'new'] as const) {
-        void window.hongguo.request<CatalogResult>(keyFor(board, genre), { timeout: 40000 }).then(data => {
+        void window.hongguo.request<CatalogResult>(keyFor(board, genre, gender), { timeout: 40000 }).then(data => {
           if (cancelled) return;
-          if (data.items?.length) writeCatalog(keyFor(board, genre), data);
-          setBoards(old => old.genre !== genre ? old : { ...old, [board]: { items: data.items?.length ? data.items : old[board].items, loading: false, error: data.warning || '' } });
+          if (data.items?.length) writeCatalog(keyFor(board, genre, gender), data);
+          setBoards(old => old.scope !== boardScope ? old : { ...old, [board]: { items: data.items?.length ? data.items : old[board].items, loading: false, error: data.warning || '' } });
         }).catch(error => {
-          if (!cancelled) setBoards(old => old.genre !== genre ? old : { ...old, [board]: { ...old[board], loading: false, error: message(error) } });
+          if (!cancelled) setBoards(old => old.scope !== boardScope ? old : { ...old, [board]: { ...old[board], loading: false, error: message(error) } });
         });
       }
     }, 350);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [genre, reload, retry]);
+  }, [genre, gender, boardScope, reload, retry]);
   const sections = discoverySections(items, current.hot.items, current.new.items);
   useEffect(() => {
     const strip = latestStrip.current; if (!strip) return;
@@ -51,7 +53,7 @@ export default function Discovery({ items, genre, history, favorites, reload, on
     const observer = new ResizeObserver(update); observer.observe(strip);
     strip.addEventListener('scroll', update); update();
     return () => { observer.disconnect(); strip.removeEventListener('scroll', update); };
-  }, [sections.latest.length, genre]);
+  }, [sections.latest.length, genre, boardScope]);
   const hero = sections.hero, boardsPending = current.hot.loading || current.new.loading;
   const navigate = (page: DiscoveryDestination) => onNavigate?.(page, genre);
   return <div className="discovery-content">

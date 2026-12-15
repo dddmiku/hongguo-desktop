@@ -4,7 +4,7 @@ import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Sett
 import { HistoryStore,epochSeconds } from './history-store';
 import { defaultDanmaku, danmakuPreferences } from '../shared/danmaku-settings';
 
-export const defaults: Settings = { theme: 'dark', quality: '1080p', rate: 1, autoplay: true, volume: .8, cacheGB: 4, closeToTray: true, bossKey: 'CommandOrControl+Shift+B', proxyMode: 'direct', danmaku: defaultDanmaku };
+export const defaults: Settings = { theme: 'dark', quality: '1080p', rate: 1, autoplay: true, volume: .8, cacheGB: 4, closeToTray: true, bossKey: 'CommandOrControl+Shift+B', proxyMode: 'direct', contentGender: 'all', danmaku: defaultDanmaku };
 type Data = { schema: 1|2; settings: Settings; libraries: Record<string, Library>; outbox: Record<string,HistoryItem> };
 const record=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value);
 function storedHistory(value:unknown):value is HistoryItem {
@@ -45,6 +45,7 @@ export function validateSettings(value: Partial<Settings>): Partial<Settings> {
   if (typeof value.autoplay === 'boolean') clean.autoplay = value.autoplay;
   if (typeof value.closeToTray === 'boolean') clean.closeToTray = value.closeToTray;
   if (value.proxyMode === 'direct' || value.proxyMode === 'system') clean.proxyMode = value.proxyMode;
+  if (value.contentGender === 'all' || value.contentGender === 'male' || value.contentGender === 'female') clean.contentGender = value.contentGender;
   if (record(value.danmaku)) clean.danmaku = danmakuPreferences(value.danmaku);
   if (typeof value.bossKey === 'string' && value.bossKey.length < 80 && /^(CommandOrControl|Control|Alt|Shift)(\+(CommandOrControl|Control|Alt|Shift))*\+[A-Z0-9]$/.test(value.bossKey)) clean.bossKey = value.bossKey;
   return clean;
