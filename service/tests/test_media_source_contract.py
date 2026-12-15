@@ -25,8 +25,8 @@ from vendor.safeguards import AuthExpiredError, RiskControlError
 from web_search import OfficialWebSearch, WebPlaybackError
 
 SERIES, EPISODE, VID = "12345678", 175, "23456789"
-# Four official contracts, one host each, and at most one fresh source round.
-MAX_SOURCE_MODEL_HTTP = 12
+# Five official contracts, one host each, and at most one fresh source round.
+MAX_SOURCE_MODEL_HTTP = 14
 
 
 def playable_track(codec="h264", address="https://cdn.example/source-contract.mp4"):
@@ -68,7 +68,7 @@ def offline_sdk(http):
 
     scope = {
         "json": json, "gzip": gzip, "hashlib": hashlib, "requests": requests,
-        "time": types.SimpleNamespace(sleep=lambda _delay: None),
+        "time": types.SimpleNamespace(sleep=lambda _delay: None, time=lambda: 1760000000.0),
         "SG": safeguard, "CFG": {"session_headers": {}}, "_pool": None,
         "session_loader": None, "HOST": hosts[0], "_API_HOSTS": hosts,
         "_api_host_pref": None, "_PLAYBACK_API_HOSTS": [], "_playback_host_pref": None,
@@ -322,7 +322,7 @@ class SourceContractTests(unittest.TestCase):
         self.sdk.get_video_tracks.side_effect=tracks
         source=self.provider.source(SERIES,EPISODE)
         self.assertTrue(source.is_file())
-        self.assertEqual(model_hosts,[first]*4+[second])
+        self.assertEqual(model_hosts,[first]*5+[second])
         self.assertLessEqual(len(model_hosts),MAX_SOURCE_MODEL_HTTP)
         self.sdk.playback_host_snapshot.assert_called_once()
         self.assertEqual(self.sdk.get_video_tracks.call_count,2)
@@ -397,27 +397,28 @@ class SdkHostContractTests(unittest.TestCase):
         self.physical.assert_not_called()
         self.signer.assert_not_called()
 
-    def test_four_contracts_remain_and_force_round_uses_bounded_direct_host_sweep(self):
+    def test_five_contracts_remain_and_force_round_uses_bounded_direct_host_sweep(self):
         for force in (False, True):
             with self.assertRaises(self.scope["UpstreamResponseError"]):
                 self.scope["get_video_tracks"]([VID], force=force)
-        self.assertEqual(self.physical.call_count, 12)
-        self.assertEqual(self.signer.call_count, 12)
+        self.assertEqual(self.physical.call_count, 14)
+        self.assertEqual(self.signer.call_count, 14)
         paths = [urlsplit(call.args[1]).path for call in self.physical.call_args_list]
-        expected = ["/novel/player/multi_video_model/player/v1",
+        expected = ["/novel/player/multi_video_model/v1/",
+                    "/novel/player/multi_video_model/player/v1",
+                    "/novel/player/video_model/v1/",
                     "/reading/bookapi/video_tab/multi_video_model/v1/",
-                    "/reading/bookapi/video_tab/video_model/v1/",
-                    "/novel/player/multi_video_model/v1/"]
+                    "/reading/bookapi/video_tab/video_model/v1/"]
         self.assertEqual(paths, expected + expected + ["/reading/bookapi/video_tab/video_model/v1/"] * 4)
         hosts = [urlsplit(call.args[1]).netloc for call in self.physical.call_args_list]
-        self.assertEqual(hosts, ["model-0.example"] * 4 + ["model-1.example"] * 4 +
+        self.assertEqual(hosts, ["model-0.example"] * 5 + ["model-1.example"] * 5 +
                          ["model-%d.example" % index for index in range(2, 6)])
 
     def test_single_host_force_refresh_safely_reuses_the_available_host(self):
         self.scope["_api_hosts_ordered"] = lambda: ["https://only-model.example"]
         with self.assertRaises(self.scope["UpstreamResponseError"]):
             self.scope["get_video_tracks"]([VID], force=True)
-        self.assertEqual(self.physical.call_count, 4)
+        self.assertEqual(self.physical.call_count, 5)
         self.assertEqual({urlsplit(call.args[1]).netloc for call in self.physical.call_args_list},
                          {"only-model.example"})
 
@@ -433,10 +434,10 @@ class SdkHostContractTests(unittest.TestCase):
         scope,signer=offline_sdk(physical)
         result=scope["get_video_tracks"]([VID],force=True,host_snapshot=scope["_API_HOSTS"][:])
         self.assertEqual(result[VID][0]["main_url"],"https://cdn.example/source-contract.mp4")
-        self.assertEqual(physical.call_count,6)
+        self.assertEqual(physical.call_count,7)
         self.assertEqual(signer.call_count,physical.call_count)
         hosts=[urlsplit(call.args[1]).netloc for call in physical.call_args_list]
-        self.assertEqual(hosts,["model-1.example"]*4+["model-2.example","model-3.example"])
+        self.assertEqual(hosts,["model-1.example"]*5+["model-2.example","model-3.example"])
 
     def test_successful_initial_five_video_batch_needs_one_http_and_one_signature(self):
         vids = [str(int(VID) + index) for index in range(5)]
@@ -448,8 +449,8 @@ class SdkHostContractTests(unittest.TestCase):
         self.signer.assert_called_once()
         self.assertEqual(self.physical.call_args.args[0], "POST")
 
-    def test_authentication_and_risk_are_not_swallowed_by_any_of_the_four_contracts(self):
-        for failing_contract in range(4):
+    def test_authentication_and_risk_are_not_swallowed_by_any_of_the_five_contracts(self):
+        for failing_contract in range(5):
             for failure_type in (AuthExpiredError, RiskControlError):
                 with self.subTest(contract_index=failing_contract, failure_type=failure_type.__name__):
                     physical = Mock(side_effect=[OfflineResponse({"code": 0, "data": {}})
@@ -469,9 +470,9 @@ class SdkHostContractTests(unittest.TestCase):
             self.scope['get_video_tracks']([VID],force=True)
         hosts=[call.args[1].rsplit('/novel/',1)[0] if '/novel/' in call.args[1]
                else call.args[1].rsplit('/reading/',1)[0] for call in self.physical.call_args_list]
-        self.assertEqual(hosts,[second]*4+self.scope['_API_HOSTS'][2:6])
-        self.assertEqual(self.physical.call_count,8)
-        self.assertEqual(self.signer.call_count,8)
+        self.assertEqual(hosts,[second]*5+self.scope['_API_HOSTS'][2:6])
+        self.assertEqual(self.physical.call_count,9)
+        self.assertEqual(self.signer.call_count,9)
 
     def test_caller_snapshot_is_copied_before_concurrent_list_mutation(self):
         use_real_host_order(self.scope)
@@ -483,8 +484,8 @@ class SdkHostContractTests(unittest.TestCase):
             self.scope['get_video_tracks']([VID],force=True,host_snapshot=snapshot)
         hosts=[urlsplit(call.args[1]).scheme+'://'+urlsplit(call.args[1]).netloc
                for call in self.physical.call_args_list]
-        self.assertEqual(hosts,[second]*4)
-        self.assertEqual(self.physical.call_count,4)
+        self.assertEqual(hosts,[second]*5)
+        self.assertEqual(self.physical.call_count,5)
 
 if __name__ == "__main__":
     unittest.main()

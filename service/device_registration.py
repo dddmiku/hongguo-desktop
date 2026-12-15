@@ -32,14 +32,15 @@ except ImportError:
 
 REGISTRATION_PROFILE = {
     'aid': '8662', 'app_name': 'novelread', 'package': 'com.phoenix.read',
-    'version_code': '74732', 'version_name': '7.4.7.32', 'update_version_code': '74732',
-    'manifest_version_code': '74732', 'channel': 'vivo_8662_64', 'device_platform': 'android',
-    'device_type': 'PGT-AN10', 'device_brand': 'HONOR', 'device_manufacturer': 'HONOR',
-    'host_abi': 'arm64-v8a', 'os_version': '12', 'os_api': '32', 'resolution': '1080*1920',
-    'dpi': '480', 'language': 'zh', 'rom_version': 'V417IR release-keys',
-    'passport-sdk-version': '5051452', 'user-agent': 'com.phoenix.read/74732 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)',
+    'version_code': '73932', 'version_name': '7.3.9.32', 'update_version_code': '73932',
+    'manifest_version_code': '73932', 'channel': 'update_64', 'device_platform': 'android',
+    'device_type': '25053RT47C', 'device_brand': 'Redmi', 'device_manufacturer': 'Xiaomi',
+    'host_abi': 'arm64-v8a', 'os': 'Android', 'os_version': '16', 'os_api': '36',
+    'resolution': '1280*2772', 'dpi': '520', 'language': 'zh',
+    'rom_version': 'BP2A.250605.031.A3', 'passport-sdk-version': '50561',
+    'user-agent': 'com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)',
     'sdk_version_code': '403024451', 'sdk_target_version': '30',
-    'sdk_version': '4.3.2-rc.44.1-bugfix', 'sdk_flavor': 'cnInner', 'git_hash': '30e8a4b',
+    'sdk_version': '6.18.0', 'sdk_flavor': 'cnInner', 'git_hash': '30e8a4b',
 }
 _ENCRYPTOR_HASH = 'e8cdc23d52b38509342c8a84a16fe2b18e381064cd41435d166c6436cd9769ca'
 
@@ -126,12 +127,18 @@ class NativeRegistrationEncoder:
 
 class DeviceRegistrar:
     def __init__(self, runtime, *, data=None, encode=None, post=None):
-        self.encoder = encode or NativeRegistrationEncoder(runtime, data or Path(runtime) / 'registration-temp')
+        # Production uses the official JSON registration contract. A caller
+        # that explicitly injects an encoder keeps the legacy encoded path for
+        # offline compatibility tests.
+        self.encoder = encode
+        self._json = encode is None
         self.post = post or self._post
         self._stop = threading.Event()
 
     def available(self):
-        """Do not enter migration when its local encoder prerequisites are absent."""
+        """JSON registration has no local encoder prerequisites."""
+        if self._json:
+            return not self._stop.is_set()
         check = getattr(self.encoder, 'available', None)
         return not self._stop.is_set() and (not callable(check) or check())
 
@@ -158,6 +165,41 @@ class DeviceRegistrar:
             raise IdentityError('REGISTRATION_UNAVAILABLE')
         profile = dict(seed.get('protocol_profile') or REGISTRATION_PROFILE)
         installation = uuid.UUID(seed['installation_id'])
+        if self._json:
+            header = {
+                'aid': int(profile.get('aid') or 8662),
+                'app_name': profile.get('app_name') or 'novelread',
+                'package': profile.get('package') or 'com.phoenix.read',
+                'app_version': profile.get('version_name') or '7.3.9.32',
+                'version_code': int(profile.get('version_code') or 73932),
+                'update_version_code': int(profile.get('update_version_code') or 73932),
+                'manifest_version_code': int(profile.get('manifest_version_code') or 73932),
+                'sdk_version': profile.get('sdk_version') or '6.18.0',
+                'device_platform': profile.get('device_platform') or 'android',
+                'os': 'Android' if str(profile.get('os') or '').lower() == 'android' else profile.get('os') or 'Android',
+                'os_version': profile.get('os_version') or '16',
+                'os_api': int(profile.get('os_api') or 36),
+                'device_model': profile.get('device_type') or '25053RT47C',
+                'device_brand': profile.get('device_brand') or 'Redmi',
+                'device_manufacturer': profile.get('device_manufacturer') or 'Xiaomi',
+                'density_dpi': int(profile.get('dpi') or 520),
+                'display_density': 'mdpi',
+                'resolution': str(profile.get('resolution') or '1280*2772').replace('*', 'x'),
+                'language': profile.get('language') or 'zh',
+                'timezone': 8,
+                'access': profile.get('ac') or 'wifi',
+                'channel': profile.get('channel') or 'update_64',
+                'cdid': seed['cdid'],
+                'openudid': hashlib.sha256((str(installation) + '/openudid').encode()).hexdigest()[:16],
+            }
+            body = {'magic_tag': 'ss_app_log', 'header': header, '_gen_time': int(time.time() * 1000)}
+            payload = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            url = 'https://log.snssdk.com/service/2/device_register/?' + urlencode({
+                'aid': str(header['aid']), 'app_name': header['app_name'],
+            })
+            status, response = self.post(url, payload, {'Content-Type': 'application/json; charset=utf-8',
+                                                        'User-Agent': profile.get('user-agent', 'com.phoenix.read/73932')})
+            return RegistrationResult.from_response(response, http_status=status)
         header = {key: profile[key] for key in ('aid', 'channel', 'package', 'app_name', 'sdk_version',
                   'sdk_flavor', 'git_hash', 'os_version') if key in profile}
         for source, target in (('version_name', 'app_version'), ('device_type', 'device_model'),
@@ -189,7 +231,7 @@ class DeviceRegistrar:
 
     def close(self):
         self._stop.set()
-        close = getattr(self.encoder, 'close', None)
+        close = getattr(self.encoder, 'close', None) if self.encoder is not None else None
         if callable(close):
             close()
 

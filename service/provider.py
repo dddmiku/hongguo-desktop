@@ -110,11 +110,17 @@ def normalize_series(raw: dict) -> dict:
     actors = [str(item.get("演员") or item.get("nickname") or "") if isinstance(item, dict)
               else str(item) for item in actors] if isinstance(actors, list) else []
     cover = str(raw.get("cover") or raw.get("thumb_url") or "")
-    return {"id": sid, "title": str(raw.get("title") or raw.get("book_name") or "未命名短剧")[:200],
+    result = {"id": sid, "title": str(raw.get("title") or raw.get("book_name") or "未命名短剧")[:200],
             "cover": cover if cover.startswith("https://") else "", "intro": str(raw.get("intro") or "")[:2000],
             "totalEpisodes": number(raw.get("totalEpisodes") or raw.get("episodeCount") or raw.get("episode_cnt")),
             "tags": [str(item)[:80] for item in tags[:12]] if isinstance(tags, list) else [],
             "actors": [actor for actor in actors if actor][:20], "score": str(raw.get("score") or "")[:20]}
+    content_type = raw.get("content_type")
+    if content_type in (None, "", 0, "0", False):
+        content_type = raw.get("genre")
+    if content_type not in (None, "", 0, "0", False):
+        result["contentType"] = content_type
+    return result
 
 
 class SessionVault:
@@ -404,11 +410,17 @@ class Provider:
         for name in names:
             os.environ.pop(name, None)
         config = {"api_host": "api5-normal-sinfonlineb.fqnovel.com", "base_query": {
-            "aid": "8662", "app_name": "novelread", "version_code": "73932", "version_name": "7.3.9.32",
-            "channel": "vivo_8662_64", "device_platform": "android", "device_type": "PGT-AN10",
-            "os_version": "12", "update_version_code": "73932"}, "session_headers": {
-            "user-agent": "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)",
-            "x-tt-store-region": "cn", "x-tt-store-region-src": "did", "passport-sdk-version": "5051452"}}
+            "ac": "wifi", "channel": "update_64", "aid": "8662", "app_name": "novelread",
+            "version_code": "73932", "version_name": "7.3.9.32",
+            "device_platform": "android", "os": "android", "ssmix": "a",
+            "device_type": "25053RT47C", "device_brand": "Redmi", "language": "zh",
+            "os_api": "36", "os_version": "16", "manifest_version_code": "73932",
+            "resolution": "1280*2772", "dpi": "520", "update_version_code": "73932",
+            "host_abi": "arm64-v8a", "dragon_device_type": "phone", "pv_player": "73932",
+            "compliance_status": "0", "need_personal_recommend": "1", "player_so_load": "1",
+            "is_android_pad_screen": "0"}, "session_headers": {
+            "user-agent": "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)",
+            "x-tt-store-region": "cn", "x-tt-store-region-src": "did", "passport-sdk-version": "50561"}}
         (data_dir / "content-config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
         sdk = importlib.import_module("vendor.hongguo")
         # Never honor a stale legacy proxy override; HG_PROXY_MODE is the only
@@ -1068,8 +1080,10 @@ class Provider:
     def _login_failure_hint(self, result, fallback):
         # Keep upstream messages private. Only the locally detected device
         # failure can replace the generic login error with a local hint.
-        if result.get('error_code') == 'device' and getattr(self.account, 'identity_runtime_available', None) is False:
-            return self.account.DEVICE_RUNTIME_HINT
+        if result.get('error_code') == 'device':
+            if getattr(self.account, 'identity_runtime_available', None) is False:
+                return self.account.DEVICE_RUNTIME_HINT
+            return self.account.DEVICE_HINT
         return fallback
 
     def send_code(self, mobile):
@@ -1589,9 +1603,11 @@ class Provider:
         sid = identifier(series_id)
         if quality not in QUALITIES:
             raise ProviderError("INPUT_INVALID", "清晰度不正确", 400)
-        target = next((row for row in self.detail(sid)["episodes"] if row["index"] == int(episode)), None)
+        detail = self.detail(sid)
+        target = next((row for row in detail["episodes"] if row["index"] == int(episode)), None)
         if not target:
             raise ProviderError("EPISODE_NOT_FOUND", "这集不存在", 404)
+        playback_content_type = detail["series"].get("contentType")
         key = f"{target['vid']}_{quality}"
         out = self.source_dir / f"{key}.mp4"
         with self._source_guard:
@@ -1626,6 +1642,8 @@ class Provider:
                         host_snapshot=tuple(value);host_snapshot_ready=True
                     options={"force":True} if force else {}
                     if host_snapshot_ready:options['host_snapshot']=host_snapshot
+                    if playback_content_type not in (None, "", 0, "0", False):
+                        options["content_type"] = playback_content_type
                     self._cancel(cancelled)
                     models = self.sdk.get_video_tracks([target["vid"]], **options)
                 except AuthExpiredError:

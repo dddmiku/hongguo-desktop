@@ -91,7 +91,7 @@ def sign(url, headers, body=None):
     raise RuntimeError('Owned signing service is unavailable')
 
 _HQ_DEVICE_TYPE = os.environ.get('HG_DEVICE_TYPE') or 'PGT-AN10'
-_HQ_USER_AGENT = os.environ.get('HG_USER_AGENT') or 'com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)'
+_HQ_USER_AGENT = os.environ.get('HG_USER_AGENT') or 'com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)'
 try:
     if str(CFG['base_query'].get('device_type') or '').startswith('audit'):
         CFG['base_query']['device_type'] = _HQ_DEVICE_TYPE
@@ -181,11 +181,13 @@ def identity_query(snapshot):
     # The profile includes encoder/HTTP metadata which is not part of content query.
     omitted = {'package', 'user-agent', 'sdk_version', 'sdk_version_code', 'sdk_target_version', 'sdk_flavor', 'git_hash'}
     query = {key: str(value) for key, value in profile.items() if key not in omitted}
-    query.update({key: str(snapshot[key]) for key in ('device_id', 'iid', 'cdid') if snapshot.get(key)})
+    query.update({key: str(snapshot[key]) for key in (
+        'device_id', 'iid', 'cdid', 'normal_session_id', 'cold_start_session_id', 'klink_egdi',
+    ) if snapshot.get(key)})
     return query
 
 
-def build_url(path, extra=None, host=None, identity=None):
+def build_url(path, extra=None, host=None, identity=None, now_ms=None):
     if not callable(globals().get('identity_loader')):
         _hq_ensure_iid()
     q = dict(CFG['base_query'])
@@ -199,13 +201,40 @@ def build_url(path, extra=None, host=None, identity=None):
         # Prefer the configured manifest code; fall back to the client version so
         # the parameter is still nonempty for older configs.
         q['manifest_version_code'] = str(q.get('manifest_version_code') or q.get('version_code') or '')
-    q['_rticket'] = str(int(time.time() * 1000))
+    stamp = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+    q['ts'] = str(stamp // 1000)
+    q['_rticket'] = str(stamp)
     qs = '&'.join((f"{k}={requests.utils.quote(str(v), safe='')}" for k, v in q.items()))
     return f'https://{host or HOST}{path}?{qs}'
 
+def _is_playback_model_path(path):
+    return isinstance(path, str) and path.startswith((
+        '/novel/player/video_model/',
+        '/novel/player/multi_video_model/',
+        '/reading/bookapi/video_tab/',
+    ))
+
+
+def _apply_playback_request_headers(headers, path, now_ms=None):
+    """Complete the mobile playback request after session bindings and before signing."""
+    if not _is_playback_model_path(path):
+        return
+    now = str(int(now_ms) if now_ms is not None else int(time.time() * 1000))
+    headers['accept'] = 'application/json; charset=utf-8,application/x-protobuf'
+    headers['content-type'] = 'application/json; charset=UTF-8'
+    headers['x-xs-from-web'] = '0'
+    headers['x-tt-request-tag'] = 't=0;n=0'
+    headers['sdk-version'] = '2'
+    headers['passport-sdk-version'] = '50561'
+    headers['x-vc-bdturing-sdk-version'] = '3.7.2.cn'
+    headers['x-ss-req-ticket'] = now
+    headers['x-tt-dt'] = ''
+
+
 def _api_once(method, path, body, extra_query, signed=True, host=None):
     snapshot = identity_snapshot()
-    url = build_url(path, extra_query, host, identity=snapshot)
+    now_ms = int(time.time() * 1000)
+    url = build_url(path, extra_query, host, identity=snapshot, now_ms=now_ms)
     headers = dict(CFG['session_headers'])
     profile = (snapshot or {}).get('protocol_profile') or {}
     if profile.get('user-agent'):
@@ -227,13 +256,13 @@ def _api_once(method, path, body, extra_query, signed=True, host=None):
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        if path.startswith('/novel/player/'):
+        if path.startswith('/novel/player/') and path != '/novel/player/multi_video_model/v1/':
             data = gzip.compress(data, mtime=0)
             headers['content-encoding'] = 'gzip'
         headers['x-ss-stub'] = hashlib.md5(data).hexdigest().upper()
+    _apply_playback_request_headers(headers, path, now_ms)
     if signed:
         headers.update(sign(url, headers, data))
-    headers.pop('accept-encoding', None)
     SG.throttle.wait()
     r = http_request(method, url, data=data, headers=headers, timeout=30)
     try:
@@ -472,7 +501,7 @@ def _parse_episode_detail(sid, vd):
     eps.sort(key=lambda x: x['index'] or 0)
     first_ep_cover = next((e.get('cover') for e in eps if e.get('cover')), '')
     celebs = [{'演员': c.get('nickname'), '角色': c.get('role_name'), '头像': c.get('avatar'), '简介': (c.get('intro') or '')[:80]} for c in (vd or {}).get('celebrities', [])]
-    meta = {'series_id': sid, 'title': (vd or {}).get('series_title', sid), 'intro': (vd or {}).get('series_intro', ''), 'episode_cnt': (vd or {}).get('episode_cnt', len(eps)), 'status': '完结' if (vd or {}).get('series_status') == 1 else '连载中', 'play_cnt': (vd or {}).get('series_play_cnt', 0), 'followed_cnt': (vd or {}).get('followed_cnt', 0), 'create_time': (vd or {}).get('create_time', 0), 'cover': (vd or {}).get('series_cover') or first_ep_cover, 'category': re.findall('"name":"([^"]+)"', (vd or {}).get('category_schema', '')), 'celebrities': celebs}
+    meta = {'series_id': sid, 'title': (vd or {}).get('series_title', sid), 'intro': (vd or {}).get('series_intro', ''), 'episode_cnt': (vd or {}).get('episode_cnt', len(eps)), 'status': '完结' if (vd or {}).get('series_status') == 1 else '连载中', 'play_cnt': (vd or {}).get('series_play_cnt', 0), 'followed_cnt': (vd or {}).get('followed_cnt', 0), 'create_time': (vd or {}).get('create_time', 0), 'cover': (vd or {}).get('series_cover') or first_ep_cover, 'category': re.findall('"name":"([^"]+)"', (vd or {}).get('category_schema', '')), 'celebrities': celebs, 'content_type': (vd or {}).get('content_type'), 'genre': (vd or {}).get('genre'), 'ai_usage_type': (vd or {}).get('ai_usage_type')}
     return (meta, eps)
 
 def get_episodes(series_id):
@@ -558,6 +587,99 @@ def video_model_tracks(model):
         normalized.append(track)
     return normalized
 
+
+def _playback_content_type(value):
+    """Map available content metadata to the APK VideoContentType enum."""
+    if isinstance(value, bool) or value is None or value == '':
+        return 1004
+    if isinstance(value, int):
+        return value if 1 <= value <= 1007 else 1004
+    text = str(value).strip().lower()
+    if text.isdigit():
+        number = int(text)
+        return number if 1 <= number <= 1007 else 1004
+    key = re.sub(r'[^a-z0-9]', '', text)
+    return {
+        'shortseriesplay': 1, 'shortplay': 1, 'sceneplay': 2,
+        'expertrecommendbook': 3, 'pptrecommendbook': 4, 'movie': 5,
+        'teleplay': 6, 'shortseries': 1, 'dramaseries': 1,
+        'dropmaterial': 1000, 'pugc': 1001, 'unrealshortplay': 1002,
+        'album': 1003, 'motioncomic': 1004, 'comicseries': 1004,
+        'aiseries': 1004, 'aishortseries': 1004, 'famousscenevideo': 1005,
+        'ugcpostvideo': 1006, 'unrealmotioncomic': 1007,
+    }.get(key, 1004)
+
+
+def _content_type_for(content_type, vid):
+    value = content_type
+    if isinstance(content_type, dict):
+        value = content_type.get(str(vid), content_type.get(vid))
+    return _playback_content_type(value)
+
+
+def _playback_single_body(vid, content_type=None):
+    return {
+        'video_id': str(vid),
+        'content_type': _playback_content_type(content_type),
+        'biz_param': {
+            'detail_page_version': 0,
+            'device_level': 3,
+            'disable_digg_stat': False,
+            'disable_video_relate_book': False,
+            'from_video_id': '',
+            'need_all_video_definition': True,
+            'need_mp4_align': False,
+            'source': 1,
+            'use_os_player': False,
+            'use_server_dns': False,
+            'video_platform': 3,
+        },
+    }
+
+
+def _video_model_object(raw):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, dict):
+        return None
+    nested = raw.get('video_model')
+    if nested is not None:
+        return _video_model_object(nested)
+    return raw if 'video_list' in raw else None
+
+
+def _single_video_model(response, vid):
+    """Extract only the exact requested video from the single-model response."""
+    if not isinstance(response, dict):
+        return None
+    wanted = str(vid)
+    data = response.get('data')
+    nodes = [data]
+    if isinstance(data, dict):
+        rows = data.get('video_model_data')
+        if isinstance(rows, dict):
+            nodes.append(rows.get(wanted))
+        nodes.append(data.get(wanted))
+    nodes.append(response)
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        declared = node.get('video_id') or node.get('vid')
+        if declared not in (None, '') and str(declared) != wanted:
+            continue
+        model = _video_model_object(node)
+        if model is not None:
+            return model
+        nested = node.get('video_model')
+        model = _video_model_object(nested)
+        if model is not None:
+            return model
+    return None
+
+
 def get_video_urls(vids, force=False):
     """批量取视频直链。返回 {vid: {"url":, "size":, "definition":}}
     每个vid的直链缓存5小时(url_expire约6h),命中则不重复调video_model,大幅降低风控。
@@ -608,7 +730,7 @@ def get_video_urls(vids, force=False):
                 SG.cache_set(SG.cache_key('vmodel', vid), best, ttl=18000)
     return out
 
-def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None):
+def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, content_type=None):
     """批量取每个vid的完整 video_list 轨道(含 main_url/backup_url/video_meta/encrypt_info.spade_a)。
     与 get_video_urls 不同: 保留 spade_a(离线解密必需) 和全部清晰度轨道(供选清晰度)。
     一次 5 个 vid(app 真实批量大小)→ 5 集只签 1 次, 大幅降签名/节流/风控压力。
@@ -636,27 +758,63 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None):
     bs = max(1, min(int(batch_size or 5), 5))
     for i in range(0, len(todo), bs):
         batch = todo[i:i + bs]
-        body = {'biz_param': {'detail_page_version': 0, 'device_level': 3, 'disable_digg_stat': False, 'disable_video_relate_book': False, 'need_all_video_definition': True, 'need_mp4_align': False, 'use_os_player': False, 'use_server_dns': False, 'video_platform': 1024}, 'mixed_video_id_map': {'1': batch}}
+        batch_types = {_content_type_for(content_type, str(vid)) for vid in batch}
+        batch_content_type = next(iter(batch_types)) if len(batch_types) == 1 else 1004
+        # Verified working 73932 contract: raw JSON body on multi_video_model/v1.
+        body = {'biz_param': {'detail_page_version': 0, 'device_level': 3, 'disable_digg_stat': False, 'need_all_video_definition': True, 'need_mp4_align': False, 'use_os_player': False, 'use_server_dns': False, 'video_platform': 1024}, 'mixed_video_id_map': {str(batch_content_type): batch}}
         _hq_got = {}
-        modern = {**body, 'dr_scene': 'player', 'mixed_video_id_map': {'1004': batch}}
+        def collect(value):
+            if not isinstance(value, dict):
+                return
+            for key, entry in value.items():
+                if not isinstance(entry, dict):
+                    continue
+                if str(key) in batch and entry.get('video_model'):
+                    _hq_got[str(key)] = entry
+                else:
+                    collect(entry)
         try:
-            response = api('POST', '/novel/player/multi_video_model/player/v1', body=modern,
+            response = api('POST', '/novel/player/multi_video_model/v1/', body=body,
                 max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
-            def collect(value):
-                if not isinstance(value, dict):
-                    return
-                for key, entry in value.items():
-                    if not isinstance(entry, dict):
-                        continue
-                    if str(key) in batch and entry.get('video_model'):
-                        _hq_got[str(key)] = entry
-                    else:
-                        collect(entry)
             collect(response.get('data') or {})
+            for _hq_v in batch:
+                if str(_hq_v) in _hq_got:
+                    continue
+                model = _single_video_model(response, str(_hq_v))
+                if isinstance(model, dict) and video_model_tracks(model):
+                    _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
         except (RiskControlError, AuthExpiredError):
             raise
-        except UpstreamResponseError:
-            pass
+        except Exception:
+            _hq_got = {}
+        if len(_hq_got) < len(batch):
+            modern = {**body, 'dr_scene': 'player',
+                'biz_param': {**body['biz_param'], 'disable_video_relate_book': False}}
+            try:
+                response = api('POST', '/novel/player/multi_video_model/player/v1', body=modern,
+                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                collect(response.get('data') or {})
+            except (RiskControlError, AuthExpiredError):
+                raise
+            except Exception:
+                pass
+        for _hq_v in batch:
+            if str(_hq_v) in _hq_got:
+                continue
+            # 74732 clients also call the signed single-model route. It accepts
+            # one video and an explicit content_type, so use it before the
+            # older batch/tab fallbacks and accept only this exact episode.
+            try:
+                response = api('POST', '/novel/player/video_model/v1/',
+                    body=_playback_single_body(str(_hq_v), _content_type_for(content_type, str(_hq_v))),
+                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                model = _single_video_model(response, str(_hq_v))
+                if isinstance(model, dict) and video_model_tracks(model):
+                    _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
+            except (RiskControlError, AuthExpiredError):
+                raise
+            except Exception:
+                pass
         for _hq_v in batch:
             if str(_hq_v) in _hq_got:
                 continue
@@ -701,17 +859,6 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None):
                 raise
             except Exception:
                 continue
-        if not _hq_got:
-            try:
-                j = api('POST', '/novel/player/multi_video_model/v1/', body=body,
-                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
-                _hq_got = j.get('data') or {}
-            except (RiskControlError, AuthExpiredError):
-                raise
-            except UpstreamResponseError:
-                _hq_got = {}
-            except Exception:
-                _hq_got = {}
         if not _hq_got and force and host_snapshot:
             # Some active mirrors no longer serve batch player routes while the
             # signed per-video route remains live. Probe at most four later hosts

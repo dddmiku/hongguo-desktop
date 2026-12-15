@@ -66,6 +66,30 @@ class DeviceRegistrationTests(unittest.TestCase):
         self.assertNotIn('device_id', seen[0]['header'])
         self.assertNotIn('install_id', seen[0]['header'])
 
+    def test_production_registration_uses_new_anonymous_json_profile(self):
+        seen = []
+        def post(url, payload, headers):
+            seen.append((url, json.loads(payload), headers))
+            return 200, {'device_id_str': '210', 'install_id_str': '310'}
+        registrar = DeviceRegistrar(self.root, post=post)
+        self.assertTrue(registrar.available())
+        committed = DeviceIdentityStore(self.root / 'data').ensure_identity(registrar)
+        self.assertEqual(committed['device_id'], '210')
+        self.assertEqual(committed['iid'], '310')
+        url, body, headers = seen[0]
+        self.assertEqual(url, 'https://log.snssdk.com/service/2/device_register/?aid=8662&app_name=novelread')
+        self.assertEqual(body['magic_tag'], 'ss_app_log')
+        self.assertEqual(body['header']['device_model'], '25053RT47C')
+        self.assertEqual(body['header']['device_brand'], 'Redmi')
+        self.assertEqual(body['header']['device_manufacturer'], 'Xiaomi')
+        self.assertEqual(body['header']['channel'], 'update_64')
+        self.assertEqual(body['header']['os_version'], '16')
+        self.assertEqual(body['header']['os_api'], 36)
+        self.assertEqual(body['header']['version_code'], 73932)
+        self.assertEqual(body['header']['cdid'], committed['cdid'])
+        self.assertEqual(headers['Content-Type'], 'application/json; charset=utf-8')
+        self.assertNotIn('Cookie', headers)
+
     def test_registered_candidate_retries_validation_without_registering_again(self):
         registrations, validations = [], []
         def register(seed):

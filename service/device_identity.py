@@ -37,7 +37,8 @@ import weakref
 
 
 SCHEMA_VERSION = 1
-REGISTRY_REVISION = 1  # Deliberately independent of application/versionCode.
+REGISTRY_REVISION = 2  # v2 rotates away from the upstream-blocked playback identity once.
+MIGRATABLE_REVISIONS = frozenset((1,))
 REGISTRATION_LIMIT = 3  # Durable callback reservations, not a remote-POST counter.
 _STATE = "identity_state"
 _INTEGRITY = "identity_integrity"
@@ -49,6 +50,8 @@ _PROFILE_FIELDS = frozenset((
     "channel", "device_platform", "device_type", "device_brand", "device_manufacturer", "host_abi", "rom_version",
     "os", "os_version", "os_api", "resolution", "dpi", "language", "passport-sdk-version", "user-agent",
     "sdk_version", "sdk_version_code", "sdk_target_version", "sdk_flavor", "git_hash",
+    "ac", "ssmix", "dragon_device_type", "pv_player", "compliance_status",
+    "need_personal_recommend", "player_so_load", "is_android_pad_screen",
 ))
 _ERRORS = {
     "IDENTITY_BUSY", "IDENTITY_CORRUPT", "IDENTITY_SCHEMA_UNSUPPORTED",
@@ -317,7 +320,7 @@ class DeviceIdentityStore:
         schema, revision = state.get("schema_version"), state.get("registry_revision")
         if type(schema) is not int or type(revision) is not int:
             raise IdentityError("IDENTITY_CORRUPT")
-        if schema != SCHEMA_VERSION or revision != REGISTRY_REVISION:
+        if schema != SCHEMA_VERSION or revision not in MIGRATABLE_REVISIONS | {REGISTRY_REVISION}:
             raise IdentityError("IDENTITY_SCHEMA_UNSUPPORTED")
         if (type(state.get("generation")) is not int or state["generation"] < 1
                 or state.get("phase") not in _PHASES
@@ -390,6 +393,10 @@ class DeviceIdentityStore:
         """Recovery may advance one installation, never replace or rewind it."""
         older, newer = sorted((first, second), key=lambda record: record[_STATE]["generation"])
         before, after = older[_STATE], newer[_STATE]
+        if before.get("registry_revision") != after.get("registry_revision"):
+            if DeviceIdentityStore._valid_revision_upgrade(older, newer):
+                return
+            raise IdentityError("IDENTITY_CORRUPT")
         order = {"pending_registration": 0, "pending_validation": 1, "committed": 2}
         if (before["seed"] != after["seed"]
                 or before["legacy_present"] != after["legacy_present"]
@@ -411,6 +418,30 @@ class DeviceIdentityStore:
             if (_tuple(older) != _tuple(newer) or older.get("registered") != newer.get("registered")
                     or older.get("protocol_profile", {}) != newer.get("protocol_profile", {})):
                 raise IdentityError("IDENTITY_CORRUPT")
+
+    @staticmethod
+    def _valid_revision_upgrade(older, newer):
+        before, after = older[_STATE], newer[_STATE]
+        if (before.get("registry_revision") not in MIGRATABLE_REVISIONS
+                or after.get("registry_revision") != REGISTRY_REVISION
+                or after.get("migrated_from_revision") != before.get("registry_revision")
+                or type(after.get("generation")) is not int
+                or after["generation"] <= before.get("generation", 0)):
+            return False
+        if any(older.get(key) and older[key] != newer.get(key) for key, _ in _SESSION_FIELDS):
+            return False
+        if before.get("phase") == "committed":
+            if after.get("legacy_present") is not True:
+                return False
+            try:
+                old_tuple = _tuple(older, cdid_required=True)
+                new_tuple = _tuple(newer, cdid_required=True)
+            except IdentityError:
+                return False
+            if after.get("phase") == "committed":
+                return new_tuple != old_tuple
+            return new_tuple == old_tuple and older.get("protocol_profile", {}) == newer.get("protocol_profile", {})
+        return after.get("legacy_present") is False
 
     @staticmethod
     def _identity(record):
@@ -440,12 +471,51 @@ class DeviceIdentityStore:
         self._sessions(record)
         return self._persist(record)
 
+    @staticmethod
+    def _needs_revision_migration(record):
+        return (isinstance(record, dict) and isinstance(record.get(_STATE), dict)
+                and record[_STATE].get("registry_revision") in MIGRATABLE_REVISIONS)
+
+    def _begin_revision_migration(self, record, require_session_validation):
+        """Rotate an installed identity once while keeping the prior tuple usable."""
+        state = record[_STATE]
+        committed = state.get("phase") == "committed"
+        migration = {}
+        if committed:
+            migration = {
+                **_tuple(record, cdid_required=True),
+                "registered": True,
+                "source": "legacy",
+                "protocol_profile": _profile(record.get("protocol_profile", {})),
+            }
+        for key, _ in _SESSION_FIELDS:
+            if _session_valid(record.get(key)):
+                migration[key] = record[key]
+        migration[_STATE] = {
+            "schema_version": SCHEMA_VERSION,
+            "registry_revision": REGISTRY_REVISION,
+            "generation": state["generation"] + 1,
+            "phase": "pending_registration",
+            "legacy_present": committed,
+            "registration_attempts": 0,
+            "session_validation_required": bool(
+                require_session_validation or state.get("session_validation_required")),
+            "registration_profile": dict(self.profile),
+            "seed": {key: str(uuid.uuid4()) for key in ("installation_id", "cdid", "req_id")},
+            "migrated_from_revision": state.get("registry_revision"),
+            "migrated_from_generation": state.get("generation"),
+        }
+        self._sessions(migration)
+        return self._persist(migration)
+
     def prepare(self, *, require_session_validation=False):
         """Persist the seed/profile before starting a background registration."""
         with self._exclusive():
             record, _ = self._load(recover=True)
             if record is None or _STATE not in record:
                 self._pending(record, require_session_validation)
+            elif self._needs_revision_migration(record):
+                self._begin_revision_migration(record, require_session_validation)
             elif require_session_validation and not record[_STATE]["session_validation_required"] and record[_STATE]["phase"] != "committed":
                 record[_STATE]["session_validation_required"] = True
                 record[_STATE]["generation"] += 1
@@ -510,6 +580,8 @@ class DeviceIdentityStore:
         try:
             with self._exclusive():
                 record, _ = self._load(recover=True)
+                if record is not None and self._needs_revision_migration(record):
+                    record = self._begin_revision_migration(record, require_session_validation)
                 if record is not None and record.get(_STATE, {}).get("phase") == "committed":
                     if self._sessions(record):
                         record[_STATE]["generation"] += 1

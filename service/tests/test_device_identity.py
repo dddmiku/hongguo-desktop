@@ -199,8 +199,8 @@ class DeviceIdentityTests(unittest.TestCase):
                 vault.return_value.load.side_effect = dict
                 app = provider.Provider.from_runtime(self.root, self.root / 'empty-runtime', '')
                 try:
-                    self.assertIsNone(app.device_identity_worker)
-                    worker.assert_not_called()
+                    self.assertIs(app.device_identity_worker, worker.return_value)
+                    worker.assert_called_once()
                     yield app
                 finally:
                     app.close()
@@ -217,14 +217,16 @@ class DeviceIdentityTests(unittest.TestCase):
             session = app.account.public_session({})
             self.assertFalse(session['deviceReady'])
             self.assertNotIn('后台', session['deviceHint'])
-            self.assertIn('组件', session['deviceHint'])
+            self.assertIn('稍后重试', session['deviceHint'])
             self.assertEqual(app.session(), {
                 'loggedIn': False, 'uid': '', 'nickname': '', 'avatar': '', 'mobile': '',
-                'deviceInitializationPaused': True,
             })
-            for availability in (True, None):
+            for availability in (True, False, None):
                 with patch.object(app.account, 'identity_runtime_available', availability):
-                    self.assertNotIn('deviceInitializationPaused', app.session())
+                    if availability is False:
+                        self.assertIs(app.session().get('deviceInitializationPaused'), True)
+                    else:
+                        self.assertNotIn('deviceInitializationPaused', app.session())
             for fields in ({'loggedIn': True, 'deviceReady': False}, {'loggedIn': False},
                            {'loggedIn': False, 'deviceReady': True}):
                 with patch.object(app.account, 'public_session', return_value={**fields, 'deviceHint': 'untrusted'}):
@@ -244,8 +246,8 @@ class DeviceIdentityTests(unittest.TestCase):
         with self.runtime_without_encoder() as app:
             self.assertTrue(app.device_identity_store.path.read_bytes() == persisted)
             self.assertEqual(app.device_identity_store.status()['registrationAttempts'], 1)
-            self.assertIn('组件', app.account.device_issue()[1])
-            self.assertIs(app.session().get('deviceInitializationPaused'), True)
+            self.assertIn('稍后重试', app.account.device_issue()[1])
+            self.assertNotIn('deviceInitializationPaused', app.session())
 
     def test_missing_runtime_preserves_independent_identity_and_disables_bundled_loader(self):
         store = DeviceIdentityStore(self.root)
@@ -305,6 +307,40 @@ class DeviceIdentityTests(unittest.TestCase):
         self.assertTrue(restarted["protocol_profile"] == new_profile)
         self.assertTrue(restarted["device_id"] == committed["device_id"])
         self.assertEqual(len(self.registrations), 1)
+
+    def test_revision_one_identity_rotates_once_and_preserves_sessions(self):
+        directory = self.root / 'revision-migration'
+        old_profile = {'version_code': '73932', 'version_name': '7.3.9.32'}
+        original = DeviceIdentityStore(directory, profile=old_profile).ensure_identity(self.register)
+        self.assertEqual(len(self.registrations), 1)
+        record = json.loads(DeviceIdentityStore(directory).path.read_text(encoding='utf-8'))
+        record['identity_state']['registry_revision'] = 1
+        payload = self.reseal(record)
+        (directory / 'desktop-device.json').write_bytes(payload)
+        (directory / 'desktop-device.json.bak').write_bytes(payload)
+
+        new_profile = {'version_code': '73932', 'version_name': '7.3.9.32', 'channel': 'update_64'}
+        store = DeviceIdentityStore(directory, profile=new_profile)
+        store.prepare(require_session_validation=True)
+        self.assertEqual(store.status()['phase'], 'pending_registration')
+        active = store.active_identity()
+        self.assertEqual(active['device_id'], original['device_id'])
+        self.assertEqual(active['protocol_profile'], old_profile)
+        migration = json.loads(store.path.read_text(encoding='utf-8'))['identity_state']
+        self.assertEqual(migration['registry_revision'], 2)
+        self.assertEqual(migration['migrated_from_revision'], 1)
+
+        committed = store.ensure_identity(self.register, lambda candidate: True,
+                                          require_session_validation=True)
+        self.assertEqual(len(self.registrations), 2)
+        self.assertNotEqual(committed['device_id'], original['device_id'])
+        self.assertNotEqual(committed['iid'], original['iid'])
+        self.assertEqual(committed['protocol_profile'], new_profile)
+        self.assertEqual(committed['normal_session_id'], original['normal_session_id'])
+        self.assertEqual(committed['cold_start_session_id'], original['cold_start_session_id'])
+        repeated = DeviceIdentityStore(directory, profile=new_profile).ensure_identity(self.register)
+        self.assertEqual(repeated['device_id'], committed['device_id'])
+        self.assertEqual(len(self.registrations), 2)
 
     def test_registration_failure_does_not_expose_callback_error_or_rotate_seed(self):
         store = DeviceIdentityStore(self.root / 'failed')

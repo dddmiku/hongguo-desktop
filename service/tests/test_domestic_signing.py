@@ -19,8 +19,20 @@ def functions(file,names,namespace):
         namespace.setdefault('_api_host_pref',None)
         namespace.setdefault('_PLAYBACK_API_HOSTS',())
         namespace.setdefault('_playback_host_pref',None)
-    selected=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in names]
-    exec(compile(ast.Module(body=selected,type_ignores=[]),str(file),'exec'),namespace)
+    definitions={node.name:node for node in tree.body if isinstance(node,ast.FunctionDef)}
+    selected=set()
+    def collect(name):
+        if name in selected or name not in definitions or name in namespace:
+            return
+        selected.add(name)
+        for child in ast.walk(definitions[name]):
+            if isinstance(child,ast.Name) and child.id in definitions:
+                collect(child.id)
+    for name in names:
+        collect(name)
+    selected_nodes=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in selected]
+    namespace.setdefault('re',re);namespace.setdefault('time',time)
+    exec(compile(ast.Module(body=selected_nodes,type_ignores=[]),str(file),'exec'),namespace)
     return namespace
 
 class SigningTests(unittest.TestCase):
@@ -45,6 +57,27 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(json.loads(gzip.decompress(sent['data'])),body)
         self.assertEqual(sent['headers']['content-encoding'],'gzip')
         self.assertEqual(sent['headers']['x-ss-stub'],hashlib.md5(sent['data']).hexdigest().upper())
+
+    def test_verified_raw_multi_model_route_signs_raw_json_and_v5_headers(self):
+        body={'biz_param':{'detail_page_version':0,'device_level':3,'disable_digg_stat':False,
+              'need_all_video_definition':True,'need_mp4_align':False,'use_os_player':False,
+              'use_server_dns':False,'video_platform':1024},'mixed_video_id_map':{'1004':['12345678']}}
+        self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',body,None)
+        sent=self.http.call_args.kwargs
+        signed=self.adapter.post.call_args.kwargs['json']
+        self.assertEqual(base64.b64decode(signed['body_base64']),sent['data'])
+        self.assertEqual(json.loads(sent['data'].decode('utf-8')),body)
+        self.assertNotIn('content-encoding',sent['headers'])
+        self.assertEqual(sent['headers']['x-ss-stub'],hashlib.md5(sent['data']).hexdigest().upper())
+        for key,value in {
+            'accept':'application/json; charset=utf-8,application/x-protobuf',
+            'content-type':'application/json; charset=UTF-8',
+            'x-xs-from-web':'0','x-tt-request-tag':'t=0;n=0','sdk-version':'2',
+            'passport-sdk-version':'50561','x-vc-bdturing-sdk-version':'3.7.2.cn','x-tt-dt':'',
+        }.items():
+            self.assertEqual(sent['headers'][key],value)
+        self.assertTrue(sent['headers']['x-ss-req-ticket'].isdigit())
+
     def test_session_is_loaded_per_request_without_persisting_it_in_config(self):
         loader=Mock(side_effect=[{'cookie':'synthetic-session'},{}]);self.namespace['session_loader']=loader
         self.namespace['_api_once']('GET','/fixture',None,None)
@@ -261,13 +294,13 @@ class PlaybackQueryTests(unittest.TestCase):
     empty -> 0 bytes; any nonempty value -> real model. The value is not
     compared by upstream."""
 
-    def build(self, base_query, path='/novel/player/video_model/v1'):
+    def build(self, base_query, path='/novel/player/video_model/v1', now_ms=1234000):
         namespace = functions(ROOT/'service/vendor/hongguo.py', {'build_url'}, {
             'CFG': {'base_query': dict(base_query)}, '_pool': None, 'HOST': 'model-0.example',
             'requests': types.SimpleNamespace(utils=types.SimpleNamespace(quote=__import__('urllib.parse', fromlist=['quote']).quote)),
             'time': time, '_hq_ensure_iid': lambda: None,
             '_PLAYBACK_QUERY_PATHS': ('/novel/player/',)})
-        return namespace['build_url'](path)
+        return namespace['build_url'](path, now_ms=now_ms)
 
     def test_player_route_gains_nonempty_manifest_version_code(self):
         url = self.build({'aid': '8662', 'version_code': '73932'})
@@ -286,36 +319,65 @@ class PlaybackQueryTests(unittest.TestCase):
         url = self.build({'aid': '8662', 'version_code': '73932'}, path='/reading/bookapi/book/v1')
         self.assertNotIn('manifest_version_code', url)
 
+    def test_playback_query_uses_shared_second_and_millisecond_ticket(self):
+        url = self.build({'aid': '8662', 'version_code': '73932'}, now_ms=1234567)
+        self.assertTrue(url.endswith('&ts=1234&_rticket=1234567'))
+
 
 class ModelRouteTests(unittest.TestCase):
-    def test_current_player_model_is_selected_for_the_requested_video_only(self):
-        vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
-        api=Mock(return_value={'data':{'1004':{vid:{'video_model':json.dumps(model)},'87654321':{'video_model':json.dumps(model)}}}})
-        namespace=functions(ROOT/'service/vendor/hongguo.py',{'get_video_tracks'},{'json':json,'api':api,
-            'video_model_tracks':lambda value:value['video_list'],
+    @staticmethod
+    def namespace(api):
+        upstream=type('UpstreamResponseError',(Exception,),{})
+        return functions(ROOT/'service/vendor/hongguo.py',{'get_video_tracks'},{'json':json,'api':api,
+            'video_model_tracks':lambda value:value.get('video_list',[]),
             'SG':types.SimpleNamespace(cache_get=lambda key:None,cache_key=lambda *args:args,cache_set=Mock()),
             'RiskControlError':type('RiskControlError',(Exception,),{}),'AuthExpiredError':type('AuthExpiredError',(Exception,),{}),
-            'UpstreamResponseError':type('UpstreamResponseError',(Exception,),{})})
+            'UpstreamResponseError':upstream,
+            '_HQEmptyResponse':type('EmptyResponse',(),{'status_code':200,'content':b''})})
+
+    def test_verified_raw_multi_model_is_selected_for_the_requested_video_only(self):
+        vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
+        api=Mock(return_value={'data':{'1004':{vid:{'video_model':json.dumps(model)},'87654321':{'video_model':json.dumps(model)}}}})
+        namespace=self.namespace(api)
         result=namespace['get_video_tracks']([vid],force=True)
         self.assertEqual(set(result),{vid});api.assert_called_once()
-        self.assertEqual(api.call_args.args,('POST','/novel/player/multi_video_model/player/v1'))
-        self.assertEqual(api.call_args.kwargs['body']['dr_scene'],'player')
+        self.assertEqual(api.call_args.args,('POST','/novel/player/multi_video_model/v1/'))
         self.assertEqual(api.call_args.kwargs['body']['mixed_video_id_map'],{'1004':[vid]})
+        self.assertEqual(api.call_args.kwargs['body']['biz_param'],{
+            'detail_page_version':0,'device_level':3,'disable_digg_stat':False,
+            'need_all_video_definition':True,'need_mp4_align':False,'use_os_player':False,
+            'use_server_dns':False,'video_platform':1024})
+
+    def test_single_video_route_accepts_explicit_content_type_and_exact_episode(self):
+        vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
+        upstream=type('UpstreamResponseError',(Exception,),{})
+        api=Mock(side_effect=lambda method,path,**options:
+            ({'code':0,'data':{'video_model':model}} if path=='/novel/player/video_model/v1/'
+             else (_ for _ in ()).throw(upstream('empty'))))
+        namespace=self.namespace(api)
+        result=namespace['get_video_tracks']([vid],force=True,content_type='comic_series')
+        self.assertEqual(result[vid][0]['main_url'],'https://cdn.example/video.mp4')
+        paths=[call.args[1] for call in api.call_args_list]
+        self.assertEqual(paths,['/novel/player/multi_video_model/v1/',
+                                '/novel/player/multi_video_model/player/v1',
+                                '/novel/player/video_model/v1/'])
+        self.assertEqual(api.call_args.kwargs['body'],{
+            'video_id':vid,'content_type':1004,'biz_param':{
+                'detail_page_version':0,'device_level':3,'disable_digg_stat':False,
+                'disable_video_relate_book':False,'from_video_id':'',
+                'need_all_video_definition':True,'need_mp4_align':False,'source':1,
+                'use_os_player':False,'use_server_dns':False,'video_platform':3}})
 
     def test_empty_current_player_response_falls_back_to_signed_video_tab_for_same_episode(self):
         vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
         upstream=type('UpstreamResponseError',(Exception,),{});empty=upstream('empty')
-        empty_response=type('EmptyResponse',(),{'status_code':200,'content':b''})
-        api=Mock(side_effect=[empty,{'code':0,'data':{'video_model_data':{
-            vid:{'video_model':json.dumps(model)}}}}])
-        namespace=functions(ROOT/'service/vendor/hongguo.py',{'get_video_tracks'},{'json':json,'api':api,
-            'video_model_tracks':lambda value:value.get('video_list',[]),
-            'SG':types.SimpleNamespace(cache_get=lambda key:None,cache_key=lambda *args:args,cache_set=Mock()),
-            'RiskControlError':type('RiskControlError',(Exception,),{}),'AuthExpiredError':type('AuthExpiredError',(Exception,),{}),
-            'UpstreamResponseError':upstream,'_HQEmptyResponse':empty_response})
+        api=Mock(side_effect=lambda method,path,**options:
+            ({'code':0,'data':{'video_model_data':{vid:{'video_model':json.dumps(model)}}}}
+             if path=='/reading/bookapi/video_tab/multi_video_model/v1/' else (_ for _ in ()).throw(empty)))
+        namespace=self.namespace(api)
         result=namespace['get_video_tracks']([vid],force=True)
         self.assertEqual(result[vid][0]['main_url'],'https://cdn.example/video.mp4')
-        self.assertEqual(api.call_count,2)
+        self.assertEqual(api.call_count,4)
         self.assertEqual(api.call_args.args,('GET','/reading/bookapi/video_tab/multi_video_model/v1/'))
         self.assertTrue(api.call_args.kwargs.get('signed',True))
         self.assertEqual(api.call_args.kwargs['extra_query'],{
@@ -325,13 +387,10 @@ class ModelRouteTests(unittest.TestCase):
     def test_video_tab_fallback_accepts_legacy_episode_map_with_decoded_model(self):
         vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
         upstream=type('UpstreamResponseError',(Exception,),{});empty=upstream('empty')
-        empty_response=type('EmptyResponse',(),{'status_code':200,'content':b''})
-        api=Mock(side_effect=[empty,{'code':0,'data':{vid:{'video_model':model}}}])
-        namespace=functions(ROOT/'service/vendor/hongguo.py',{'get_video_tracks'},{'json':json,'api':api,
-            'video_model_tracks':lambda value:value.get('video_list',[]),
-            'SG':types.SimpleNamespace(cache_get=lambda key:None,cache_key=lambda *args:args,cache_set=Mock()),
-            'RiskControlError':type('RiskControlError',(Exception,),{}),'AuthExpiredError':type('AuthExpiredError',(Exception,),{}),
-            'UpstreamResponseError':upstream,'_HQEmptyResponse':empty_response})
+        api=Mock(side_effect=lambda method,path,**options:
+            ({'code':0,'data':{vid:{'video_model':model}}}
+             if path=='/reading/bookapi/video_tab/multi_video_model/v1/' else (_ for _ in ()).throw(empty)))
+        namespace=self.namespace(api)
         result=namespace['get_video_tracks']([vid],force=True)
         self.assertEqual(result[vid][0]['main_url'],'https://cdn.example/video.mp4')
 
@@ -339,16 +398,15 @@ class ModelRouteTests(unittest.TestCase):
         requested='12345678';other='87654321'
         model={'video_list':[{'main_url':'https://cdn.example/other-episode.mp4'}]}
         upstream=type('UpstreamResponseError',(Exception,),{});empty=upstream('empty')
-        empty_response=type('EmptyResponse',(),{'status_code':200,'content':b''})
-        api=Mock(side_effect=[empty,{'code':0,'data':{'video_model_data':{
-            other:{'video_model':json.dumps(model)}}}},
-            {'code':0,'data':{}},{'code':0,'data':{}}])
-        namespace=functions(ROOT/'service/vendor/hongguo.py',{'get_video_tracks'},{'json':json,'api':api,
-            'video_model_tracks':lambda value:value.get('video_list',[]),
-            'SG':types.SimpleNamespace(cache_get=lambda key:None,cache_key=lambda *args:args,cache_set=Mock()),
-            'RiskControlError':type('RiskControlError',(Exception,),{}),'AuthExpiredError':type('AuthExpiredError',(Exception,),{}),
-            'UpstreamResponseError':upstream,'_HQEmptyResponse':empty_response})
-        with self.assertRaises(upstream):namespace['get_video_tracks']([requested],force=True)
+        def api(method,path,**options):
+            if path=='/reading/bookapi/video_tab/multi_video_model/v1/':
+                return {'code':0,'data':{'video_model_data':{other:{'video_model':json.dumps(model)}}}}
+            if path=='/reading/bookapi/video_tab/video_model/v1/':
+                return {'code':0,'data':{}}
+            raise empty
+        namespace=self.namespace(api)
+        with self.assertRaises(namespace['UpstreamResponseError']):
+            namespace['get_video_tracks']([requested],force=True)
 
 class PassportSigningTests(unittest.TestCase):
     def test_form_body_is_signed_with_its_actual_digest(self):
