@@ -19,8 +19,8 @@ interface Props { page: CatalogPage; query: string; genre: Genre; contentGender:
 const genres: { id: Genre; title: string }[] = [{ id: 'short_play', title: '真人短剧' }, { id: 'comic_series', title: '漫剧' }, { id: 'ai_series', title: 'AI 剧' }];
 const titles = { discover: '发现好剧', recommend: '为你推荐', rank: '热播排行榜', browse: '探索片库', search: '搜索结果' };
 const subtitles = { discover: '热门剧集与新故事，找到下一部想看的剧。', recommend: '来自红果推荐流，刷新看看更多故事。', rank: '按热度或更新时间，看看大家正在追什么。', browse: '按题材和排序筛选，轻松找到想看的作品。', search: '搜索剧名、演员或关键词。' };
-// 排行榜首次先取一小批立即显示；已缓存多页时在后台刷新为完整 99 部；续页保持小批次。
-const RANK_FIRST_BATCH = 10, RANK_REFRESH_BATCH = 99, RANK_CONTINUE_BATCH = 27;
+// 排行榜首屏与手动刷新统一取小批次，续页按小批次继续，不重复聚合整榜。
+const RANK_FIRST_BATCH = 10, RANK_CONTINUE_BATCH = 27;
 function rankFilterGroups(filters?: CatalogFilters): CatalogFilterGroup[] {
   const rows = Array.isArray(filters) ? filters : filters?.groups || [];
   return rows.filter(row => row && typeof row.type === 'string' && Array.isArray(row.items)).map(row => ({
@@ -99,21 +99,28 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     const id = ++generation.current;
     const known = readCatalog(cacheKey), forced = force.current; force.current = false;
     let poll: ReturnType<typeof setTimeout> | undefined, polls = 0, first = true;
-    const apply = (data: CatalogResult, retained = false) => {
+    const apply = (data: CatalogResult, retained = false, manual = false) => {
       const keep = !retained && !data.items?.length && (
         (page === 'discover' && !!readCatalog(cacheKey)?.items.length) ||
         (page === 'search' && !isConfirmedEmptySearch(data))
       );
-      if (!keep) {
+      const resumable = data.resumable === true, cachedView = retained || !!data.cached;
+      // A server-cached first page must not shrink a longer persisted list
+      // whose prefix still matches; rankings changed only when the prefix differs.
+      const preservePrefix = !retained && !manual && resumable && !!known
+        && known.items.length > (data.items?.length || 0)
+        && (data.items || []).every((item, index) => known.items[index]?.id === item.id);
+      if (!keep && !preservePrefix) {
         setItems(uniqueCatalogItems(data.items || []));
-        setCursor(resumableCursor(retained || !!data.cached, data.cursor));
-        setHasMore(!(retained || data.cached) && !!data.hasMore);
+        setCursor(resumableCursor(cachedView, data.cursor, resumable));
+        setHasMore((resumable || !cachedView) && !!data.hasMore);
       }
       if (!retained) { liveScope.current = cacheKey; setLiveRevision(value => value + 1); }
       setCached(keep || retained || !!data.cached);
       setUpdating(!!data.updating);
       if (page === 'browse' && data.filters) { setFilterState({ genre, groups: catalogGroups(data.filters) }); setFilterError(''); }
       if (page === 'rank' && data.filters) setRankFilterState({ scope: rankFilterScope, groups: rankFilterGroups(data.filters) });
+      return preservePrefix;
     };
     if (scope.current !== cacheKey) {
       liveScope.current = '';
@@ -127,14 +134,12 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     const slowTimer = setTimeout(() => { if (id === generation.current) setSlow(true); }, 6000);
     const request = async (refresh = false) => {
       try {
-        const target = page === 'rank'
-          ? `${path}&limit=${known && known.items.length > 20 ? RANK_REFRESH_BATCH : RANK_FIRST_BATCH}`
-          : path;
+        const target = page === 'rank' ? `${path}&limit=${RANK_FIRST_BATCH}` : path;
         const data = await window.hongguo.request<CatalogResult>(target + (refresh && (page === 'discover' || page === 'recommend' || page === 'search' || page === 'rank') ? '&refresh=true' : ''), rankOptions);
         if (id !== generation.current) return;
-        apply(data);
+        const preserved = apply(data, false, refresh);
         const filtersForCache = catalogPageFilters(page, data.filters, rankGroups, groups);
-        writeCatalog(cacheKey, filtersForCache ? { ...data, filters: filtersForCache } : data);
+        if (!preserved) writeCatalog(cacheKey, filtersForCache ? { ...data, filters: filtersForCache } : data);
         setError(data.warning || '');
         if (first) { first = false; requestAnimationFrame(() => ready.current?.()); }
         if (data.updating && polls++ < 10) poll = setTimeout(() => void request(), 1500);

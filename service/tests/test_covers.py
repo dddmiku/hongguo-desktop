@@ -29,6 +29,7 @@ WORK = ROOT / "_work" / "cover-tests"
 URL_ONE = "https://p3-reading-sign.fqnovelpic.com/novel-pic/fixture-one~tplv-demo:400:0.heic?x-expires=1&x-signature=one"
 URL_TWO = "https://p9-reading-sign.fqnovelpic.com/novel-pic/fixture-two~tplv-demo:400:0.heic?x-expires=2&x-signature=two"
 URL_THREE = "https://p3-reading-sign.fqnovelpic.com/novel-pic/fixture-three~tplv-demo:400:0.heif?x-expires=3&x-signature=three"
+URL_IMAGE = "https://p3-reading-sign.fqnovelpic.com/novel-pic/fixture-one~tplv-demo:400:0.image?x-expires=1&x-signature=one"
 
 
 _HEIC_CACHE = {}
@@ -167,11 +168,13 @@ class CoverUrlTests(unittest.TestCase):
             "", "   ", "http://p3-reading-sign.fqnovelpic.com/a.heic",
             f"https://{'user'}:{'fixture'}@p3-reading-sign.fqnovelpic.com/a.heic",
             "https://p3-reading-sign.fqnovelpic.com:8443/a.heic",
-            "https://p3-reading-sign.fqnovelpic.com/a.image",
-            "https://p3-reading-sign.fqnovelpic.com/a.jpg?name=x.heic",
+            "https://p3-reading-sign.fqnovelpic.com/a.gif",
+            "https://p3-reading-sign.fqnovelpic.com/a.exe",
             "https://p3-reading-sign.fqnovelpic.com.evil.test/a.heic",
             "https://evilfqnovelpic.com/a.heic",
             "https://fqnovelpic.com/a.heic",
+            "https://byteimg.com/a.image",
+            "https://evilbyteimg.com/a.image",
             "https://127.0.0.1/a.heic",
             "https://p3-reading-sign.fqnovelpic.com/a.heic#fragment",
             "https://p3-reading-sign.fqnovelpic.com/a\\b.heic",
@@ -193,6 +196,21 @@ class CoverUrlTests(unittest.TestCase):
         self.assertEqual(cover_cache_key(URL_ONE), expected)
         self.assertEqual(cover_cache_key(rotated), expected)
         self.assertNotEqual(cover_cache_key(URL_TWO), expected)
+        self.assertEqual(validate_cover_url(URL_IMAGE), URL_IMAGE)
+        self.assertEqual(cover_cache_key(URL_IMAGE), cover_cache_key(URL_IMAGE.replace("x-expires=1", "x-expires=999")))
+        byteimg = "https://p6-novel.byteimg.com/novel-pic/fixture-six~tplv-shrink:640:0.image?x-expires=1&x-signature=one"
+        self.assertEqual(validate_cover_url(byteimg), byteimg)
+        self.assertEqual(cover_cache_key(byteimg),
+                         cover_cache_key(byteimg.replace("x-expires=1", "x-expires=999")))
+
+    def test_same_artwork_image_and_heic_variants_share_one_cover_cache_key(self):
+        image = "https://p3-reading-sign.fqnovelpic.com/novel-pic/0123456789abcdef0123456789abcdef~tplv-81nmtwyey9-superreso-aifit:400:0.image?x-expires=1&x-signature=a"
+        heic = "https://p6-novel.byteimg.com/novel-pic/0123456789abcdef0123456789abcdef~tplv-shrink:640:0.heic?x-expires=2&x-signature=b"
+        self.assertEqual(validate_cover_url(image), image)
+        self.assertEqual(validate_cover_url(heic), heic)
+        self.assertEqual(cover_cache_key(image), cover_cache_key(heic))
+        different = image.replace("0123456789abcdef", "fedcba9876543210")
+        self.assertNotEqual(cover_cache_key(image), cover_cache_key(different))
 
 
 class CoverManagerTests(CoverCase):
@@ -355,7 +373,7 @@ class CoverManagerTests(CoverCase):
         for index, location in enumerate((
             "http://p9-reading-sign.fqnovelpic.com/a.heic",
             "https://evil.example/a.heic",
-            "https://p9-reading-sign.fqnovelpic.com/a.jpg",
+            "https://p9-reading-sign.fqnovelpic.com/a.txt",
             "https://p9-reading-sign.fqnovelpic.com:8443/a.heic",
             f"https://{'user'}:{'fixture'}@p9-reading-sign.fqnovelpic.com/a.heic",
         )):
@@ -513,6 +531,25 @@ class CoverManagerTests(CoverCase):
             manager.get(URL_ONE)
         self.assertEqual(error.exception.code, "COVER_UNAVAILABLE")
         self.assertEqual(factory.sessions, [])
+
+    def test_standard_image_covers_convert_and_reuse_disk_cache_across_signature_rotation(self):
+        from PIL import Image
+        output = io.BytesIO()
+        Image.new("RGB", (320, 480), (40, 90, 150)).save(output, "WEBP")
+        webp = output.getvalue()
+        clock = Clock()
+        factory = FakeFactory([FakeResponse(webp, content_type="image/webp")])
+        manager = self.manager(factory, clock=clock, max_age=100)
+        first = manager.get(URL_IMAGE)
+        self.assertTrue(first.startswith(b"\xff\xd8"))
+        self.assertEqual(len(factory.sessions), 1)
+        rotated = URL_IMAGE.replace("x-signature=one", "x-signature=rotated")
+        self.assertEqual(manager.get(rotated), first)
+        self.assertEqual(len(factory.sessions), 1)
+        restarted_factory = FakeFactory([FakeResponse(webp, content_type="image/webp")])
+        restarted = self.manager(restarted_factory, clock=clock, max_age=100)
+        self.assertEqual(restarted.get(rotated), first)
+        self.assertEqual(len(restarted_factory.sessions), 0)
 
 
 if __name__ == "__main__":

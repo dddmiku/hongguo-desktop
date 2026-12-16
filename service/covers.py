@@ -1,9 +1,10 @@
-"""Bounded HEIC/HEIF cover conversion for the desktop renderer.
+"""Bounded cover conversion and disk cache for the desktop renderer.
 
 Only signed public cover URLs from the upstream image CDN are accepted. The
-remote response is never exposed to the renderer as HEIC: it is decoded,
-bounded, re-encoded as JPEG and stored under a hash-only local cache. URLs
-themselves are never used as filenames, returned in errors or written to logs.
+remote response is decoded, bounded, re-encoded as JPEG and stored under a
+hash-only local cache. Cache keys use host and path only, so rotating CDN
+signature parameters still hit the cached cover. URLs themselves are never
+used as filenames, returned in errors or written to logs.
 """
 from __future__ import annotations
 
@@ -32,19 +33,22 @@ MAX_IMAGE_PIXELS = 16_000_000
 MAX_SOURCE_EDGE = 8192
 MAX_OUTPUT_EDGE = 800
 MAX_REDIRECTS = 2
-CACHE_BYTES = 64 * 1024 * 1024
-CACHE_ENTRIES = 1024
-CACHE_AGE_SECONDS = 7 * 24 * 60 * 60
+CACHE_BYTES = 128 * 1024 * 1024
+CACHE_ENTRIES = 2048
+CACHE_AGE_SECONDS = 30 * 24 * 60 * 60
 
-_ALLOWED_HOST_SUFFIX = ".fqnovelpic.com"
+_ALLOWED_HOST_SUFFIXES = (".fqnovelpic.com", ".byteimg.com")
 _REDIRECTS = {301, 302, 303, 307, 308}
-_IMAGE_TYPES = {"image/heic", "image/heif"}
+_COVER_EXTENSIONS = (".image", ".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp")
+_IMAGE_TYPES = {"image/heic", "image/heif", "image/jpeg", "image/jpg",
+                "image/png", "image/webp", "image/avif"}
 _REQUEST_HEADERS = {
-    "Accept": "image/heic,image/heif;q=0.9,image/*;q=0.4",
+    "Accept": "image/jpeg,image/webp,image/png,image/heic,image/heif,image/*;q=0.5",
     "User-Agent": "hongguo-desktop-cover/1.0",
 }
 _CACHE_FILE = re.compile(r"[0-9a-f]{64}\.jpg")
 _PART_FILE = re.compile(r"\.[0-9a-f]{64}\.[0-9a-f]{16}\.part")
+_ASSET_PATH = re.compile(r"^/novel-pic/([0-9a-f]{16,64})(?:~|$)")
 
 
 class CoverError(Exception):
@@ -79,19 +83,29 @@ def validate_cover_url(value: str) -> str:
             or parsed.password is not None or port not in (None, 443)
             or parsed.fragment or not host.isascii() or host.endswith(".")):
         raise _invalid_url()
-    if not host.endswith(_ALLOWED_HOST_SUFFIX) or len(host) <= len(_ALLOWED_HOST_SUFFIX):
+    matched = next((suffix for suffix in _ALLOWED_HOST_SUFFIXES
+                    if host.endswith(suffix) and len(host) > len(suffix)), None)
+    if matched is None:
         raise _invalid_url()
-    if not parsed.path.lower().endswith((".heic", ".heif")):
+    if not parsed.path.lower().endswith(_COVER_EXTENSIONS):
         raise _invalid_url()
     authority = host
     return urlunsplit(("https", authority, parsed.path, parsed.query, ""))
 
 
 def cover_cache_key(value: str) -> str:
-    """Stable hash of host and path; rotating signature query parameters do not miss."""
+    """Stable identity across signature rotation, CDN hosts and cover formats.
+
+    The same artwork is offered as `.image` on rankings and `.heic`/`.image` on
+    browse/discovery, often from different CDN hosts. Asset paths under
+    /novel-pic/<id> identify that artwork, so one converted JPEG serves all
+    variants. Other allowed paths fall back to host + path.
+    """
     normalized = validate_cover_url(value)
     parsed = urlsplit(normalized)
-    return hashlib.sha256(((parsed.hostname or "") + "\n" + parsed.path).encode("utf-8")).hexdigest()
+    asset = _ASSET_PATH.match(parsed.path)
+    identity = ("asset\n" + asset.group(1)) if asset else ((parsed.hostname or "") + "\n" + parsed.path)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def _header(headers, name: str):

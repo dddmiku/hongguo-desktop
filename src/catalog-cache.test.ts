@@ -87,6 +87,41 @@ describe('公开片单缓存', () => {
     expect(cache.readCatalog('/catalog/browse?theme=cate_5000&cursor=next')?.items[0].title).toBe('爱情第二页');
     expect(cache.readCatalog('/catalog/browse?setting=cate_5221&background=cate_5338')?.items[0].title).toBe('女强现代');
   });
+  it('服务端确认可续页的片单缓存保留游标，重启后可直接滚动续页', async () => {
+    let cache = await import('./catalog-cache');
+    const key = '/catalog/rank?board=hot&genre=short_play';
+    const items = Array.from({ length: 37 }, (_, index) => ({ ...data.items[0], id: String(52345678 + index) }));
+    cache.writeCatalog(key, { items, hasMore: true, cursor: 'durable-cursor', resumable: true });
+    vi.resetModules();
+    cache = await import('./catalog-cache');
+    const restored = cache.readCatalog(key)!;
+    expect(restored.items).toHaveLength(37);
+    expect(restored.cursor).toBe('durable-cursor');
+    expect(restored.hasMore).toBe(true);
+    expect(restored.resumable).toBe(true);
+  });
+  it('未确认持久化的旧缓存游标仍按原规则丢弃', async () => {
+    const key = '/catalog/rank?board=hot&genre=short_play';
+    storage.set('hongguo:public-catalog-v2', JSON.stringify([{ key, at: Date.now(), data: { items: data.items, hasMore: true, cursor: 'old' } }]));
+    const cache = await import('./catalog-cache');
+    expect(cache.readCatalog(key)).toMatchObject({ items: data.items, cursor: '', hasMore: false });
+  });
+  it('磁盘快照受字符预算约束并保留最新的缓存条目', async () => {
+    const cache = await import('./catalog-cache');
+    const big = { ...data.items[0], intro: 'x'.repeat(1800) };
+    for (let n = 0; n < 12; n++) {
+      cache.writeCatalog(`/catalog/rank?board=b${n}&genre=short_play`, {
+        items: Array.from({ length: 90 }, (_, i) => ({ ...big, id: String(62345678 + n * 100 + i) })),
+        hasMore: false,
+      });
+    }
+    const raw = storage.get('hongguo:public-catalog-v2') || '';
+    expect(raw.length).toBeGreaterThan(0);
+    expect(raw.length).toBeLessThanOrEqual(2_000_000);
+    expect(JSON.parse(raw).length).toBeLessThan(12);
+    const saved = JSON.parse(raw);
+    expect(saved.some((row: { key: string }) => row.key === '/catalog/rank?board=b11&genre=short_play')).toBe(true);
+  });
   it('超过160部的合并片单在内存保持完整，不能把截断片单和末页游标落盘', async () => {
     let cache = await import('./catalog-cache');
     const key = '/catalog/rank?board=recommend&genre=series';

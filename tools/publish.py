@@ -35,6 +35,7 @@ LICENSE_RESOURCES = {
 }
 REQUIRED_RESOURCES = (
     r"resources\service\gateway.py",
+    r"resources\service\catalog_store.py",
     r"resources\service\device_identity.py",
     r"resources\service\device_registration.py",
     r"resources\runtime\python\python.exe",

@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { APP_VERSION } from '../shared/meta';
 import type {PlaybackTraceInput} from '../shared/playback-diagnostics';
-import { isHeicCoverUrl } from '../shared/cover-url';
+import { isCoverUrl } from '../shared/cover-url';
 import type { ProxyMode } from '../shared/contracts';
 
 type SupervisorOptions = { startupTimeoutMs?: number; shutdownTimeoutMs?: number; killTimeoutMs?: number; proxyMode?: ProxyMode; diagnostic?:(event:PlaybackTraceInput)=>unknown };
@@ -242,9 +242,9 @@ export class Supervisor {
     return data as T;
   }
 
-  /** Fetch a pre-validated HEIC cover through the authenticated local converter. */
+  /** Fetch a pre-validated cover through the authenticated local converter/cache. */
   async coverImage(source: string): Promise<{ body: Uint8Array; contentType: 'image/jpeg' }> {
-    if (!isHeicCoverUrl(source)) throw new Error('封面地址不受支持');
+    if (!isCoverUrl(source)) throw new Error('封面地址不受支持');
     if (this.restarting) await this.restarting;
     if (this.stopping) throw new Error('客户端正在退出');
     await this.start();

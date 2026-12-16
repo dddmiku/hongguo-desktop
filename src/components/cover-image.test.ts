@@ -24,10 +24,13 @@ describe('cover render paths', () => {
     expect(html).toMatch(/fetchPriority="high"/i);
   });
 
-  it('keeps existing JPEG covers on their direct HTTPS source', () => {
+  it('routes allowlisted non-HEIC covers through the cached converter and leaves foreign sources unchanged', () => {
     const jpeg = 'https://p3-reading-sign.fqnovelpic.com/asset~tplv-template:400:0.image?x=1';
     const html = renderToStaticMarkup(createElement(Poster, { cover: jpeg, title: series.title }));
-    expect(html).toContain(`src="${jpeg}"`);
+    expect(html).toContain(`src="${imageSource(jpeg)}"`);
+    expect(html).toContain('hongguo-cover://image?url=');
+    const foreign = renderToStaticMarkup(createElement(Poster, { cover: 'https://example.com/a.jpg', title: series.title }));
+    expect(foreign).toContain('src="https://example.com/a.jpg"');
   });
 
   it('maps the playback startup placeholder cover through the same converter', () => {

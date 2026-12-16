@@ -2,8 +2,9 @@ import {describe,expect,it} from 'vitest';
 import {isExpiredCursor,mergeContinuation,resumableCursor} from './catalog-pagination';
 const row=(id:string)=>({id,title:id});
 describe('片单续页游标',()=>{
-  it('缓存片单只用于显示，不把旧分页令牌当成现役游标',()=>{
+  it('缓存片单仅在服务端确认游标持久可用时才恢复续页',()=>{
     expect(resumableCursor(true,'stale')).toBe('');
+    expect(resumableCursor(true,'durable',true)).toBe('durable');
     expect(resumableCursor(false,'fresh')).toBe('fresh');
     expect(resumableCursor(undefined,undefined)).toBe('');
   });

@@ -16,9 +16,9 @@ export function uniqueCatalogItems<T extends { id: string }>(...pages: (readonly
 export function mergeContinuation<T extends {id:string}>(prefix:T[], page:MergePage<T>):MergePage<T> {
   return { items: uniqueCatalogItems(prefix, page.items), hasMore: !!page.hasMore, cursor: page.cursor || '' };
 }
-/** Only a live first page may hand out its continuation; cached prefixes cannot resume. */
-export function resumableCursor(cached:boolean|undefined, cursor:string|undefined) {
-  return cached ? '' : cursor || '';
+/** Cached prefixes resume only when the server confirmed the cursor is durable. */
+export function resumableCursor(cached:boolean|undefined, cursor:string|undefined, resumable=false) {
+  return cached && !resumable ? '' : cursor || '';
 }
 // ipcRenderer.invoke only transports Error.message, so the provider's exact,
 // fixed continuation-expired texts distinguish this recoverable case.

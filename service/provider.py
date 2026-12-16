@@ -39,6 +39,7 @@ from qr_login import QrLoginManager, QrLoginError
 from series_rankings import RANK_GENRES, read_rank_page
 from device_identity import DeviceIdentityStore, IdentityError
 from device_registration import DeviceRegistrar, CandidateValidator, IdentityWorker, REGISTRATION_PROFILE
+from catalog_store import CatalogResponseCache, CatalogStateStore, response_key, state_key
 
 
 GENRES = {"short_play", "comic_series", "ai_series"}
@@ -389,6 +390,9 @@ class Provider:
         self.seasons = SeasonResolver(self.sdk, self.detail, self._read,
             search_fallback=web_search.candidates if web_search and callable(getattr(web_search,'candidates',None)) else None)
         self.catalog_cache = CatalogCache(self.data_dir / "catalog-cache.json")
+        self.catalog_responses = CatalogResponseCache(self.data_dir / "catalog-cache-v2",
+                                                       fresh_age=300, max_age=14 * 86400)
+        self.catalog_state = CatalogStateStore(self.data_dir / "catalog-state")
         self._source_guard = threading.Condition()
         self._sources_running = set()
         self._leases = {}
@@ -545,6 +549,25 @@ class Provider:
                 except Exception:
                     pass
             raise ProviderError("UPSTREAM_UNAVAILABLE", f"暂时无法{label}，请稍后重试") from None
+
+    def _cursor_get(self, key):
+        value = self.cache.get(key, PAGINATION_TTL_SECONDS, lambda: None,
+                               cacheable=lambda item: item is not None)
+        if value is None:
+            value = self.catalog_state.get(state_key(*key))
+            if value is not None:
+                self.cache.get(key, PAGINATION_TTL_SECONDS, lambda: value,
+                               cacheable=lambda item: item is not None)
+        return value
+
+    def _cursor_put(self, key, value, ttl=PAGINATION_TTL_SECONDS):
+        self.cache.get(key, ttl, lambda: value, cacheable=lambda item: item is not None)
+        self.catalog_state.set(state_key(*key), value, ttl)
+
+    def _cursor_exists(self, key):
+        value = self.cache.get(key, PAGINATION_TTL_SECONDS, lambda: None,
+                               cacheable=lambda item: item is not None)
+        return value is not None or self.catalog_state.exists(state_key(*key))
 
     def _wait_for_identity(self, timeout=15.0):
         worker = getattr(self, "device_identity_worker", None)
@@ -764,8 +787,21 @@ class Provider:
             if not isinstance(value, str) or len(value) > 512 or (
                     value and not re.fullmatch(r"[A-Za-z0-9_/-]{1,80}(?:,[A-Za-z0-9_/-]{1,80}){0,11}", value)):
                 raise ProviderError("INPUT_INVALID", label + "筛选不正确", 400)
-        return self._rank_page(genre, board, cursor, refresh, batch_size=limit,
-                               panel=panel, background=background, gender=gender)
+        batch = limit if limit is not None else 0
+        key = response_key("rank", genre, board, cursor, batch, panel, background, gender)
+        def load():
+            return self._rank_page(genre, board, cursor, refresh, batch_size=limit,
+                                   panel=panel, background=background, gender=gender)
+        result = self.catalog_responses.get(key, load, refresh=refresh)
+        if result.get("cursor") and not self._cursor_exists(("rank-cursor", result["cursor"])):
+            # The cached prefix outlived its cursor state (for example after a
+            # long pause). Refresh once instead of returning a page that cannot
+            # continue; the fresh response starts a new resumable session.
+            self.catalog_responses.invalidate(key)
+            result = self.catalog_responses.get(key, load, refresh=True)
+        if result.get("cursor"):
+            result["resumable"] = True
+        return result
 
     @staticmethod
     def _selector_has_gender(filters, gender):
@@ -821,7 +857,7 @@ class Provider:
             old, filters = None, None
             effective_panel = panel
             if cursor:
-                old = self.cache.get(("rank-cursor", cursor), PAGINATION_TTL_SECONDS, lambda: None)
+                old = self._cursor_get(("rank-cursor", cursor))
                 if (not isinstance(old, dict) or old.get("genre") != genre or old.get("board") != board
                         or old.get("gender", "") != gender or old.get("background", "") != background):
                     raise ProviderError("CURSOR_EXPIRED", "榜单已更新，请刷新后继续", 400)
@@ -924,7 +960,7 @@ class Provider:
                         state["filters"] = filters
                     if batch_size is not None:
                         state.update({"pending": pending, "upstream_more": upstream_more})
-                    self.cache.get(("rank-cursor", next_cursor), PAGINATION_TTL_SECONDS, lambda: state)
+                    self._cursor_put(("rank-cursor", next_cursor), state)
             body = {"items": items, "hasMore": has_more, "cursor": next_cursor}
             if filters:
                 body["filters"] = filters
@@ -935,7 +971,14 @@ class Provider:
 
     def filters(self, genre="short_play"):
         self._genre(genre)
-        rows = self.cache.get(("filters", genre), 600, lambda: self._read("读取筛选条件", lambda: self.sdk.filters(genre)))
+        key = response_key("filters", genre)
+        cached = self.catalog_responses.get(
+            key,
+            lambda: {"rows": self.cache.get(
+                ("filters", genre), 600,
+                lambda: self._read("读取筛选条件", lambda: self.sdk.filters(genre)))},
+            fresh_age=600)
+        rows = cached.get("rows") if isinstance(cached, dict) else []
         groups = []
         labels = {"category_dim_theme": "题材", "category_dim_role": "设定", "category_dim_epoch": "背景",
                   "category_dim_art_style": "画风", "gender": "受众",
@@ -977,8 +1020,9 @@ class Provider:
         def read():
             offset, shown = 0, []
             if cursor:
-                continuation = self.cache.get(("browse-cursor", cursor), PAGINATION_TTL_SECONDS, lambda: None)
-                if not continuation or continuation["scope"] != scope:
+                continuation = self._cursor_get(("browse-cursor", cursor))
+                if (not continuation
+                        or tuple(continuation.get("scope") or []) != scope):
                     raise ProviderError("CURSOR_EXPIRED", "片单已更新，请刷新后继续浏览", 400)
                 offset, shown = continuation["offset"], continuation["shown"]
             page_reader = getattr(self.sdk, "browse_page", None)
@@ -993,14 +1037,20 @@ class Provider:
             next_cursor = ""
             if has_more and items:
                 next_cursor = secrets.token_hex(12)
-                self.cache.get(("browse-cursor", next_cursor), PAGINATION_TTL_SECONDS, lambda: {"scope": scope,
+                self._cursor_put(("browse-cursor", next_cursor), {"scope": scope,
                     "offset": data["offset"], "shown": data["shown"]})
             return {"items": items, "filters": filters, "hasMore": has_more and bool(items), "cursor": next_cursor}
 
-        key = ("browse", *scope, cursor)
+        key = response_key("browse", *scope, cursor)
         if refresh:
-            self.cache.invalidate(key)
-        return self.cache.get(key, 120, read)
+            self.catalog_responses.invalidate(key)
+        result = self.catalog_responses.get(key, read, refresh=refresh)
+        if result.get("cursor") and not self._cursor_exists(("browse-cursor", result["cursor"])):
+            self.catalog_responses.invalidate(key)
+            result = self.catalog_responses.get(key, read, refresh=True)
+        if result.get("cursor"):
+            result["resumable"] = True
+        return result
 
     def detail(self, series_id):
         sid = identifier(series_id)
@@ -1993,5 +2043,7 @@ class Provider:
         self.qr_login.close()
         self.seasons.clear()
         self.catalog_cache.close()
+        self.catalog_responses.close()
+        self.catalog_state.close()
         with self._source_guard:
             self._source_guard.notify_all()

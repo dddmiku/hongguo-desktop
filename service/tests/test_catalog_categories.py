@@ -16,6 +16,8 @@ from provider import Provider, ProviderError
 class CategoryTests(unittest.TestCase):
     def setUp(self):
         self.work = Path(__file__).resolve().parent / '.work' / 'categories' / self._testMethodName
+        import shutil
+        shutil.rmtree(self.work, ignore_errors=True)
         self.work.mkdir(parents=True, exist_ok=True)
         self.sdk = types.SimpleNamespace(filters=Mock(return_value=[
             {'type': 'category_dim_theme', 'items': [{'id': 'cate_5000', 'name': '爱情'}, {'id': 'cate_5021', 'name': '年代'}]},

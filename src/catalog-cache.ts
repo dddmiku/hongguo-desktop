@@ -4,11 +4,13 @@ import { uniqueCatalogItems } from './catalog-pagination';
 export interface CatalogFilterOption { id: string; name: string; }
 export interface CatalogFilterGroup { type: string; name?: string; items: CatalogFilterOption[]; }
 export type CatalogFilters = { themes?: string[]; themeOptions?: CatalogFilterOption[]; groups?: CatalogFilterGroup[] } | CatalogFilterGroup[];
-export interface CatalogResult { items: Series[]; hasMore?: boolean; cursor?: string; filters?: CatalogFilters; cached?: boolean; stale?: boolean; updating?: boolean; updatedAt?: number; warning?: string; }
+export interface CatalogResult { items: Series[]; hasMore?: boolean; cursor?: string; resumable?: boolean; filters?: CatalogFilters; cached?: boolean; stale?: boolean; updating?: boolean; updatedAt?: number; warning?: string; }
 interface Entry { at: number; data: CatalogResult; }
 const memory = new Map<string, Entry>();
 const STORAGE = 'hongguo:public-catalog-v2', MAX_ENTRIES = 12, MAX_AGE = 7 * 86400 * 1000;
 const MAX_MEMORY_ITEMS = 1000, MAX_DISK_ITEMS = 160;
+// Size-bounded LRU snapshot so recent 99-work boards fit inside localStorage.
+const MAX_DISK_CHARS = 2_000_000;
 let loaded = false;
 const persistable = (key: string) => !key.includes('mode=recommend') && !key.startsWith('/catalog/search');
 
@@ -47,16 +49,19 @@ function clean(data: CatalogResult, continuation = true): CatalogResult {
   const options = (rows: unknown) => Array.isArray(rows) ? rows.slice(0, 160).filter(row => row && typeof row.id === 'string' && typeof row.name === 'string').map(row => ({ id: row.id.slice(0, 80), name: row.name.slice(0, 80) })) : [];
   const groups = (rows: CatalogFilterGroup[] = []) => rows.slice(0, 20).filter(f => typeof f.type === 'string').map(f => ({ type: f.type.slice(0, 80), name: typeof f.name === 'string' ? f.name.slice(0, 80) : undefined, items: options(f.items) }));
   const filters: CatalogFilters | undefined = data.filters ? Array.isArray(data.filters) ? groups(data.filters) : { themeOptions: options(data.filters.themeOptions), themes: Array.isArray(data.filters.themes) ? data.filters.themes.filter(s => typeof s === 'string').slice(0, 80).map(s => s.slice(0, 80)) : [], groups: groups(data.filters.groups) } : undefined;
+  const resumable = data.resumable === true;
+  const keepCursor = continuation || resumable;
   return { items: uniqueCatalogItems((data.items || []).map(series).filter((item): item is Series => !!item)),
-    // Pagination tokens are server-bound and expire; a restored prefix must not
-    // pretend to own them. An in-memory page keeps its live continuation.
-    ...(continuation ? { hasMore: !!data.hasMore, cursor: typeof data.cursor === 'string' ? data.cursor.slice(0, 1024) : '' } : { hasMore: false, cursor: '' }),
+    // Persisted cursors are kept only when the service confirmed a durable
+    // TTL-backed continuation; live in-memory pages keep their token.
+    ...(keepCursor ? { hasMore: !!data.hasMore, cursor: typeof data.cursor === 'string' ? data.cursor.slice(0, 1024) : '' } : { hasMore: false, cursor: '' }),
+    ...(resumable ? { resumable: true } : {}),
     filters, updatedAt: data.updatedAt };
 }
 function load() {
   if (loaded) return; loaded = true;
   try {
-    const raw = localStorage.getItem(STORAGE); if (!raw || raw.length > 700000) return;
+    const raw = localStorage.getItem(STORAGE); if (!raw || raw.length > MAX_DISK_CHARS * 2) return;
     const rows = JSON.parse(raw);
     if (!Array.isArray(rows)) return;
     for (const row of rows.slice(0, MAX_ENTRIES)) if (typeof row?.key === 'string' && persistable(row.key) && typeof row.at === 'number' && Date.now() - row.at < MAX_AGE && Array.isArray(row.data?.items) && row.data.items.length <= MAX_DISK_ITEMS) memory.set(row.key, { at: row.at, data: clean(row.data, false) });
@@ -85,6 +90,19 @@ export function writeCatalog(key: string, data: CatalogResult) {
   if (data.items.length > MAX_MEMORY_ITEMS) memory.delete(key);
   else { const safe = clean(data); memory.set(key, { at: Date.now(), data: safe }); }
   prune();
-  try { localStorage.setItem(STORAGE, JSON.stringify([...memory.entries()].filter(([key, entry]) => persistable(key) && entry.data.items.length <= MAX_DISK_ITEMS).map(([key, entry]) => ({ key, at: entry.at, data: clean(entry.data, false) })))); } catch { /* Memory cache still serves navigation when disk storage is unavailable. */ }
+  try {
+    const ordered = [...memory.entries()].sort((a, b) => b[1].at - a[1].at);
+    const persisted: { key: string; at: number; data: CatalogResult }[] = [];
+    let chars = 0;
+    for (const [name, entry] of ordered) {
+      if (!persistable(name) || entry.data.items.length > MAX_DISK_ITEMS) continue;
+      const record = { key: name, at: entry.at, data: clean(entry.data, false) };
+      const serialized = JSON.stringify(record);
+      if (persisted.length && chars + serialized.length > MAX_DISK_CHARS) continue;
+      if (!persisted.length && serialized.length > MAX_DISK_CHARS) break;
+      persisted.push(record); chars += serialized.length;
+    }
+    localStorage.setItem(STORAGE, JSON.stringify(persisted));
+  } catch { /* Memory cache still serves navigation when disk storage is unavailable. */ }
 }
 export function clearPrivateCatalogs() { for (const key of memory.keys()) if (!persistable(key)) memory.delete(key); }

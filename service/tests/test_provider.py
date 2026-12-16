@@ -23,8 +23,9 @@ from device_identity import DeviceIdentityStore, IdentityError, RegistrationResu
 class ProviderTests(unittest.TestCase):
     def setUp(self):
         self.work = Path(__file__).resolve().parent / ".work" / self._testMethodName
+        import shutil
+        shutil.rmtree(self.work, ignore_errors=True)
         self.work.mkdir(parents=True, exist_ok=True)
-        (self.work / "catalog-cache.json").unlink(missing_ok=True)
         self.sdk = types.SimpleNamespace(
             get_episodes=Mock(return_value=({"series_id": "12345678", "title": "测试短剧", "episode_cnt": 2},
                  [{"index": 1, "vid": "23456789", "title": "第一集", "duration": 60},
@@ -610,11 +611,17 @@ class ProviderTests(unittest.TestCase):
             headers = {"Authorization": "Bearer " + "a" * 64}
             params = {"genre": "series", "board": "recommend"}
             first = client.get("/catalog/rank", params=params, headers=headers).json()
-            self.assertEqual(client.get("/catalog/rank", params=params, headers=headers).json(), first)
+            repeat = client.get("/catalog/rank", params=params, headers=headers).json()
+            self.assertEqual(repeat["items"], first["items"])
+            self.assertEqual(repeat["cursor"], first["cursor"])
+            self.assertTrue(repeat["cached"])
             fresh = client.get("/catalog/rank", params={**params, "refresh": "true"}, headers=headers).json()
             self.assertEqual([item["id"] for item in fresh["items"]], ["23456789"])
             self.assertNotEqual(first["cursor"], fresh["cursor"])
-            self.assertEqual(client.get("/catalog/rank", params=params, headers=headers).json(), fresh)
+            after = client.get("/catalog/rank", params=params, headers=headers).json()
+            self.assertEqual(after["items"], fresh["items"])
+            self.assertEqual(after["cursor"], fresh["cursor"])
+            self.assertTrue(after["cached"])
             continued = client.get("/catalog/rank", params={**params, "cursor": fresh["cursor"]}, headers=headers)
             self.assertEqual(continued.status_code, 200)
         old, new, continued = [call.kwargs["extra_query"] for call in self.sdk.api.call_args_list]
@@ -660,7 +667,10 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(body["items"][0]["id"], "23456789")
                     self.assertFalse(body["hasMore"])
                     self.assertEqual(body["cursor"], "")
-                    self.assertEqual(client.get("/catalog/rank", params=params, headers=headers).json(), body)
+                    repeat = client.get("/catalog/rank", params=params, headers=headers).json()
+                    self.assertEqual(repeat["items"], body["items"])
+                    self.assertEqual(repeat["cursor"], body["cursor"])
+                    self.assertTrue(repeat["cached"])
                     before = self.sdk.api.call_count
                     refreshed = client.get("/catalog/rank", params={**params, "refresh": "true"}, headers=headers)
                     self.assertEqual(refreshed.status_code, 200)
@@ -902,6 +912,53 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(item["heatText"], "6667万热度")
         self.assertEqual(item["playCount"], 39717586)
         self.assertEqual(item["tags"], ["爱情"])
+
+    def test_rank_response_and_cursor_survive_provider_restart(self):
+        page = self.ranking_page
+        self.sdk.api = Mock(side_effect=[
+            page(*(12345678 + offset for offset in range(10)), more=True, next_offset=10,
+                 session_id="s-1", rank_version=1),
+            page(34567890, 45678901, next_offset=20),
+        ])
+        first = self.provider.rank("recommend", "series", limit=10)
+        self.assertTrue(first["cursor"])
+        self.assertEqual(len(first["items"]), 10)
+        self.provider.close()
+        restarted = Provider(self.work, self.sdk, self.account)
+        self.addCleanup(restarted.close)
+        again = restarted.rank("recommend", "series", limit=10)
+        self.assertTrue(again["cached"])
+        self.assertTrue(again["resumable"])
+        self.assertEqual([item["id"] for item in again["items"]], [item["id"] for item in first["items"]])
+        self.assertEqual(again["cursor"], first["cursor"])
+        self.assertEqual(self.sdk.api.call_count, 1)
+        continued = restarted.rank("recommend", "series", cursor=again["cursor"], limit=27)
+        self.assertEqual([item["id"] for item in continued["items"]], ["34567890", "45678901"])
+        self.assertFalse(continued["hasMore"])
+        self.assertEqual(self.sdk.api.call_count, 2)
+
+    def test_browse_response_survives_provider_restart_and_resumes(self):
+        self.sdk.browse_page = Mock(side_effect=[
+            {"items": [{"series_id": "12345678", "title": "第一页"}],
+             "offset": 18, "shown": ["12345678"], "hasMore": True},
+            {"items": [{"series_id": "23456789", "title": "第二页"}],
+             "offset": 36, "shown": ["12345678", "23456789"], "hasMore": False},
+        ])
+        first = self.provider.browse("short_play")
+        self.assertTrue(first["cursor"])
+        self.provider.close()
+        restarted = Provider(self.work, self.sdk, self.account)
+        self.addCleanup(restarted.close)
+        again = restarted.browse("short_play")
+        self.assertTrue(again["cached"])
+        self.assertTrue(again["resumable"])
+        self.assertEqual(again["items"][0]["title"], "第一页")
+        self.assertEqual(again["cursor"], first["cursor"])
+        self.assertEqual(self.sdk.browse_page.call_count, 1)
+        second = restarted.browse("short_play", cursor=again["cursor"])
+        self.assertEqual(second["items"][0]["title"], "第二页")
+        self.assertFalse(second["hasMore"])
+        self.assertEqual(self.sdk.browse_page.call_count, 2)
 
     def test_upcoming_detail_without_episodes_keeps_metadata_and_disables_playback(self):
         self.sdk.get_episodes.return_value = (
