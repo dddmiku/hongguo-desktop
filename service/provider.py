@@ -27,6 +27,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 import network
 import danmaku as danmaku_contract
+import rank_metadata
 from favorite_sync import set_favorite as reconcile_favorite
 from api_runtime_config import cached_playback_hosts, load_playback_hosts
 from progress_contract import build_playback_progress_item, build_progress_item, epoch_seconds, mobile_position_seconds
@@ -35,7 +36,7 @@ from seasons import SeasonResolver
 from search import SearchRows, rank_results, search_series
 from web_search import OfficialWebSearch
 from qr_login import QrLoginManager, QrLoginError
-from series_rankings import read_series_rank_page
+from series_rankings import RANK_GENRES, read_rank_page
 from device_identity import DeviceIdentityStore, IdentityError
 from device_registration import DeviceRegistrar, CandidateValidator, IdentityWorker, REGISTRATION_PROFILE
 
@@ -49,6 +50,7 @@ CODECS = {"bytevc1", "hevc", "h265", "hvc1", "avc1", "h264"}
 # refreshes itself when a token does expire, so keep it alive across normal
 # reading pauses without holding ranking state forever.
 PAGINATION_TTL_SECONDS = 3600
+DETAIL_ENRICH_TIMEOUT = 8.0
 
 
 # Fixed protocol salt for the official playback URL envelope; no account material.
@@ -103,18 +105,20 @@ def number(value, default=0):
 
 def normalize_series(raw: dict) -> dict:
     sid = identifier(raw.get("id") or raw.get("seriesId") or raw.get("series_id") or raw.get("book_id"))
-    tags = raw.get("tags") or raw.get("category") or []
-    if isinstance(tags, str):
-        tags = [part.strip() for part in tags.split("/") if part.strip()]
+    tags = rank_metadata.tags(raw)
+    metadata = rank_metadata.metadata(raw)
     actors = raw.get("actors") or raw.get("celebrities") or []
     actors = [str(item.get("演员") or item.get("nickname") or "") if isinstance(item, dict)
               else str(item) for item in actors] if isinstance(actors, list) else []
+    if not any(actors):
+        actors = [entry["name"] for entry in metadata.get("cast", [])]
     cover = str(raw.get("cover") or raw.get("thumb_url") or "")
     result = {"id": sid, "title": str(raw.get("title") or raw.get("book_name") or "未命名短剧")[:200],
             "cover": cover if cover.startswith("https://") else "", "intro": str(raw.get("intro") or "")[:2000],
             "totalEpisodes": number(raw.get("totalEpisodes") or raw.get("episodeCount") or raw.get("episode_cnt")),
-            "tags": [str(item)[:80] for item in tags[:12]] if isinstance(tags, list) else [],
-            "actors": [actor for actor in actors if actor][:20], "score": str(raw.get("score") or "")[:20]}
+            "tags": tags, "actors": [actor for actor in actors if actor][:20],
+            "score": metadata.pop("score", str(raw.get("score") or "")[:20])}
+    result.update(metadata)
     content_type = raw.get("content_type")
     if content_type in (None, "", 0, "0", False):
         content_type = raw.get("genre")
@@ -744,52 +748,115 @@ class Provider:
                     **({'warning': '部分搜索结果暂未补齐'} if not getattr(rows, 'complete', True) else {})}
         return self.cache.get(('suggestions', query), 30, load, cacheable=lambda result: 'warning' not in result)
 
-    def rank(self, board="hot", genre="short_play", cursor="", refresh=False, limit=None, gender=""):
+    def rank(self, board="hot", genre="short_play", cursor="", refresh=False, limit=None,
+             gender="", panel="", background=""):
         if genre != "series":
             self._genre(genre)
-        if board not in ({"recommend", "new"} if genre == "series" else {"hot", "new", "recommend"}):
+        boards = RANK_GENRES.get(genre, {}).get("boards", {})
+        if board not in boards:
             raise ProviderError("INPUT_INVALID", "榜单不正确", 400)
         if not isinstance(cursor, str) or len(cursor) > 80:
             raise ProviderError("INPUT_INVALID", "榜单分页不正确", 400)
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 99):
+            raise ProviderError("INPUT_INVALID", "榜单每页数量不正确", 400)
         gender = self._gender(gender)
-        if genre == "series":
-            if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50):
-                raise ProviderError("INPUT_INVALID", "榜单每页数量不正确", 400)
-            return self._series_rank_page(board, cursor, refresh, batch_size=limit)
-        if cursor:
-            raise ProviderError("INPUT_INVALID", "这项榜单暂不支持分页", 400)
-        def read():
-            if genre == "comic_series" and not gender:
-                rows = self.sdk.rank(board, limit=50)
-            else:
-                options = {"gender": gender} if gender else {}
-                rows = self.sdk.browse(genre, sort="online_time" if board == "new" else "hot_score",
-                                       max_items=50, **options)
-            return self._list(rows)
-        key = ("rank", board, genre, gender)
-        if refresh:
-            self.cache.invalidate(key)
-        return {"items": self.cache.get(key, 120, lambda: self._read("读取排行榜", read))}
+        for label, value in (("榜单分类", panel), ("榜单背景", background)):
+            if not isinstance(value, str) or len(value) > 512 or (
+                    value and not re.fullmatch(r"[A-Za-z0-9_/-]{1,80}(?:,[A-Za-z0-9_/-]{1,80}){0,11}", value)):
+                raise ProviderError("INPUT_INVALID", label + "筛选不正确", 400)
+        return self._rank_page(genre, board, cursor, refresh, batch_size=limit,
+                               panel=panel, background=background, gender=gender)
 
-    def _series_rank_page(self, board, cursor, refresh, batch_size=None):
-        key = ("series-rank-page", board, cursor, batch_size)
+    @staticmethod
+    def _selector_has_gender(filters, gender):
+        groups = filters.get("groups") if isinstance(filters, dict) else None
+        if not isinstance(groups, list):
+            return False
+        wanted = "gender_male" if gender == "1" else "gender_female"
+        for group in groups:
+            if not isinstance(group, dict) or (group.get("name") != "综合" and group.get("type") != "other"):
+                continue
+            ids = {item.get("id") for item in group.get("items", []) if isinstance(item, dict)}
+            if wanted in ids:
+                return True
+        return False
+
+    @staticmethod
+    def _panel_parts(panel):
+        return [part for part in str(panel or "").split(",") if part]
+
+    @staticmethod
+    def _panel_has_gender(panel):
+        return any(part in ("gender_male", "gender_female") for part in str(panel or "").split(","))
+
+    @staticmethod
+    def _panel_with_gender(panel, gender):
+        wanted = "gender_male" if gender == "1" else "gender_female"
+        parts = [part for part in str(panel or "").split(",") if part]
+        if wanted not in parts:
+            parts.append(wanted)
+        return ",".join(parts)
+
+    @staticmethod
+    def _allowed_old_panels(panel, gender):
+        base = frozenset(part for part in str(panel or "").split(",") if part)
+        allowed = {base}
+        if gender and not Provider._panel_has_gender(panel):
+            wanted = "gender_male" if gender == "1" else "gender_female"
+            allowed.add(frozenset(base | {wanted}))
+        return allowed
+
+    def _rank_page(self, genre, board, cursor, refresh, batch_size=None,
+                   panel="", background="", gender=""):
+        key = ("rank-page", genre, board, panel, background, gender, cursor, batch_size)
         if refresh:
             self.cache.invalidate(key)
+
+        def fetch(continuation, panel_value):
+            response = self._read("读取排行榜", lambda: read_rank_page(
+                self.sdk, genre, board, continuation, panel=panel_value, background=background))
+            return response
+
         def load():
-            old = None
+            old, filters = None, None
+            effective_panel = panel
             if cursor:
-                old = self.cache.get(("series-rank-cursor", cursor), PAGINATION_TTL_SECONDS, lambda: None)
-                if not old or old["board"] != board:
+                old = self.cache.get(("rank-cursor", cursor), PAGINATION_TTL_SECONDS, lambda: None)
+                if (not isinstance(old, dict) or old.get("genre") != genre or old.get("board") != board
+                        or old.get("gender", "") != gender or old.get("background", "") != background):
                     raise ProviderError("CURSOR_EXPIRED", "榜单已更新，请刷新后继续", 400)
+                old_panel = old.get("panel", "")
+                old_parts = frozenset(self._panel_parts(old_panel))
+                if old_parts not in self._allowed_old_panels(panel, gender):
+                    raise ProviderError("CURSOR_EXPIRED", "榜单已更新，请刷新后继续", 400)
+                effective_panel = old_panel
+                filters = old.get("filters")
             seen = set(old["seen"]) if old else set()
             continuation = old["continuation"] if old else None
             items, warning, has_more = [], "", False
+            first_response = None
+            if not cursor and gender and not self._panel_has_gender(panel):
+                # The selector tells us whether "综合" actually offers a
+                # gender option; never inject an unsupported selector id.
+                probe = fetch(None, panel)
+                filters = probe.get("filters") or filters
+                if self._selector_has_gender(filters, gender):
+                    effective_panel = self._panel_with_gender(panel, gender)
+                    first_response = fetch(None, effective_panel)
+                    filters = first_response.get("filters") or filters
+                else:
+                    effective_panel = panel
+                    first_response = probe
             if batch_size is None:
-                # Keep the one-upstream-page contract for existing callers.
-                # Skip a bounded run of duplicate/invalid cells without falsely
-                # declaring the ranking complete or hanging on a broken upstream.
-                for _ in range(3):
-                    response = self._read("读取排行榜", lambda: read_series_rank_page(self.sdk, board, continuation))
+                # Keep the one-upstream-page contract for direct callers. Skip
+                # a bounded run of duplicate/invalid cells without declaring a
+                # broken upstream complete.
+                for attempt in range(3):
+                    if attempt == 0 and first_response is not None:
+                        response, first_response = first_response, None
+                    else:
+                        response = fetch(continuation, effective_panel)
+                    filters = response.get("filters") or filters
                     items = [item for item in self._list(response["items"]) if item["id"] not in seen]
                     has_more, continuation = response["hasMore"], response["continuation"]
                     warning = response["warning"]
@@ -801,10 +868,9 @@ class Provider:
                 if has_more:
                     seen.update(item["id"] for item in items)
             else:
-                # The UI asks for 50 works at a time. Official pages are smaller,
-                # so aggregate their cursors here and preserve any overflow in the
-                # next cursor rather than making the user click for every small page.
-                target = min(50, max(1, int(batch_size)))
+                # The desktop asks for up to 99 works at a time. Official pages
+                # are smaller, so aggregate cursors here and preserve overflow.
+                target = min(99, max(1, int(batch_size)))
                 pending = list(old.get("pending", [])) if old else []
                 upstream_more = bool(old.get("upstream_more", True)) if old else True
                 scanned, stalled = 0, 0
@@ -814,9 +880,13 @@ class Provider:
                         if item["id"] not in seen:
                             items.append(item)
                             seen.add(item["id"])
-                    if len(items) >= target or not upstream_more or scanned >= 10:
+                    if len(items) >= target or not upstream_more or scanned >= 20:
                         break
-                    response = self._read("读取排行榜", lambda: read_series_rank_page(self.sdk, board, continuation))
+                    if first_response is not None:
+                        response, first_response = first_response, None
+                    else:
+                        response = fetch(continuation, effective_panel)
+                    filters = response.get("filters") or filters
                     scanned += 1
                     continuation = response["continuation"]
                     upstream_more = bool(response["hasMore"])
@@ -847,12 +917,20 @@ class Provider:
                     warning = "本次浏览作品较多，请刷新榜单继续查看"
                 else:
                     next_cursor = secrets.token_hex(12)
-                    state = {"board": board, "seen": list(seen), "continuation": continuation}
+                    state = {"genre": genre, "board": board, "panel": effective_panel,
+                             "background": background, "gender": gender,
+                             "seen": list(seen), "continuation": continuation}
+                    if filters:
+                        state["filters"] = filters
                     if batch_size is not None:
                         state.update({"pending": pending, "upstream_more": upstream_more})
-                    self.cache.get(("series-rank-cursor", next_cursor), PAGINATION_TTL_SECONDS, lambda: state)
-            return {"items": items, "hasMore": has_more, "cursor": next_cursor,
-                    **({"warning": warning} if warning else {})}
+                    self.cache.get(("rank-cursor", next_cursor), PAGINATION_TTL_SECONDS, lambda: state)
+            body = {"items": items, "hasMore": has_more, "cursor": next_cursor}
+            if filters:
+                body["filters"] = filters
+            if warning:
+                body["warning"] = warning
+            return body
         return self.cache.get(key, 120, load, cacheable=lambda result: "warning" not in result)
 
     def filters(self, genre="short_play"):
@@ -933,8 +1011,65 @@ class Provider:
                          "duration": number(row.get("duration"))} for row in rows if number(row.get("index"))]
             if not episodes:
                 raise ProviderError("SERIES_NOT_FOUND", "这部剧暂时没有可播放的剧集", 404)
-            return {"series": normalize_series({**meta, "id": sid}), "episodes": episodes}
-        return self.cache.get(("detail", sid), 600, lambda: self._read("读取剧集", read))
+            return {"series": normalize_series({**(meta or {}), "id": sid}), "episodes": episodes}
+        core = self.cache.get(("detail", sid), 600, lambda: self._read("读取剧集", read))
+        enrichment = self._detail_enrichment(sid)
+        if not enrichment:
+            return core
+        return {**core, "series": {**core["series"], **enrichment}}
+
+    def _detail_enrichment(self, sid):
+        stats_reader = getattr(self.sdk, "book_stats", None)
+        creators_reader = getattr(self.sdk, "main_creators", None)
+        if not callable(stats_reader) and not callable(creators_reader):
+            return {}
+
+        def load():
+            results = {}
+
+            def run(key, reader):
+                try:
+                    value = reader(sid)
+                    if isinstance(value, dict):
+                        results[key] = value
+                except Exception:
+                    pass
+
+            threads = []
+            for key, reader in (("stats", stats_reader), ("creators", creators_reader)):
+                if not callable(reader):
+                    continue
+                thread = threading.Thread(target=run, args=(key, reader),
+                                          name="detail-enrichment-" + key, daemon=True)
+                thread.start()
+                threads.append(thread)
+            deadline = time.monotonic() + DETAIL_ENRICH_TIMEOUT
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            out = {}
+            stats = results.get("stats") or {}
+            score = stats.get("score")
+            if isinstance(score, str) and score.strip():
+                out["score"] = score.strip()[:20]
+            for name in ("scoreCount", "commentCount"):
+                value = stats.get(name)
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    out[name] = value
+            creators = results.get("creators") or {}
+            cast = creators.get("cast")
+            if isinstance(cast, list) and cast:
+                out["cast"] = cast
+                actors = [entry.get("name") for entry in cast
+                          if isinstance(entry, dict) and isinstance(entry.get("name"), str)]
+                if actors:
+                    out["actors"] = actors[:20]
+            producer = creators.get("producer")
+            if isinstance(producer, str) and producer.strip():
+                out["producer"] = producer.strip()[:120]
+            return out
+
+        return self.cache.get(("detail-enrichment", sid), 600, load,
+                              cacheable=lambda value: bool(value))
 
     def next_season(self, series_id, refresh=False):
         return self.seasons.resolve(identifier(series_id), refresh=refresh)

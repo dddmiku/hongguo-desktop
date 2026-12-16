@@ -290,20 +290,49 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(female["items"][0]["title"], "女频剧")
         self.assertEqual(self.sdk.browse.call_args_list[0].kwargs["gender"], "1")
         self.assertEqual(self.sdk.browse.call_args_list[1].kwargs["gender"], "0")
-        self.provider.rank("hot", "short_play", gender="0")
-        self.assertEqual(self.sdk.browse.call_args.kwargs["gender"], "0")
+        short_selector = self.rank_selector("human", "human_hot_play")
+        comic_selector = self.rank_selector("comic_series_rank", "comic_series_new_rank")
+        self.sdk.api = Mock(side_effect=[
+            self.ranking_page(11111111, selector=short_selector),
+            self.ranking_page(12345678, selector=short_selector),
+            self.ranking_page(11111111, selector=short_selector),
+            self.ranking_page(23456789, selector=short_selector),
+            self.ranking_page(11111111, selector=comic_selector),
+            self.ranking_page(34567890, selector=comic_selector),
+        ])
+        female_rank = self.provider.rank("hot", "short_play", gender="0")
+        male_rank = self.provider.rank("hot", "short_play", gender="1")
+        self.assertEqual(female_rank["items"][0]["id"], "12345678")
+        self.assertEqual(male_rank["items"][0]["id"], "23456789")
+        self.assertEqual(female_rank["filters"]["groups"][0],
+                         {"type": "other", "name": "综合", "items": [
+                             {"id": "", "name": "总榜"},
+                             {"id": "gender_female", "name": "女频"},
+                             {"id": "gender_male", "name": "男频"}]})
+        calls = [call.kwargs["extra_query"] for call in self.sdk.api.call_args_list]
+        female = [query for query in calls if query["selected_items"] == "human"
+                  and query.get("panel_selected_items") == "gender_female"]
+        male = [query for query in calls if query["selected_items"] == "human"
+                and query.get("panel_selected_items") == "gender_male"]
+        self.assertEqual(len(female), 1)
+        self.assertEqual(len(male), 1)
+        self.assertEqual(female[0]["sub_selected_items"], "human_hot_play")
+        self.assertNotEqual(female[0]["session_uuid"], male[0]["session_uuid"])
+        self.assertTrue(any("panel_selected_items" not in query for query in calls[:2]))
         self.sdk.rank = Mock(return_value=[{"series_id": "23456789", "title": "女频漫剧"}])
         ranked = self.provider.rank("new", "comic_series", gender="0")
-        self.assertEqual(ranked["items"][0]["title"], "女频剧")
+        self.assertEqual(ranked["items"][0]["id"], "34567890")
         self.sdk.rank.assert_not_called()
-        self.assertEqual(self.sdk.browse.call_args.kwargs["gender"], "0")
-        self.assertEqual(self.sdk.browse.call_args.kwargs["sort"], "online_time")
-        calls = self.sdk.browse.call_count
+        comic_query = self.sdk.api.call_args.kwargs["extra_query"]
+        self.assertEqual(comic_query["selected_items"], "comic_series_rank")
+        self.assertEqual(comic_query["sub_selected_items"], "comic_series_new_rank")
+        self.assertEqual(comic_query["panel_selected_items"], "gender_female")
+        calls = self.sdk.api.call_count
         with self.assertRaises(ProviderError):
             self.provider.home("short_play", gender="2")
         with self.assertRaises(ProviderError):
             self.provider.rank("hot", "short_play", gender="all")
-        self.assertEqual(self.sdk.browse.call_count, calls)
+        self.assertEqual(self.sdk.api.call_count, calls)
 
     def test_gendered_recommendation_uses_category_pages_instead_of_unfiltered_feed(self):
         self.sdk.browse_page = Mock(return_value={
@@ -369,10 +398,40 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.sdk.api.call_count, 1)
 
     @staticmethod
-    def ranking_page(*ids, more=False, next_offset=0, **continuation):
-        return {"code": 0, "data": {**continuation, "cell_view": {
+    def ranking_page(*ids, more=False, next_offset=0, selector=None, **continuation):
+        view = {
             "cell_data": [{"video_data": [{"series_id": str(sid), "title": "测试系列"}]} for sid in ids],
-            "has_more": more, "next_offset": next_offset}}}
+            "has_more": more, "next_offset": next_offset,
+        }
+        if selector is not None:
+            view["cell_selector"] = selector
+        return {"code": 0, "data": {**continuation, "cell_view": view}}
+
+    @staticmethod
+    def rank_selector(selected, sub, *, gender=True, background=False):
+        board = {
+            "selector_item_id": sub, "show_name": "榜单",
+            "panel_selector": {"inner_rows": [
+                {"row_name": "综合", "type": "other", "items": [
+                    {"selector_item_id": "", "show_name": "总榜"},
+                    *([{"selector_item_id": "gender_female", "show_name": "女频"},
+                       {"selector_item_id": "gender_male", "show_name": "男频"}] if gender else []),
+                ]},
+                {"row_name": "主题情节", "type": "theme_plot", "items": [
+                    {"selector_item_id": "cate_739", "show_name": "逆袭"}]},
+            ]},
+        }
+        if background:
+            board["background_selector"] = {"inner_rows": [
+                {"row_name": "综合", "type": "month", "items": [
+                    {"selector_item_id": "date_all", "show_name": "总榜"}]},
+                {"row_name": "11月", "type": "month", "items": [
+                    {"selector_item_id": "date_202611", "show_name": "11月"}]},
+            ]}
+        return {"outer_row": {"type": "outer_row", "items": [{
+            "selector_item_id": selected, "show_name": "分类",
+            "sub_cell_selector": {"outer_row": {"items": [board]}},
+        }]}}
 
     def test_series_ranking_route_loads_distinct_pages_until_the_upstream_end(self):
         page = self.ranking_page
@@ -430,13 +489,62 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(ids, [str(value) for batch in rows for value in batch])
         self.assertEqual(self.sdk.api.call_count, 4)
 
-    def test_series_ranking_limit_rejects_values_over_50(self):
-        self.sdk.api = Mock()
+    def test_ranking_limit_accepts_99_and_rejects_values_over_99(self):
+        self.sdk.api = Mock(return_value=self.ranking_page(12345678, more=False))
         with TestClient(create_app(self.provider, "a" * 64)) as client:
-            response = client.get("/catalog/rank", params={"genre": "series", "limit": 51},
-                                  headers={"Authorization": "Bearer " + "a" * 64})
-        self.assertEqual(response.status_code, 422)
-        self.sdk.api.assert_not_called()
+            headers = {"Authorization": "Bearer " + "a" * 64}
+            accepted = client.get("/catalog/rank",
+                                  params={"genre": "series", "board": "recommend", "limit": 99},
+                                  headers=headers)
+            rejected = client.get("/catalog/rank",
+                                  params={"genre": "series", "board": "recommend", "limit": 100},
+                                  headers=headers)
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(rejected.status_code, 422)
+        self.assertEqual(self.sdk.api.call_count, 1)
+
+    def test_ranking_limit_99_aggregates_real_pages_and_preserves_overflow(self):
+        page = self.ranking_page
+        pages = []
+        for index in range(6):
+            start = 12345678 + index * 17
+            pages.append(page(*(start + offset for offset in range(17)),
+                              more=index < 5, next_offset=(index + 1) * 17))
+        self.sdk.api = Mock(side_effect=pages)
+        with TestClient(create_app(self.provider, "a" * 64)) as client:
+            headers = {"Authorization": "Bearer " + "a" * 64}
+            params = {"genre": "series", "board": "recommend", "limit": 99}
+            first = client.get("/catalog/rank", params=params, headers=headers)
+            self.assertEqual(first.status_code, 200)
+            first_body = first.json()
+            self.assertEqual(len(first_body["items"]), 99)
+            self.assertTrue(first_body["hasMore"])
+            self.assertTrue(first_body["cursor"])
+            second = client.get("/catalog/rank",
+                                params={**params, "cursor": first_body["cursor"]}, headers=headers)
+            self.assertEqual(second.status_code, 200)
+            second_body = second.json()
+            self.assertEqual(len(second_body["items"]), 3)
+            self.assertFalse(second_body["hasMore"])
+            self.assertEqual(second_body["cursor"], "")
+            ids = [row["id"] for row in first_body["items"] + second_body["items"]]
+            expected = [str(12345678 + index) for index in range(102)]
+            self.assertEqual(ids, expected)
+        self.assertEqual(self.sdk.api.call_count, 6)
+
+    def test_ranking_limit_99_stops_at_the_real_end_of_a_short_board(self):
+        page = self.ranking_page
+        pages = []
+        for index in range(5):
+            start = 22345678 + index * 10
+            pages.append(page(*(start + offset for offset in range(10)),
+                              more=index < 4, next_offset=(index + 1) * 10))
+        self.sdk.api = Mock(side_effect=pages)
+        result = self.provider.rank("must_watch", "short_play", limit=99)
+        self.assertEqual(len(result["items"]), 50)
+        self.assertFalse(result["hasMore"])
+        self.assertEqual(result["cursor"], "")
+        self.assertEqual(self.sdk.api.call_count, 5)
 
     def test_series_ranking_continuation_survives_a_normal_reading_pause(self):
         self.sdk.api = Mock(side_effect=[self.ranking_page(12345678, more=True, next_offset=10),
@@ -532,26 +640,248 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual([call.kwargs["extra_query"].get("offset") for call in self.sdk.api.call_args_list],
                          [None, "10", "20", "30"])
 
-    def test_non_series_rank_routes_preserve_one_shot_responses_and_refresh(self):
-        self.sdk.api = Mock()
-        self.sdk.rank = Mock(return_value=[{"series_id": "23456789", "title": "测试漫剧"}])
+    def test_non_series_rank_routes_use_official_ranking_cell_and_refresh(self):
+        self.sdk.api = Mock(return_value=self.ranking_page(23456789))
+        self.sdk.browse = Mock()
+        self.sdk.rank = Mock()
+        expected = {
+            "short_play": ("human", "human_new_rank"),
+            "ai_series": ("ai_playlet", "ai_playlet_new_rank"),
+            "comic_series": ("comic_series_rank", "comic_series_new_rank"),
+        }
         with TestClient(create_app(self.provider, "a" * 64)) as client:
             headers = {"Authorization": "Bearer " + "a" * 64}
-            for genre, expected in (("short_play", "12345678"), ("ai_series", "12345678"),
-                                    ("comic_series", "23456789")):
+            for genre, (selected, sub) in expected.items():
                 with self.subTest(genre=genre):
                     params = {"genre": genre, "board": "new"}
                     first = client.get("/catalog/rank", params=params, headers=headers)
                     self.assertEqual(first.status_code, 200)
-                    self.assertEqual(set(first.json()), {"items"})
-                    self.assertEqual(first.json()["items"][0]["id"], expected)
-                    self.assertEqual(client.get("/catalog/rank", params=params, headers=headers).json(), first.json())
+                    body = first.json()
+                    self.assertEqual(body["items"][0]["id"], "23456789")
+                    self.assertFalse(body["hasMore"])
+                    self.assertEqual(body["cursor"], "")
+                    self.assertEqual(client.get("/catalog/rank", params=params, headers=headers).json(), body)
+                    before = self.sdk.api.call_count
                     refreshed = client.get("/catalog/rank", params={**params, "refresh": "true"}, headers=headers)
-                    self.assertEqual(refreshed.json(), first.json())
-        self.sdk.api.assert_not_called()
-        self.assertEqual(self.sdk.browse.call_count, 4)
-        self.assertEqual(self.sdk.rank.call_count, 2)
-        self.sdk.rank.assert_called_with("new", limit=50)
+                    self.assertEqual(refreshed.status_code, 200)
+                    self.assertEqual(self.sdk.api.call_count, before + 1)
+                    queries = [call.kwargs["extra_query"] for call in self.sdk.api.call_args_list
+                               if call.kwargs["extra_query"]["selected_items"] == selected]
+                    self.assertEqual(queries[0]["sub_selected_items"], sub)
+                    self.assertNotEqual(queries[0]["session_uuid"], queries[-1]["session_uuid"])
+        self.sdk.browse.assert_not_called()
+        self.sdk.rank.assert_not_called()
+
+    def test_rank_panel_background_and_gender_stay_in_cursor_scope_and_cache(self):
+        page = self.ranking_page
+        self.sdk.api = Mock(side_effect=[
+            page(12345678, 23456789, more=True, next_offset=10, session_id="s-1", rank_version=1),
+            page(34567890, next_offset=20),
+            page(45678901),
+            page(56789012),
+        ])
+        first = self.provider.rank("hot", "short_play", gender="1", panel="cate_739",
+                                   background="date_all/date_202611")
+        self.assertTrue(first["cursor"])
+        initial = self.sdk.api.call_args_list[0].kwargs["extra_query"]
+        self.assertEqual(initial["panel_selected_items"], "cate_739")
+        self.assertEqual(initial["background_selected_items"], "date_all/date_202611")
+        second = self.provider.rank("hot", "short_play", first["cursor"], gender="1",
+                                    panel="cate_739", background="date_all/date_202611")
+        self.assertEqual([row["id"] for row in second["items"]], ["34567890"])
+        continued = self.sdk.api.call_args_list[1].kwargs["extra_query"]
+        self.assertEqual(continued, {
+            **initial, "offset": "10", "session_id": "s-1", "rank_version": "1",
+        })
+        with self.assertRaises(ProviderError) as error:
+            self.provider.rank("hot", "short_play", first["cursor"], gender="1",
+                               panel="cate_652", background="date_all/date_202611")
+        self.assertEqual(error.exception.code, "CURSOR_EXPIRED")
+        self.provider.rank("hot", "short_play", gender="1",
+                           panel="gender_female,cate_739")
+        explicit = self.sdk.api.call_args_list[2].kwargs["extra_query"]
+        self.assertEqual(explicit["panel_selected_items"], "gender_female,cate_739")
+        self.provider.rank("hot", "short_play", gender="0",
+                           panel="gender_female,cate_739")
+        self.assertEqual(self.sdk.api.call_count, 4)
+        self.assertEqual(self.sdk.api.call_args_list[3].kwargs["extra_query"]["panel_selected_items"],
+                         "gender_female,cate_739")
+        calls = self.sdk.api.call_count
+        for invalid in ("bad panel", "cate_739,,cate_652", "x" * 513):
+            with self.subTest(invalid=invalid[:12]):
+                with self.assertRaises(ProviderError):
+                    self.provider.rank("hot", "short_play", panel=invalid)
+        self.assertEqual(self.sdk.api.call_count, calls)
+
+    def test_rank_response_exposes_real_panel_and_background_selector_groups(self):
+        selector = self.rank_selector("human", "human_hot_play", background=True)
+        self.sdk.api = Mock(return_value=self.ranking_page(12345678, selector=selector))
+        result = self.provider.rank("hot", "short_play", panel="cate_739")
+        self.assertEqual(result["filters"], {"groups": [
+            {"type": "other", "name": "综合", "items": [
+                {"id": "", "name": "总榜"},
+                {"id": "gender_female", "name": "女频"},
+                {"id": "gender_male", "name": "男频"}]},
+            {"type": "theme_plot", "name": "主题情节",
+             "items": [{"id": "cate_739", "name": "逆袭"}]},
+            {"type": "rank_background", "name": "综合",
+             "items": [{"id": "date_all", "name": "总榜"}]},
+            {"type": "rank_background", "name": "11月",
+             "items": [{"id": "date_202611", "name": "11月"}]},
+        ]})
+
+    def test_rank_merges_gender_preference_with_non_gender_panel_and_keeps_cursor_scope(self):
+        selector = self.rank_selector("human", "human_hot_play")
+        page = self.ranking_page
+        self.sdk.api = Mock(side_effect=[
+            page(11111111, more=True, next_offset=10, selector=selector),
+            page(12345678, more=True, next_offset=10, session_id="s-1", rank_version=1,
+                 selector=selector),
+            page(23456789, next_offset=20, selector=selector),
+        ])
+        first = self.provider.rank("hot", "short_play", gender="1", panel="cate_739", limit=1)
+        self.assertEqual([row["id"] for row in first["items"]], ["12345678"])
+        self.assertTrue(first["cursor"])
+        queries = [call.kwargs["extra_query"] for call in self.sdk.api.call_args_list]
+        self.assertEqual(queries[0]["panel_selected_items"], "cate_739")
+        self.assertEqual(queries[1]["panel_selected_items"], "cate_739,gender_male")
+        second = self.provider.rank("hot", "short_play", first["cursor"], gender="1",
+                                    panel="cate_739", limit=1)
+        self.assertEqual([row["id"] for row in second["items"]], ["23456789"])
+        continued = self.sdk.api.call_args_list[2].kwargs["extra_query"]
+        self.assertEqual(continued, {
+            **queries[1], "offset": "10", "session_id": "s-1", "rank_version": "1",
+        })
+        self.assertEqual(self.sdk.api.call_count, 3)
+
+    def test_gender_preference_is_not_injected_when_selector_has_no_gender_option(self):
+        selector = self.rank_selector("ai_playlet", "ai_playlet_hot_sc", gender=False)
+        self.sdk.api = Mock(return_value=self.ranking_page(12345678, selector=selector))
+        result = self.provider.rank("recommend", "ai_series", gender="1")
+        self.assertEqual(result["items"][0]["id"], "12345678")
+        self.assertNotIn("panel_selected_items", self.sdk.api.call_args.kwargs["extra_query"])
+        self.assertEqual(self.sdk.api.call_count, 1)
+
+    def test_rank_metadata_and_detail_metadata_keep_only_real_values(self):
+        model = normalize_series({
+            "series_id": "12345678", "title": "数据校验",
+            "sub_title_list": [{"content": "都市"}, {"content": "李知白", "data_type": 23}],
+            "rec_text_item": {"RecommendText": "4373万热度"},
+            "secondary_info_list": [
+                {"content": "评分8.6", "rec_type": 21},
+                {"content": "387.2万点赞", "rec_type": 0},
+                {"content": "61.3万收藏", "rec_type": 5},
+            ],
+            "play_cnt": 43800000, "copyright": "点燃剧场",
+        })
+        self.assertEqual(model["score"], "8.6")
+        self.assertEqual(model["heatText"], "4373万热度")
+        self.assertEqual(model["likeText"], "387.2万点赞")
+        self.assertEqual(model["favoriteText"], "61.3万收藏")
+        self.assertEqual(model["playCount"], 43800000)
+        self.assertEqual(model["copyright"], "点燃剧场")
+        self.assertEqual(model["tags"], ["都市"])
+        self.assertEqual(model["actors"], ["李知白"])
+        self.assertEqual(model["cast"], [{"name": "李知白"}])
+
+        meta = {
+            "series_id": "12345678", "title": "数据校验", "episode_cnt": 2, "status": "完结",
+            "play_cnt": 43800000, "followed_cnt": 613000, "digg_cnt": 3870000,
+            "hot_score": 995, "copyright": "点燃剧场", "category": ["都市", "校园"],
+            "sub_title_list": [{"content": "都市"}],
+            "celebrities": [
+                {"nickname": "方洛", "role_name": "角色方洛", "role_type": 0,
+                 "avatar": "https://example.invalid/a.jpg"},
+                {"nickname": "楚涵雅", "role_name": "角色楚涵雅", "celebrity_type": 2},
+                {"nickname": "点燃剧场", "role_name": "出品方"},
+            ],
+        }
+        rows = [
+            {"index": 1, "vid": "23456789", "title": "第一集", "duration": 60, "comment_count": 300},
+            {"index": 2, "vid": "23456790", "title": "第二集", "duration": 60, "comment_count": 398},
+        ]
+        self.sdk.get_episodes.return_value = (meta, rows)
+        detail = self.provider.detail("12345678")["series"]
+        self.assertEqual(detail["playCount"], 43800000)
+        self.assertEqual(detail["followCount"], 613000)
+        self.assertEqual(detail["diggCount"], 3870000)
+        self.assertEqual(detail["hotScore"], 995)
+        self.assertEqual(detail["copyright"], "点燃剧场")
+        self.assertEqual(detail["producer"], "点燃剧场")
+        self.assertEqual([entry["name"] for entry in detail["cast"]],
+                         ["方洛", "楚涵雅", "点燃剧场"])
+        self.assertEqual(detail["cast"][0]["kind"], "主演")
+        self.assertEqual(detail["cast"][0]["role"], "角色方洛")
+        self.assertEqual(detail["cast"][0]["avatar"], "https://example.invalid/a.jpg")
+        self.assertNotIn("commentCount", detail)
+
+        self.sdk.get_episodes.return_value = (
+            {**meta, "series_id": "87654321", "book_comment_count": 698}, rows)
+        explicit = self.provider.detail("87654321")["series"]
+        self.assertEqual(explicit["commentCount"], 698)
+
+    def test_detail_enrichment_merges_public_stats_and_main_creators(self):
+        meta = {
+            "series_id": "12345678", "title": "数据校验", "episode_cnt": 1, "status": "完结",
+            "category": ["都市"], "online_time": 1797206400,
+        }
+        rows = [{"index": 1, "vid": "23456789", "title": "第一集", "duration": 60}]
+        self.sdk.get_episodes.return_value = (meta, rows)
+        self.sdk.book_stats = Mock(return_value={
+            "score": "8.2", "scoreCount": 123, "commentCount": 122})
+        self.sdk.main_creators = Mock(return_value={
+            "cast": [
+                {"name": "李知白", "kind": "主演", "role": "厨神", "avatar": "https://example.invalid/a.jpg"},
+                {"name": "林清鸢", "kind": "配角"},
+                {"name": "九州短剧官方", "kind": "出品方"},
+            ],
+            "producer": "九州短剧官方",
+        })
+        detail = self.provider.detail("12345678")["series"]
+        self.assertEqual(detail["score"], "8.2")
+        self.assertEqual(detail["scoreCount"], 123)
+        self.assertEqual(detail["commentCount"], 122)
+        self.assertEqual(detail["producer"], "九州短剧官方")
+        self.assertEqual(detail["actors"], ["李知白", "林清鸢", "九州短剧官方"])
+        self.assertEqual(detail["cast"][0], {
+            "name": "李知白", "kind": "主演", "role": "厨神",
+            "avatar": "https://example.invalid/a.jpg",
+        })
+        self.assertEqual(detail["premiere"], "2026-12-14")
+        self.provider.detail("12345678")
+        self.sdk.book_stats.assert_called_once_with("12345678")
+        self.sdk.main_creators.assert_called_once_with("12345678")
+
+    def test_detail_enrichment_failure_and_timeout_degrade_without_breaking_detail(self):
+        from unittest.mock import patch
+        meta = {"series_id": "12345678", "title": "降级", "episode_cnt": 1}
+        rows = [{"index": 1, "vid": "23456789", "title": "第一集", "duration": 60}]
+        self.sdk.get_episodes.return_value = (meta, rows)
+        self.sdk.book_stats = Mock(side_effect=RuntimeError("stats unavailable"))
+        self.sdk.main_creators = Mock(return_value={
+            "cast": [{"name": "主演甲", "kind": "主演"}], "producer": "出品甲"})
+        detail = self.provider.detail("12345678")["series"]
+        self.assertEqual(detail["title"], "降级")
+        self.assertNotIn("scoreCount", detail)
+        self.assertNotIn("commentCount", detail)
+        self.assertEqual(detail["cast"], [{"name": "主演甲", "kind": "主演"}])
+        self.assertEqual(detail["producer"], "出品甲")
+
+        self.sdk.get_episodes.return_value = (
+            {**meta, "series_id": "23456789"}, rows)
+        def slow(_sid):
+            time.sleep(0.25)
+            return {"score": "9.0", "scoreCount": 10}
+        self.sdk.book_stats = Mock(side_effect=slow)
+        self.sdk.main_creators = Mock(return_value={})
+        with patch("provider.DETAIL_ENRICH_TIMEOUT", 0.05):
+            started = time.monotonic()
+            timed = self.provider.detail("23456789")["series"]
+            elapsed = time.monotonic() - started
+        self.assertEqual(timed["title"], "降级")
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(timed["score"], "")
+        self.assertNotIn("scoreCount", timed)
 
     def test_browse_filters_are_normalized_for_renderer(self):
         result = self.provider.browse("short_play")

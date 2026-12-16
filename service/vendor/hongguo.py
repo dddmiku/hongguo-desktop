@@ -753,13 +753,37 @@ def _episodes_body(series_id):
     return {'biz_param': {'detail_page_version': 0, 'disable_digg_stat': False, 'disable_video_relate_book': False, 'image_shrink_datas_str': IMAGE_SHRINK, 'need_all_video_definition': False, 'need_mp4_align': False, 'screen_width_px': '900', 'source': 7, 'use_os_player': False, 'use_server_dns': False}, 'series_id': series_id}
 
 def _parse_episode_detail(sid, vd):
+    vd = vd or {}
     eps = []
-    for e in (vd or {}).get('video_list', []):
+    for e in vd.get('video_list', []):
         eps.append({'index': e.get('vid_index'), 'vid': e.get('vid'), 'title': e.get('title', '')[:30], 'duration': e.get('duration'), 'cover': e.get('episode_cover') or e.get('cover') or '', 'comment_count': e.get('comment_count', 0), 'digged_count': e.get('digged_count', 0)})
     eps.sort(key=lambda x: x['index'] or 0)
     first_ep_cover = next((e.get('cover') for e in eps if e.get('cover')), '')
-    celebs = [{'演员': c.get('nickname'), '角色': c.get('role_name'), '头像': c.get('avatar'), '简介': (c.get('intro') or '')[:80]} for c in (vd or {}).get('celebrities', [])]
-    meta = {'series_id': sid, 'title': (vd or {}).get('series_title', sid), 'intro': (vd or {}).get('series_intro', ''), 'episode_cnt': (vd or {}).get('episode_cnt', len(eps)), 'status': '完结' if (vd or {}).get('series_status') == 1 else '连载中', 'play_cnt': (vd or {}).get('series_play_cnt', 0), 'followed_cnt': (vd or {}).get('followed_cnt', 0), 'create_time': (vd or {}).get('create_time', 0), 'cover': (vd or {}).get('series_cover') or first_ep_cover, 'category': re.findall('"name":"([^"]+)"', (vd or {}).get('category_schema', '')), 'celebrities': celebs, 'content_type': (vd or {}).get('content_type'), 'genre': (vd or {}).get('genre'), 'ai_usage_type': (vd or {}).get('ai_usage_type')}
+    celebs = [{
+        '演员': c.get('nickname'), '角色': c.get('role_name'), '头像': c.get('avatar'),
+        '简介': (c.get('intro') or '')[:80], 'nickname': c.get('nickname'),
+        'role_name': c.get('role_name'), 'role': c.get('role_name'), 'avatar': c.get('avatar'),
+        'role_type': c.get('role_type'), 'celebrity_type': c.get('celebrity_type'),
+        'sub_title': c.get('sub_title'),
+    } for c in (vd.get('celebrities') or []) if isinstance(c, dict)]
+    meta = {
+        'series_id': sid, 'title': vd.get('series_title', sid),
+        'intro': vd.get('series_intro', ''), 'episode_cnt': vd.get('episode_cnt', len(eps)),
+        'status': '完结' if vd.get('series_status') == 1 else '连载中',
+        'play_cnt': vd.get('series_play_cnt', 0), 'followed_cnt': vd.get('followed_cnt', 0),
+        'digg_cnt': vd.get('digg_cnt', 0), 'hot_score': vd.get('hot_score', 0),
+        'create_time': vd.get('create_time', 0), 'online_time': vd.get('online_time', 0),
+        'cover': vd.get('series_cover') or first_ep_cover,
+        'category': re.findall('"name":"([^"]+)"', vd.get('category_schema', '')),
+        'category_schema': vd.get('category_schema', ''),
+        'sub_title_list': vd.get('series_sub_title_list') or vd.get('sub_title_list') or [],
+        'secondary_infos': vd.get('secondary_infos') or [],
+        'celebrities': celebs, 'content_type': vd.get('content_type'),
+        'genre': vd.get('genre'), 'ai_usage_type': vd.get('ai_usage_type'),
+        'score': vd.get('score', ''), 'score_cnt': vd.get('score_cnt', 0),
+        'copyright': vd.get('copyright', ''), 'producerName': vd.get('producerName', ''),
+        'book_comment_count': vd.get('book_comment_count', vd.get('comment_count', 0)),
+    }
     return (meta, eps)
 
 def get_episodes(series_id):
@@ -773,6 +797,100 @@ def get_episodes(series_id):
     meta, eps = _parse_episode_detail(sid, data.get(sid, {}).get('video_data', {}))
     SG.cache_set(ck, (meta, eps), ttl=21600)
     return (meta, eps)
+
+def book_stats(series_id):
+    """Public book-level score/comment counters; missing fields are omitted."""
+    sid = str(series_id)
+    try:
+        response = api('GET', '/reading/ugc/novel_comment/book/v',
+                       extra_query={'book_id': sid, 'count': '1', 'offset': '0'},
+                       max_retries=1, max_hosts=1, signed=True)
+        if not isinstance(response, dict) or response.get('code') not in (0, '0'):
+            raise RuntimeError('Book stats unavailable')
+        data = response.get('data')
+        if not isinstance(data, dict):
+            raise RuntimeError('Book stats unavailable')
+        out = {}
+        info = data.get('book_info')
+        score = info.get('score') if isinstance(info, dict) else None
+        if isinstance(score, (str, int, float)) and not isinstance(score, bool):
+            score = str(score).strip()[:20]
+            if score and score not in ('0', '0.0'):
+                out['score'] = score
+        for raw_key, name in (('score_cnt', 'scoreCount'), ('comment_cnt', 'commentCount')):
+            value = data.get(raw_key)
+            if isinstance(value, bool) or value in (None, ''):
+                continue
+            try:
+                number = int(str(value).strip())
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if number > 0:
+                out[name] = number
+        return out
+    except Exception:
+        return {}
+
+
+def main_creators(series_id):
+    """Public main-creator groups; producers are the first 出品方 entry."""
+    sid = str(series_id)
+    try:
+        response = api('GET', '/reading/user/celebrity/list/v1/',
+                       extra_query={'series_id': sid, 'list_type': '3', 'count': '20', 'offset': '0'},
+                       max_retries=1, max_hosts=1, signed=True)
+        if not isinstance(response, dict) or response.get('code') not in (0, '0'):
+            raise RuntimeError('Main creators unavailable')
+        data = response.get('data')
+        groups = data.get('main_creator_user_list') if isinstance(data, dict) else None
+        if not isinstance(groups, list):
+            raise RuntimeError('Main creators unavailable')
+        cast, producer, seen = [], '', set()
+        for group in groups[:20]:
+            if not isinstance(group, dict):
+                continue
+            group_type = str(group.get('group_type') or '').strip()[:40]
+            users = group.get('ugc_user_infos') or group.get('user_infos') or []
+            if not isinstance(users, list):
+                continue
+            for user in users[:50]:
+                if not isinstance(user, dict):
+                    continue
+                base = user.get('base_info') if isinstance(user.get('base_info'), dict) else user
+                name = str(base.get('user_name') or base.get('nickname') or base.get('name') or '').strip()[:80]
+                if not name:
+                    continue
+                avatar = str(base.get('user_avatar') or base.get('avatar') or '').strip()
+                role_name = str(base.get('role_name') or user.get('role_name') or '').strip()
+                sub_title = str(base.get('sub_title') or user.get('sub_title') or '').strip()
+                role = role_name or (sub_title if sub_title.startswith('饰') else '')
+                entry = {'name': name}
+                if group_type:
+                    entry['kind'] = group_type
+                if role:
+                    entry['role'] = role[:80]
+                if avatar.startswith(('https://', 'http://')):
+                    entry['avatar'] = avatar[:2000]
+                key = (name, group_type, role)
+                if key in seen:
+                    continue
+                seen.add(key)
+                cast.append(entry)
+                if group_type == '出品方' and not producer:
+                    producer = name
+                if len(cast) >= 20:
+                    break
+            if len(cast) >= 20:
+                break
+        out = {}
+        if cast:
+            out['cast'] = cast
+        if producer:
+            out['producer'] = producer
+        return out
+    except Exception:
+        return {}
+
 
 def get_episodes_batch(series_ids, batch_size=20):
     """批量取剧集元数据。multi_video_detail 支持 series_id 用逗号拼接；实测 20 个/批稳定，30 个会参数错误。"""

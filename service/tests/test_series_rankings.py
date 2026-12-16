@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from series_rankings import BOARDS, CELL_ID, _entry, read_series_rank_page
+from series_rankings import BOARDS, CELL_ID, RANK_GENRES, _entry, read_rank_page, read_series_rank_page
 
 
 def video(sid="12345678", **fields):
@@ -38,9 +38,120 @@ class SeriesRankingsTests(unittest.TestCase):
         result = _entry(source)
         self.assertEqual(result["series_id"], "23456789")
         self.assertEqual(result["episode_cnt"], 0)
-        self.assertEqual(result["score"], "")
-        self.assertEqual(result["tags"], ["漫剧", "更新至第3季", "994万推荐"])
+        self.assertNotIn("score", result)
+        self.assertEqual(result["tags"], ["漫剧", "更新至第3季"])
+        self.assertEqual(result["recommendText"], "994万推荐")
         self.assertEqual(source["episode_cnt"], 207)
+
+    def test_all_catalog_genres_map_to_the_confirmed_official_boards(self):
+        expected = {
+            "series": {"series_album": {"recommend": "series_album_hot_sc",
+                                         "new": "series_album_new_rank"}},
+            "comic_series": {"comic_series_rank": {
+                "recommend": "comic_series_hot_rank", "hot": "comic_series_hot_play",
+                "new": "comic_series_new_rank", "subscribe": "comic_series_subscribe",
+                "hot_search": "comic_series_hot_search"}},
+            "short_play": {"human": {
+                "recommend": "human_hot_sc", "hot": "human_hot_play",
+                "new": "human_new_rank", "subscribe": "human_subscribe",
+                "hot_search": "human_hot_search", "must_watch": "human_must_watch",
+                "followed": "human_followed"}},
+            "ai_series": {"ai_playlet": {
+                "recommend": "ai_playlet_hot_sc", "hot": "ai_playlet_hot_play",
+                "new": "ai_playlet_new_rank", "subscribe": "ai_playlet_subscribe",
+                "hot_search": "ai_playlet_hot_search", "must_watch": "ai_playlet_must_watch",
+                "followed": "ai_playlet_followed"}},
+        }
+        for genre, selected in expected.items():
+            with self.subTest(genre=genre):
+                self.assertEqual(RANK_GENRES[genre]["selected_items"], next(iter(selected)))
+                self.assertEqual(RANK_GENRES[genre]["boards"], next(iter(selected.values())))
+        for genre, config in RANK_GENRES.items():
+            for board in config["boards"]:
+                with self.subTest(genre=genre, board=board):
+                    sdk = types.SimpleNamespace(api=Mock(return_value=page([video()])))
+                    read_rank_page(sdk, genre, board)
+                    query = sdk.api.call_args.kwargs["extra_query"]
+                    self.assertEqual(query["selected_items"], config["selected_items"])
+                    self.assertEqual(query["sub_selected_items"], config["boards"][board])
+
+    def test_panel_background_and_continuation_are_preserved_while_paging(self):
+        first_response = page([video()], more=True, offset=10)
+        first_response["data"]["cell_view"].update(session_id="s-1", rank_version="rv-1")
+        second_response = page([video("23456789")], more=True, offset=20)
+        second_response["data"]["cell_view"].update(session_id="s-2", rank_version="rv-2")
+        sdk = types.SimpleNamespace(api=Mock(side_effect=[first_response, second_response]))
+        first = read_rank_page(sdk, "short_play", "hot", panel="gender_male,cate_739",
+                               background="date_all/date_202611")
+        second = read_rank_page(sdk, "short_play", "hot", continuation=first["continuation"],
+                                panel="gender_male,cate_739", background="date_all/date_202611")
+        initial, continued = [call.kwargs["extra_query"] for call in sdk.api.call_args_list]
+        self.assertEqual(initial["panel_selected_items"], "gender_male,cate_739")
+        self.assertEqual(initial["background_selected_items"], "date_all/date_202611")
+        self.assertEqual(continued, {
+            **initial, "offset": "10", "session_id": "s-1", "rank_version": "rv-1",
+        })
+        self.assertEqual(second["continuation"]["panel"], "gender_male,cate_739")
+        self.assertEqual(second["continuation"]["background"], "date_all/date_202611")
+        with self.assertRaises(ValueError):
+            read_rank_page(sdk, "short_play", "hot", continuation=first["continuation"],
+                           panel="gender_female,cate_739", background="date_all/date_202611")
+
+    def test_ranking_card_metadata_maps_real_metrics_actors_and_score(self):
+        row = video(
+            sub_title_list=[{"content": "都市"}, {"content": "李知白", "data_type": 23},
+                            {"content": "林清鸢", "data_type": 23}],
+            rec_text_item={"RecommendText": "4373万热度", "RecommendType": 50},
+            secondary_info_list=[{"content": "评分8.6", "rec_type": 21},
+                                 {"content": "387.2万点赞", "rec_type": 0},
+                                 {"content": "61.3万收藏", "rec_type": 5}],
+            play_cnt=43800000, copyright="点燃剧场", score="")
+        result = _entry(row, "short_play")
+        self.assertEqual(result["score"], "8.6")
+        self.assertEqual(result["heatText"], "4373万热度")
+        self.assertEqual(result["likeText"], "387.2万点赞")
+        self.assertEqual(result["favoriteText"], "61.3万收藏")
+        self.assertEqual(result["playCount"], 43800000)
+        self.assertEqual(result["copyright"], "点燃剧场")
+        self.assertEqual([entry["name"] for entry in result["cast"]], ["李知白", "林清鸢"])
+        self.assertEqual(result["tags"], ["都市"])
+
+    def test_selector_returns_panel_and_background_filter_groups(self):
+        response = page([video()])
+        response["data"]["cell_view"]["cell_selector"] = {
+            "outer_row": {"type": "outer_row", "items": [{
+                "selector_item_id": "human", "show_name": "真人剧",
+                "sub_cell_selector": {"outer_row": {"items": [{
+                    "selector_item_id": "human_hot_play", "show_name": "热播榜",
+                    "panel_selector": {"inner_rows": [
+                        {"row_name": "综合", "type": "other", "items": [
+                            {"selector_item_id": "", "show_name": "总榜"},
+                            {"selector_item_id": "gender_male", "show_name": "男频"},
+                        ]},
+                        {"row_name": "角色设定", "type": "character_setting", "items": [
+                            {"selector_item_id": "cate_739", "show_name": "逆袭"}]},
+                    ]},
+                    "background_selector": {"inner_rows": [
+                        {"row_name": "综合", "type": "month", "items": [
+                            {"selector_item_id": "date_all", "show_name": "总榜"}]},
+                        {"row_name": "11月", "type": "month", "items": [
+                            {"selector_item_id": "date_202611", "show_name": "11月"}]},
+                    ]},
+                }]}},
+            }]},
+        }
+        sdk = types.SimpleNamespace(api=Mock(return_value=response))
+        result = read_rank_page(sdk, "short_play", "hot")
+        self.assertEqual(result["filters"], {"groups": [
+            {"type": "other", "name": "综合", "items": [
+                {"id": "", "name": "总榜"}, {"id": "gender_male", "name": "男频"}]},
+            {"type": "character_setting", "name": "角色设定",
+             "items": [{"id": "cate_739", "name": "逆袭"}]},
+            {"type": "rank_background", "name": "综合",
+             "items": [{"id": "date_all", "name": "总榜"}]},
+            {"type": "rank_background", "name": "11月",
+             "items": [{"id": "date_202611", "name": "11月"}]},
+        ]})
 
     def test_unknown_or_ambiguous_schema_keeps_valid_original_target(self):
         for schema in ("https://catalog.example/?video_series_id=23456789",

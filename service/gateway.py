@@ -127,8 +127,13 @@ def create_app(provider, token, media_manager=None, signer_ok=lambda: True, cove
     @app.get("/catalog/rank")
     def rank(board: str = Query("hot", max_length=32), genre: str = Query("short_play", max_length=32),
              cursor: str = Query("", max_length=80), refresh: bool = Query(False),
-             limit: int | None = Query(None, ge=1, le=50), gender: str = Query("", max_length=80)):
+             limit: int | None = Query(None, ge=1, le=99), gender: str = Query("", max_length=80),
+             panel: str = Query("", max_length=512), background: str = Query("", max_length=512)):
         options = {"gender": gender} if gender else {}
+        if panel:
+            options["panel"] = panel
+        if background:
+            options["background"] = background
         return provider.rank(board, genre, cursor, refresh=refresh, limit=limit, **options)
 
     @app.get("/catalog/browse")
