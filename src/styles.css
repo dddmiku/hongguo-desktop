@@ -149,6 +149,8 @@ button,a,input { touch-action:manipulation; }
 .series-stat.heat { color:#e5a85b; }
 .series-stat.like { color:#dc7b99; }
 .series-stat.favorite { color:#9ba9c8; }
+.series-stat.expect { color:#f3a567; }
+.series-stat.reserve { color:#8db7ff; }
 .card-favorite { position:absolute; right:0; top:10px; display:grid; place-items:center; background:none; width:24px; height:26px; color:var(--muted); border-radius:5px; }
 .card-favorite:hover,.card-favorite.saved { color:var(--brand); background:rgba(var(--brand-rgb),.1); }
 .rank-number { position:absolute; z-index:4; top:0; left:9px; color:#fff; font-size:35px; font-style:italic; font-weight:800; letter-spacing:-2px; text-shadow:0 2px 5px #0007; }

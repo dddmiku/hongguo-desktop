@@ -87,7 +87,8 @@ def tags(raw):
         subtitles = raw.get(field)
         if isinstance(subtitles, list):
             for item in subtitles[:40]:
-                if isinstance(item, dict) and item.get("data_type") == 23:
+                # 0 = season label, 23 = cast, 27 = hot value shown in its own metric.
+                if isinstance(item, dict) and item.get("data_type") in (0, 23, 27):
                     continue
                 text = _item_text(item)
                 if "红果热度值" not in text:
@@ -195,10 +196,12 @@ def metadata(raw):
     heat = _text(_first(raw, ("heatText", "heat_text")), 80)
     like = _text(_first(raw, ("likeText", "like_text")), 80)
     favorite = _text(_first(raw, ("favoriteText", "favorite_text")), 80)
+    expect = _text(_first(raw, ("expectText", "expect_text")), 80)
+    reserve = _text(_first(raw, ("reserveText", "reserve_text")), 80)
     score_from_metric = ""
 
     def take(value, forced=None):
-        nonlocal recommend, heat, like, favorite, score_from_metric
+        nonlocal recommend, heat, like, favorite, expect, reserve, score_from_metric
         text = _text(value, 80)
         if not text:
             return
@@ -208,12 +211,18 @@ def metadata(raw):
                 kind = "score"
             elif "推荐" in text:
                 kind = "recommend"
+            elif "热搜" in text:
+                kind = "recommend"
             elif "热度" in text:
                 kind = "heat"
             elif "点赞" in text:
                 kind = "like"
             elif "收藏" in text:
                 kind = "favorite"
+            elif "期待" in text:
+                kind = "expect"
+            elif "预约" in text:
+                kind = "reserve"
         if kind == "recommend" and not recommend:
             recommend = text
         elif kind == "heat" and not heat:
@@ -222,6 +231,10 @@ def metadata(raw):
             like = text
         elif kind == "favorite" and not favorite:
             favorite = text
+        elif kind == "expect" and not expect:
+            expect = text
+        elif kind == "reserve" and not reserve:
+            reserve = text
         elif kind == "score" and not score_from_metric:
             score_from_metric = text
 
@@ -237,12 +250,20 @@ def metadata(raw):
             kind = item.get("rec_type")
             forced = ("score" if kind == 21 else "heat" if kind == 50
                       else "like" if kind == 0 else "favorite" if kind == 5 else None)
+            plain = _text(item.get("content"), 80)
+            if forced and not {
+                "score": "评分" in plain, "heat": "热度" in plain,
+                "like": "点赞" in plain, "favorite": "收藏" in plain,
+            }[forced]:
+                # rec_type 0 also labels shares; never relabel a real non-like metric.
+                forced = None
             take(item.get("content"), forced)
     if not score and score_from_metric:
         match = re.search(r"\d+(?:\.\d+)?", score_from_metric)
         if match:
             score = match.group(0)
     if not heat:
+        fallback = ""
         for field in ("sub_title_list", "series_sub_title_list", "secondary_infos"):
             values = raw.get(field)
             if not isinstance(values, list):
@@ -252,12 +273,22 @@ def metadata(raw):
                 if "红果热度值" in text:
                     heat = text
                     break
+                if (not fallback and isinstance(item, dict) and item.get("data_type") == 27
+                        and text):
+                    # Browse cells expose the hot value as a bare number beside a flame icon.
+                    if "热度" in text:
+                        fallback = text
+                    elif re.fullmatch(r"\d+(?:\.\d+)?\s*(?:万|亿)?", text):
+                        fallback = text + "热度"
             if heat:
                 break
+        if not heat and fallback:
+            heat = fallback
     if score:
         result["score"] = score
     for name, value in (("recommendText", recommend), ("heatText", heat),
-                        ("likeText", like), ("favoriteText", favorite)):
+                        ("likeText", like), ("favoriteText", favorite),
+                        ("expectText", expect), ("reserveText", reserve)):
         if value:
             result[name] = value
 

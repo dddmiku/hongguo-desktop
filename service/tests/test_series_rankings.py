@@ -116,6 +116,19 @@ class SeriesRankingsTests(unittest.TestCase):
         self.assertEqual([entry["name"] for entry in result["cast"]], ["李知白", "林清鸢"])
         self.assertEqual(result["tags"], ["都市"])
 
+    def test_subscribe_ranking_cards_keep_expectation_and_reservation_metrics(self):
+        row = video(
+            sub_title_list=[{"content": "第1季", "data_type": 0}, {"content": "奇幻脑洞", "data_type": 3}],
+            rec_text_item={"RecommendText": "1452万期待", "RecommendType": 12},
+            secondary_info_list=[{"content": "预告"}, {"content": "454.2万人预约"},
+                                 {"content": "预计12月26日上线"}],
+            play_cnt=0, score="")
+        result = _entry(row, "comic_series")
+        self.assertEqual(result["expectText"], "1452万期待")
+        self.assertEqual(result["reserveText"], "454.2万人预约")
+        self.assertEqual(result["tags"], ["奇幻脑洞"])
+        self.assertNotIn("likeText", result)
+
     def test_selector_returns_panel_and_background_filter_groups(self):
         response = page([video()])
         response["data"]["cell_view"]["cell_selector"] = {

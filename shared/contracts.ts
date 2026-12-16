@@ -4,6 +4,7 @@ export interface SeriesCast { name: string; role?: string; kind?: string; avatar
 export interface Series {
   id: string; title: string; cover: string; intro: string; totalEpisodes: number; tags: string[]; actors: string[]; score?: string;
   recommendText?: string; heatText?: string; likeText?: string; favoriteText?: string;
+  expectText?: string; reserveText?: string;
   scoreCount?: number; playCount?: number; followCount?: number; diggCount?: number; hotScore?: number; commentCount?: number;
   copyright?: string; producer?: string; status?: string; premiere?: string; cast?: SeriesCast[];
 }

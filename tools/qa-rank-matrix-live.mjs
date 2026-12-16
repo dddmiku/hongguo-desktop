@@ -1,4 +1,13 @@
-// Live public ranking/detail matrix on the owned anonymous QA profile.
+/**
+ * 红果桌面完整榜单、片库统计与详情真实链路矩阵（PC 1.5.32）
+ * 参考 1.5.29 榜单/详情验收脚本与 1.5.32 分页、统计补全改动（2026-12-17）。
+ * 流程：
+ * 1) 校验自有匿名 QA 档案标记并启动隔离客户端；
+ * 2) 遍历四类内容官方榜单，核对真实深度、分类面板与作品字段；
+ * 3) 界面核对首批 10 部、滚动续页到 99 部、卡片真实统计、筛选与详情；
+ * 4) 核对探索片库热度统计与预约榜期待/预约统计。
+ * 参数：--full 覆盖全部官方榜单；依赖 runtime 与 _work/live-pc 匿名档案。
+ */
 import { quietElectron as electron } from './quiet-electron.mjs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -54,6 +63,19 @@ const compact = value => {
 const boardRoute = (genre, board, limit = 99, extra = '') => `/catalog/rank?board=${board}&genre=${genre}&limit=${limit}${extra}`;
 const cardIds = () => page.locator('.catalog-rank .series-card').evaluateAll(cards => cards.map(card => card.getAttribute('data-series-id')));
 const waitCardsAtLeast = n => page.waitForFunction(count => document.querySelectorAll('.catalog-rank .series-card').length >= count, n, { timeout: 180000 });
+const loadRankCards = async target => {
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const count = await page.locator('.catalog-rank .series-card').count();
+    if (count >= target || await page.locator('.load-more[data-auto-load]').count() === 0) return count;
+    await page.locator('.content-scroll:not([hidden])').evaluate(node => {
+      node.scrollTop = node.scrollHeight;
+      node.dispatchEvent(new Event('scroll'));
+    });
+    await page.waitForFunction(before => document.querySelectorAll('.catalog-rank .series-card').length > before
+      || !document.querySelector('.load-more[data-auto-load]'), count, { timeout: 60000 }).catch(() => {});
+  }
+  return page.locator('.catalog-rank .series-card').count();
+};
 
 try {
   instance = await electron.launch({ args: ['.'], cwd: root, env, timeout: 60000 });
@@ -103,17 +125,19 @@ try {
   }
 
   stage = '核对真人短剧 99 条、卡片数据与分类筛选';
+  const hotFirstPage = await request(boardRoute('short_play', 'hot', 10));
+  const firstHot = hotFirstPage.items[0];
   await page.getByRole('tab', { name: '真人短剧', exact: true }).click();
   await waitCardsAtLeast(1);
   await page.getByRole('group', { name: '排行榜类型' }).getByRole('button', { name: '热播榜', exact: true }).click();
-  await waitCardsAtLeast(90);
+  await page.waitForFunction(id => document.querySelector('.catalog-rank .series-card')?.getAttribute('data-series-id') === id,
+    firstHot.id, { timeout: 60000 });
+  await loadRankCards(90);
   const hotCards = await page.locator('.catalog-rank .series-card').count();
   check('真人短剧热播榜在界面实际展示 99 条', hotCards >= 90 && hotCards <= 99, { cards: hotCards });
-  const hotData = await request(boardRoute('short_play', 'hot'));
-  const firstHot = hotData.items[0];
   const firstCard = page.locator(`.catalog-rank .series-card[data-series-id="${firstHot.id}"]`);
   const cardText = await firstCard.innerText();
-  const expectedStats = [firstHot.recommendText, firstHot.heatText, firstHot.likeText, firstHot.favoriteText].filter(Boolean);
+  const expectedStats = [firstHot.recommendText, firstHot.heatText, firstHot.likeText, firstHot.favoriteText, firstHot.expectText, firstHot.reserveText].filter(Boolean);
   check('片单卡片展示真实推荐/热度/点赞/收藏数据',
     expectedStats.length === 0 ? await firstCard.locator('.series-stats').count() === 0 : expectedStats.every(value => cardText.includes(value)),
     { expected: expectedStats, actual: await firstCard.locator('.series-stats').innerText().catch(() => '') });
@@ -175,6 +199,30 @@ try {
     { expected, missing, infoLength: info.length, hasText: text.length > 0 });
   await page.screenshot({ path: path.join(out, 'rank-detail.png'), animations: 'disabled' });
   await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
+
+  stage = '核对探索片库与预约榜卡片统计';
+  await page.getByRole('button', { name: '探索片库', exact: true }).click();
+  await page.waitForSelector('.catalog-browse .series-card', { timeout: 60000 });
+  const browseData = await request('/catalog/browse?genre=short_play&sort=hot_score');
+  const browseFirst = browseData.items?.[0];
+  const browseCard = page.locator(`.catalog-browse .series-card[data-series-id="${browseFirst?.id}"]`);
+  await browseCard.waitFor({ timeout: 60000 });
+  const browseText = await browseCard.innerText();
+  const browseStats = [browseFirst?.heatText].filter(Boolean);
+  check('探索片库卡片展示真实热度数据', browseStats.length > 0 && browseStats.every(value => browseText.includes(value)),
+    { expected: browseStats, actual: await browseCard.locator('.series-stats').innerText().catch(() => '') });
+  await page.getByRole('button', { name: '排行榜', exact: true }).click();
+  await page.getByRole('tab', { name: '漫剧', exact: true }).click();
+  await page.getByRole('group', { name: '排行榜类型' }).getByRole('button', { name: '预约榜', exact: true }).click();
+  const subscribeData = await request('/catalog/rank?board=subscribe&genre=comic_series&limit=10');
+  const subscribeFirst = subscribeData.items?.[0];
+  await page.waitForFunction(id => document.querySelector('.catalog-rank .series-card')?.getAttribute('data-series-id') === id,
+    subscribeFirst?.id, { timeout: 60000 });
+  const subscribeCard = page.locator(`.catalog-rank .series-card[data-series-id="${subscribeFirst?.id}"]`);
+  const subscribeText = await subscribeCard.innerText();
+  const subscribeStats = [subscribeFirst?.expectText, subscribeFirst?.reserveText].filter(Boolean);
+  check('预约榜卡片展示真实期待与预约数据', subscribeStats.length === 2 && subscribeStats.every(value => subscribeText.includes(value)),
+    { expected: subscribeStats, actual: await subscribeCard.locator('.series-stats').innerText().catch(() => '') });
   check('真实接口验收过程无渲染异常', errors.length === 0, { errors });
 } catch (error) {
   check('真实接口验收中断', false, { stage, errorType: error.name, errorMessage: error.message?.slice(0, 200) });

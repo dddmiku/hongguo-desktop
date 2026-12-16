@@ -1503,7 +1503,7 @@ def browse(genre='short_play', theme=None, setting=None, background=None, sort='
             for nm in re.findall('"name":"([^"]+)"', it.get('category_schema', '')):
                 if nm and nm not in cats:
                     cats.append(nm)
-            out.append({'series_id': sid, 'title': it.get('title', ''), 'episode_cnt': it.get('episode_cnt', 0), 'score': it.get('score', ''), 'play_cnt': it.get('play_cnt', 0), 'cover': it.get('cover', ''), 'copyright': it.get('copyright', ''), 'category': ' / '.join(cats), 'intro': (it.get('video_desc') or '')[:50], 'vid': it.get('vid') or '', 'comment_count': it.get('comment_count', 0), 'duration': it.get('duration') or 0, 'horiz_cover': it.get('horiz_cover') or '', 'cover_tags': _cover_tags(it)})
+            out.append({'series_id': sid, 'title': it.get('title', ''), 'episode_cnt': it.get('episode_cnt', 0), 'score': it.get('score', ''), 'play_cnt': it.get('play_cnt', 0), 'cover': it.get('cover', ''), 'copyright': it.get('copyright', ''), 'category': ' / '.join(cats), 'intro': (it.get('video_desc') or '')[:50], 'vid': it.get('vid') or '', 'comment_count': it.get('comment_count', 0), 'duration': it.get('duration') or 0, 'horiz_cover': it.get('horiz_cover') or '', 'cover_tags': _cover_tags(it), 'sub_title_list': it.get('sub_title_list') or [], 'secondary_info_list': it.get('secondary_info_list') or [], 'rec_text_item': it.get('rec_text_item') or {}})
             if len(out) >= max_items:
                 break
         pages += 1
@@ -1540,7 +1540,13 @@ def browse_page(genre='short_play', theme=None, setting=None, background=None,
         items.append({'series_id': str(video.get('series_id') or ''),
                       'title': video.get('title') or '', 'episode_cnt': video.get('episode_cnt') or 0,
                       'score': video.get('score') or '', 'cover': video.get('cover') or '',
-                      'category': categories, 'intro': (video.get('video_desc') or '')[:2000]})
+                      'category': categories, 'intro': (video.get('video_desc') or '')[:2000],
+                      'play_cnt': video.get('play_cnt') or 0,
+                      'comment_count': video.get('comment_count') or 0,
+                      'copyright': video.get('copyright') or '',
+                      'sub_title_list': video.get('sub_title_list') or [],
+                      'secondary_info_list': video.get('secondary_info_list') or [],
+                      'rec_text_item': video.get('rec_text_item') or {}})
     return {'items': items, 'offset': offset + len(videos),
             'shown': list(dict.fromkeys(seen + [row['series_id'] for row in items]))[-500:],
             'hasMore': bool(videos) and bool(data.get('has_more', True))}

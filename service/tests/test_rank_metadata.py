@@ -82,6 +82,58 @@ class RankMetadataTests(unittest.TestCase):
         ]})
         self.assertEqual(result["cast"], [{"name": "甲"}])
 
+    def test_browse_hot_value_flame_metric_and_season_label(self):
+        raw = {
+            "category": ["奇幻", "奇幻脑洞"],
+            "sub_title_list": [
+                {"content": "第1季", "data_type": 0},
+                {"content": "6667万", "data_type": 27,
+                 "rec_icon_url": "https://example.invalid/hot_value_flame.png"},
+                {"content": "爱情", "data_type": 3},
+                {"content": "演员甲", "data_type": 23},
+            ],
+            "play_cnt": 39717586,
+            "score": "8.1",
+        }
+        self.assertEqual(rank_metadata.tags(raw), ["奇幻", "奇幻脑洞", "爱情"])
+        result = rank_metadata.metadata(raw)
+        self.assertEqual(result["heatText"], "6667万热度")
+        self.assertEqual(result["playCount"], 39717586)
+        self.assertEqual(result["score"], "8.1")
+
+    def test_subscribe_metrics_map_expectation_reservation_and_keep_shares_out_of_likes(self):
+        subscribe = rank_metadata.metadata({
+            "rec_text_item": {"RecommendText": "1452万期待", "RecommendType": 12},
+            "secondary_info_list": [
+                {"content": "预告"},
+                {"content": "454.2万人预约"},
+                {"content": "预计12月26日上线"},
+            ],
+            "sub_title_list": [{"content": "奇幻脑洞", "data_type": 3}],
+        })
+        self.assertEqual(subscribe["expectText"], "1452万期待")
+        self.assertEqual(subscribe["reserveText"], "454.2万人预约")
+        self.assertNotIn("likeText", subscribe)
+        self.assertNotIn("recommendText", subscribe)
+
+        shared = rank_metadata.metadata({
+            "rec_text_item": {"RecommendText": "799万收藏"},
+            "secondary_info_list": [
+                {"rec_type": 0, "content": "78.6万分享"},
+                {"rec_type": 0, "content": "418.5万次点赞"},
+            ],
+        })
+        self.assertEqual(shared["favoriteText"], "799万收藏")
+        self.assertEqual(shared["likeText"], "418.5万次点赞")
+        self.assertNotIn("78.6万分享", json.dumps(shared, ensure_ascii=False))
+
+        hot_search = rank_metadata.metadata({
+            "rec_text_item": {"RecommendText": "411万热搜"},
+            "secondary_info_list": [{"rec_type": 50, "content": "4813万热度"}],
+        })
+        self.assertEqual(hot_search["recommendText"], "411万热搜")
+        self.assertEqual(hot_search["heatText"], "4813万热度")
+
 
 if __name__ == "__main__":
     unittest.main()

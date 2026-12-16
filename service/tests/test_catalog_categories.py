@@ -163,7 +163,9 @@ class CategoryLeafTests(unittest.TestCase):
         parsed = ast.parse(source.read_text(encoding='utf-8'))
         leaf = next(node for node in parsed.body if isinstance(node, ast.FunctionDef) and node.name == 'browse_page')
         api = Mock(return_value={'data': {'has_more': True, 'video_data': [
-            {'series_id': '12345678', 'title': '测试', 'category_schema': '[{"name": "年代"}, {"name":"现代"}]'}]}})
+            {'series_id': '12345678', 'title': '测试', 'play_cnt': 123456, 'comment_count': 7,
+             'copyright': '测试出品', 'category_schema': '[{"name": "年代"}, {"name":"现代"}]',
+             'sub_title_list': [{'content': '6667万', 'data_type': 27}]}]}})
         namespace = {'GENRES': {'short_play': ('default', 'short_play')}, 'FILTER_CATE': {},
                      '_ids': lambda value, mapping: [value] if value else [], 'SIGN_LIST': True, 'api': api, 're': re}
         exec(compile(ast.Module(body=[leaf], type_ignores=[]), str(source), 'exec'), namespace)
@@ -174,6 +176,10 @@ class CategoryLeafTests(unittest.TestCase):
         self.assertEqual((body['offset'], body['filter_ids']), (18, '23456789'))
         self.assertTrue(api.call_args.kwargs['signed'])
         self.assertEqual(result['items'][0]['category'], ['年代', '现代'])
+        self.assertEqual(result['items'][0]['play_cnt'], 123456)
+        self.assertEqual(result['items'][0]['comment_count'], 7)
+        self.assertEqual(result['items'][0]['copyright'], '测试出品')
+        self.assertEqual(result['items'][0]['sub_title_list'], [{'content': '6667万', 'data_type': 27}])
         self.assertEqual(result['offset'], 19)
 
     def test_real_leaf_posts_audience_time_status_and_art_style(self):

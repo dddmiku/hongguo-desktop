@@ -1,7 +1,7 @@
 import type { Series, SeriesDetail } from '../shared/contracts';
 
 const fallbackFields = [
-  'score', 'scoreCount', 'recommendText', 'heatText', 'likeText', 'favoriteText',
+  'score', 'scoreCount', 'recommendText', 'heatText', 'likeText', 'favoriteText', 'expectText', 'reserveText',
   'playCount', 'followCount', 'diggCount', 'hotScore', 'commentCount',
   'copyright', 'producer', 'status', 'premiere', 'cast',
 ] as const;

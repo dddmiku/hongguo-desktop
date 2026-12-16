@@ -23,7 +23,7 @@ function series(value: Series): Series | null {
   const text = (value: unknown, max = 300) => typeof value === 'string' ? value.slice(0, max) : '';
   const names = (value: unknown) => Array.isArray(value) ? value.filter(i => typeof i === 'string').slice(0, 20).map(i => i.slice(0, 80)) : [];
   const positive = (value: unknown) => Number.isFinite(value) && Number(value) > 0 ? Math.max(0, Math.floor(Number(value))) : 0;
-  const optionalText = (key: 'score' | 'recommendText' | 'heatText' | 'likeText' | 'favoriteText' | 'copyright' | 'producer' | 'status' | 'premiere', max: number) => {
+  const optionalText = (key: 'score' | 'recommendText' | 'heatText' | 'likeText' | 'favoriteText' | 'expectText' | 'reserveText' | 'copyright' | 'producer' | 'status' | 'premiere', max: number) => {
     const clean = text(value[key], max).trim();
     return clean ? { [key]: clean } : {};
   };
@@ -38,6 +38,7 @@ function series(value: Series): Series | null {
     diggCount = positive(value.diggCount), hotScore = positive(value.hotScore), commentCount = positive(value.commentCount);
   return { id: String(value.id), title: text(value.title), cover: /^https?:\/\//.test(value.cover || '') ? text(value.cover, 3000) : '', intro: text(value.intro, 3000), totalEpisodes: Number.isFinite(value.totalEpisodes) ? Math.max(0, value.totalEpisodes) : 0, tags: names(value.tags), actors: names(value.actors),
     ...optionalText('score', 30), ...optionalText('recommendText', 40), ...optionalText('heatText', 40), ...optionalText('likeText', 40), ...optionalText('favoriteText', 40),
+    ...optionalText('expectText', 40), ...optionalText('reserveText', 40),
     ...(scoreCount ? { scoreCount } : {}), ...(playCount ? { playCount } : {}), ...(followCount ? { followCount } : {}),
     ...(diggCount ? { diggCount } : {}), ...(hotScore ? { hotScore } : {}), ...(commentCount ? { commentCount } : {}),
     ...optionalText('copyright', 120), ...optionalText('producer', 120), ...optionalText('status', 30), ...optionalText('premiere', 40), ...(cast.length ? { cast } : {}) };

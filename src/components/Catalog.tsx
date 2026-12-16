@@ -1,4 +1,4 @@
-import { ArrowRight, Bookmark, Check, ChevronDown, Film, Flame, Grid2X2, LoaderCircle, Play, RefreshCw, Search, SlidersHorizontal, ThumbsUp, TrendingUp } from 'lucide-react';
+import { ArrowRight, Bookmark, CalendarHeart, Check, ChevronDown, Film, Flame, Grid2X2, LoaderCircle, Play, RefreshCw, Search, SlidersHorizontal, ThumbsUp, TrendingUp } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ContentGender, Genre, HistoryItem, Series } from '../../shared/contracts';
 import { Empty, Failure, Poster, message } from './ui';
@@ -19,6 +19,8 @@ interface Props { page: CatalogPage; query: string; genre: Genre; contentGender:
 const genres: { id: Genre; title: string }[] = [{ id: 'short_play', title: '真人短剧' }, { id: 'comic_series', title: '漫剧' }, { id: 'ai_series', title: 'AI 剧' }];
 const titles = { discover: '发现好剧', recommend: '为你推荐', rank: '热播排行榜', browse: '探索片库', search: '搜索结果' };
 const subtitles = { discover: '热门剧集与新故事，找到下一部想看的剧。', recommend: '来自红果推荐流，刷新看看更多故事。', rank: '按热度或更新时间，看看大家正在追什么。', browse: '按题材和排序筛选，轻松找到想看的作品。', search: '搜索剧名、演员或关键词。' };
+// 排行榜首次先取一小批立即显示；已缓存多页时在后台刷新为完整 99 部；续页保持小批次。
+const RANK_FIRST_BATCH = 10, RANK_REFRESH_BATCH = 99, RANK_CONTINUE_BATCH = 27;
 function rankFilterGroups(filters?: CatalogFilters): CatalogFilterGroup[] {
   const rows = Array.isArray(filters) ? filters : filters?.groups || [];
   return rows.filter(row => row && typeof row.type === 'string' && Array.isArray(row.items)).map(row => ({
@@ -34,6 +36,8 @@ export function SeriesCard({ series, index, favorite, onOpen, onFavorite }: { se
     { kind: 'heat', text: statText(series.heatText), icon: <Flame size={11} /> },
     { kind: 'like', text: statText(series.likeText), icon: <ThumbsUp size={11} /> },
     { kind: 'favorite', text: statText(series.favoriteText), icon: <Bookmark size={11} /> },
+    { kind: 'expect', text: statText(series.expectText), icon: <Flame size={11} /> },
+    { kind: 'reserve', text: statText(series.reserveText), icon: <CalendarHeart size={11} /> },
   ].filter(item => !!item.text);
   return <article className="series-card" data-series-id={series.id}><button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} />{index !== undefined && <span className={`rank-number rank-${index + 1}`}>{String(index + 1).padStart(2, '0')}</span>}<span className="poster-label">{series.totalEpisodes ? `${series.totalEpisodes} 集` : '连载中'}</span><span className="poster-play"><Play size={27} fill="currentColor" /></span></button><div className="series-info"><button className="series-title" onClick={onOpen}>{series.title}</button><button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={16} /> : <Bookmark size={16} />}</button><p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '红果短剧'}</p>{stats.length > 0 && <div className="series-stats" aria-label="作品数据">{stats.map(item => <span className={`series-stat ${item.kind}`} key={item.kind}>{item.icon}{item.text}</span>)}</div>}</div></article>;
 }
@@ -55,9 +59,9 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
   const [reload, setReload] = useState(0), [filterReload, setFilterReload] = useState(0);
   // A private result and its in-flight request belong to the account that opened it.
   const catalogPath = catalogRoute(page, query, genre, selected, rankGenre, contentGenderFilter(contentGender));
-  // Ranking pages aggregate official cursor pages up to 99 works per request.
-  // Allow the bounded upstream scan to finish before the UI times out.
-  const path = page === 'rank' ? `${catalogPath}&limit=99` : catalogPath;
+  // Ranking pages request a small first batch so the grid paints immediately.
+  // A cached board refreshes against the full 99-work batch while old cards stay visible.
+  const path = catalogPath;
   const rankOptions = page === 'rank' ? { timeout: 180000 } : undefined;
   const cacheKey = path + (page === 'recommend' || page === 'search' ? `#account=${accountKey}` : '');
   const initial = readCatalog(cacheKey);
@@ -123,7 +127,10 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     const slowTimer = setTimeout(() => { if (id === generation.current) setSlow(true); }, 6000);
     const request = async (refresh = false) => {
       try {
-        const data = await window.hongguo.request<CatalogResult>(path + (refresh && (page === 'discover' || page === 'recommend' || page === 'search' || page === 'rank') ? '&refresh=true' : ''), rankOptions);
+        const target = page === 'rank'
+          ? `${path}&limit=${known && known.items.length > 20 ? RANK_REFRESH_BATCH : RANK_FIRST_BATCH}`
+          : path;
+        const data = await window.hongguo.request<CatalogResult>(target + (refresh && (page === 'discover' || page === 'recommend' || page === 'search' || page === 'rank') ? '&refresh=true' : ''), rankOptions);
         if (id !== generation.current) return;
         apply(data);
         const filtersForCache = catalogPageFilters(page, data.filters, rankGroups, groups);
@@ -139,6 +146,12 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     return () => { generation.current++; clearTimeout(slowTimer); clearTimeout(poll); };
   }, [path, cacheKey, page, reload]);
   const refresh = () => { force.current = true; setReload(v => v + 1); };
+  const continuationRoute = (token: string) => page === 'rank'
+    ? `${path}&limit=${RANK_CONTINUE_BATCH}&cursor=${encodeURIComponent(token)}`
+    : `${path}&cursor=${encodeURIComponent(token)}`;
+  const freshRoute = page === 'rank'
+    ? `${path}&limit=${RANK_FIRST_BATCH}&refresh=true`
+    : `${path}${path.includes('?') ? '&' : '?'}refresh=true`;
   const loadMore = async (retry = false) => {
     if (moreInFlight.current || moreLoading || loading || !hasMore || !cursor || (!retry && moreError)) return;
     moreInFlight.current = true;
@@ -156,18 +169,18 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     };
     try {
       let pageData: CatalogResult, recovered = false;
-      try { pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(cursor)}`, rankOptions); }
+      try { pageData = await window.hongguo.request<CatalogResult>(continuationRoute(cursor), rankOptions); }
       catch (error) {
         if (!isExpiredCursor(error)) throw error;
         // The continuation token expired (for example after the window sat
         // idle). Reload this exact filter/board session and resume one page
         // from its fresh cursor instead of dropping the user into a retry.
         // Bypass a cached first page: it may still carry the same dead token.
-        const fresh = await window.hongguo.request<CatalogResult>(path + `${path.includes('?') ? '&' : '?'}refresh=true`, rankOptions);
+        const fresh = await window.hongguo.request<CatalogResult>(freshRoute, rankOptions);
         if (id !== generation.current) return;
         recovered = true;
         if (!fresh.cursor) { commit({ ...fresh, items: [], hasMore: false, cursor: '' }, true); return; }
-        pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(fresh.cursor)}`, rankOptions);
+        pageData = await window.hongguo.request<CatalogResult>(continuationRoute(fresh.cursor), rankOptions);
       }
       commit(pageData, recovered);
     } catch (e) { if (id === generation.current) { setError(message(e)); setMoreError(true); } }

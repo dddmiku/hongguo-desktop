@@ -56,13 +56,15 @@ describe('公开片单缓存', () => {
     let cache = await import('./catalog-cache');
     const key = '/catalog/rank?board=recommend&genre=short_play&limit=99';
     const rich = { ...data.items[0], score: '8.6', scoreCount: 937, recommendText: '993万推荐', heatText: '4373万热度', likeText: '387.2万点赞',
-      favoriteText: '61.3万收藏', playCount: 4398, followCount: 613, commentCount: 698, copyright: '出品方有限公司', producer: '出品方有限公司',
+      favoriteText: '61.3万收藏', expectText: '1452万期待', reserveText: '454.2万人预约', playCount: 4398, followCount: 613, commentCount: 698,
+      copyright: '出品方有限公司', producer: '出品方有限公司',
       cast: [{ name: '方洛', role: '主演', avatar: 'https://example.com/a.jpg' }, { name: '楚涵雅', role: '配角', avatar: 'javascript:alert(1)' }] };
     cache.writeCatalog(key, { items: [rich], hasMore: false });
     vi.resetModules(); cache = await import('./catalog-cache');
     const restored = cache.readCatalog(key)!.items[0];
     expect(restored).toMatchObject({ score: '8.6', scoreCount: 937, recommendText: '993万推荐', heatText: '4373万热度', likeText: '387.2万点赞',
-      favoriteText: '61.3万收藏', playCount: 4398, followCount: 613, commentCount: 698, copyright: '出品方有限公司', producer: '出品方有限公司' });
+      favoriteText: '61.3万收藏', expectText: '1452万期待', reserveText: '454.2万人预约', playCount: 4398, followCount: 613, commentCount: 698,
+      copyright: '出品方有限公司', producer: '出品方有限公司' });
     expect(restored.cast).toEqual([{ name: '方洛', role: '主演', avatar: 'https://example.com/a.jpg' }, { name: '楚涵雅', role: '配角' }]);
   });
   it('榜单分类与历史背景筛选组重启后完整保留，空 ID 总榜不被丢弃', async () => {

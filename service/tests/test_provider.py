@@ -888,6 +888,21 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(result["filters"]["themes"], ["剧情"])
         self.assertEqual(result["filters"]["themeOptions"], [{"id": "cate_plot", "name": "剧情"}])
 
+    def test_browse_carries_real_hot_value_and_counts_to_cards(self):
+        self.sdk.browse_page = Mock(return_value={
+            "items": [{"series_id": "12345678", "title": "片库测试", "score": "8.1",
+                       "play_cnt": 39717586, "category": ["爱情"],
+                       "sub_title_list": [
+                           {"content": "第1季", "data_type": 0},
+                           {"content": "6667万", "data_type": 27},
+                           {"content": "爱情", "data_type": 3},
+                       ]}],
+            "offset": 18, "shown": ["12345678"], "hasMore": False})
+        item = self.provider.browse("short_play")["items"][0]
+        self.assertEqual(item["heatText"], "6667万热度")
+        self.assertEqual(item["playCount"], 39717586)
+        self.assertEqual(item["tags"], ["爱情"])
+
     def test_upcoming_detail_without_episodes_keeps_metadata_and_disables_playback(self):
         self.sdk.get_episodes.return_value = (
             {"series_id": "12345678", "title": "预约新剧", "intro": "即将上线",

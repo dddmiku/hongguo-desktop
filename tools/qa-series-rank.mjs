@@ -1,4 +1,13 @@
-// Compare the actual series rankings and details with the isolated desktop UI.
+/**
+ * 红果桌面系列剧排行榜真实链路验收（PC 1.5.32）
+ * 参考 tools/qa-rank-matrix-live.mjs 与 1.5.29 真实榜单验收流程（2026-12-17）。
+ * 流程：
+ * 1) 启动隔离访客客户端并清空该档案的本地榜单缓存；
+ * 2) 打开系列剧推荐榜/新季榜，首屏按 10 部批次对照真实接口与界面卡片；
+ * 3) 滚动自动续页按 27 部批次对照游标、去重、名次与真实末页；
+ * 4) 点击刷新恢复首轮结果，打开真实详情并检查封面、剧名与选集。
+ * 参数：--packaged 使用 release/win-unpacked，--all-pages 拉取全部榜单页。
+ */
 import {quietElectron as electron} from './quiet-electron.mjs';
 import {mkdir,writeFile} from 'node:fs/promises';
 import path from 'node:path';
@@ -12,13 +21,13 @@ const checks=[],errors=[],boards={};let instance,page,stage='启动隔离客户�
 const allPages=process.argv.includes('--all-pages');
 const autoLoad=()=>page.locator('.content-scroll:not([hidden])').evaluate(async node=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));node.scrollTop=node.scrollHeight;node.dispatchEvent(new Event('scroll'));});
 const check=(name,ok,detail)=>{checks.push({name,ok,...(detail===undefined?{}:{detail})});console.log(JSON.stringify(checks.at(-1)));if(!ok)throw new Error(name);};
-const route=board=>'/catalog/rank?board='+board+'&genre=series&limit=99';
+const route=(board,limit=10)=>'/catalog/rank?board='+board+'&genre=series&limit='+limit;
 const validCover=value=>{try{return ['http:','https:'].includes(new URL(value).protocol);}catch{return false;}};
 const summary=rows=>rows.map(row=>({id:row.id,title:row.title,tags:row.tags,totalEpisodes:row.totalEpisodes,coverAvailable:validCover(row.cover)}));
 const visibleCoverState=()=>page.evaluate(()=>{const cards=Array.from(document.querySelectorAll('.catalog-page .series-card')).filter(card=>{const rect=card.getBoundingClientRect();return rect.width>0&&rect.height>0&&rect.top<innerHeight&&rect.bottom>0;});return {visible:cards.length,decoded:cards.filter(card=>{const image=card.querySelector('img.poster');return image?.complete&&image.naturalWidth>0;}).length};});
-const getBoard=async board=>{
+const getBoard=async(board,limit=10)=>{
   stage='读取真实'+board+'榜单';
-  const result=await page.evaluate(route=>window.hongguo.request(route,{timeout:90000}),route(board));
+  const result=await page.evaluate(route=>window.hongguo.request(route,{timeout:90000}),route(board,limit));
   check(board+'榜单实际返回有效作品',Array.isArray(result.items)&&result.items.length>0&&result.items.every(row=>/^\d+$/.test(row.id)),{items:result.items?.length||0});
   boards[board]={items:summary(result.items),hasMore:!!result.hasMore};
   return result;
@@ -32,7 +41,7 @@ const matchBoard=async data=>{
 const verifyBoard=async(board,label)=>{
   stage='对照'+label+'的真实结果';
   await page.getByRole('group',{name:'排行榜类型'}).getByRole('button',{name:label,exact:true}).click();
-  const data=await getBoard(board);await matchBoard(data);
+  const data=await getBoard(board,10);await matchBoard(data);
   const covers=data.items.slice(0,Math.min(6,data.items.length));
   check(label+'首屏作品提供真实封面地址',covers.length>=3&&covers.every(row=>validCover(row.cover)),{available:covers.filter(row=>validCover(row.cover)).length,checked:covers.length});
   stage='等待'+label+'首屏真实封面解码';
@@ -57,7 +66,7 @@ const verifyPagination=async(board,label,first)=>{
   let expected=first,loaded=first.items.slice(),pageCount=1;
   while(expected.hasMore&&(allPages||pageCount<4)){
     check(label+'后续页提供有效游标',typeof expected.cursor==='string'&&expected.cursor.length>0);
-    const next=await page.evaluate(route=>window.hongguo.request(route,{timeout:90000}),route(board)+'&cursor='+encodeURIComponent(expected.cursor));
+    const next=await page.evaluate(route=>window.hongguo.request(route,{timeout:90000}),route(board,27)+'&cursor='+encodeURIComponent(expected.cursor));
     check(label+'第'+(pageCount+1)+'页确实提供新增作品',next.items.length>0&&next.items.every(row=>!loaded.some(old=>old.id===row.id)),{items:next.items.length});
     await autoLoad();
     loaded=[...loaded,...next.items];expected=next;pageCount++;
@@ -73,7 +82,7 @@ const verifyPagination=async(board,label,first)=>{
   await page.getByRole('button',{name:'刷新',exact:true}).click();
   // Refresh creates a new official ranking session; obtain the new first page.
   await page.waitForFunction(()=>!document.querySelector('.refresh-button')?.disabled,undefined,{timeout:90000});
-  const refreshed=await getBoard(board);await matchBoard(refreshed);
+  const refreshed=await getBoard(board,loaded.length>20?99:10);await matchBoard(refreshed);
   return refreshed;
 };
 
@@ -118,7 +127,7 @@ try{
   await page.getByRole('button',{name:'推荐榜',exact:true}).click();await matchBoard(recommended);
   check('返回推荐榜仍显示对应真实片单',await page.getByRole('button',{name:'推荐榜',exact:true}).getAttribute('aria-pressed')==='true');
   check('运行中无渲染异常且测试窗口静音',errors.length===0&&await instance.evaluate(({webContents})=>webContents.getAllWebContents().every(contents=>contents.isAudioMuted())));
-}catch(error){checks.push({name:'系列剧验收中断',ok:false,stage,errorType:error.name});console.error(JSON.stringify(checks.at(-1)));process.exitCode=1;if(page)await page.screenshot({path:path.join(out,'failure.png')}).catch(()=>{});}
+}catch(error){checks.push({name:'系列剧验收中断',ok:false,stage,errorType:error.name,errorMessage:error.message?.slice(0,300)});console.error(JSON.stringify(checks.at(-1)));process.exitCode=1;if(page)await page.screenshot({path:path.join(out,'failure.png')}).catch(()=>{});}
 finally{
   if(instance){await instance.evaluate(({app})=>app.quit()).catch(()=>{});await instance.close().catch(()=>{});}
   await writeFile(path.join(out,'result.json'),JSON.stringify({mode,checks,errors,boards},null,2));
