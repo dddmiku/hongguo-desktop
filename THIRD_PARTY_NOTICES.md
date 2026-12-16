@@ -39,7 +39,3 @@
 对应发布版本的源码以 GitHub Release 指向的提交或 tag 为准：https://github.com/dddmiku/hongguo-desktop 。构建脚本为 `tools/build-domestic-signer.py`，使用 JDK 将 `native/sign/src/com/hongguo/sign/*.java` 编译并打包到 `runtime/sign/domestic-sign.jar`。V5 路径不加载 unidbg、Metasec 或 Android 库，也不改变既有 `/sign` 行为；`native/sign/test/com/hongguo/sign/v5-expected.json` 是固定虚构设备与请求的互操作测试向量，仅用于离线校验，不随运行时打包。
 
 整体仓库的许可证选择、与 V5 组件组合后的分发义务，以及上游“外层 MIT / 内嵌 GPL-3.0-only”声明的最终解释，仍需项目权利人和专业法律意见确认。本文件仅记录已知来源与当前分发口径，不构成法律意见，也不构成对整个仓库许可证的保证。
-
-## 参考项目（仅行为与兼容性对照，未随包分发）
-
-`yangbin1322/hongguo-player`（https://github.com/yangbin1322/hongguo-player ）是公开仓库，但未声明 LICENSE，且 README 说明仅发布安装包、不包含源代码。本项目仅对照其公开行为与协议兼容性进行验证；未复制、修改或随包分发其代码、二进制、图标或其它资源。作为对照的本地 Windows x64 `v1.2.37` 文件为 `hongguo-v1.2.37-windows-amd64.exe`，33,005,056 字节，SHA-256 `1b139ffd28b34c71574721db0539a71e956bc9867f71faa00ac8b323fecc0297`。此处提及不构成对该第三方软件的再分发或再许可。
