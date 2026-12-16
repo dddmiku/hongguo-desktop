@@ -24,12 +24,20 @@ const HEVC_FRAME_TIMEOUT_CODE = 'hevc-first-frame-timeout';
 export class HlsDeckLoader {
   private decks = new Map<number, VideoDeck>();
   private generation=0;
+  private syncRebuilds:number[]=[];
   constructor(private videos: HTMLVideoElement[], private bridge: NativeBridge,
               private onFatal: (deck: VideoDeck, message: string) => void,
               private onPreparing:(target:PlaybackTarget,message:string)=>void=()=>{},
               private playbackIntent:(deck:VideoDeck)=>boolean|undefined=()=>undefined,
               private playbackRate:()=>number=()=>1,private trace?:PlaybackTrace,
-              private onBufferUpdate:(deck:VideoDeck,capacityLimited?:boolean)=>void=()=>{}) {}
+              private onBufferUpdate:(deck:VideoDeck,capacityLimited?:boolean)=>void=()=>{},
+              private onSyncRebuild:(deck:VideoDeck)=>boolean=()=>false) {}
+  private claimSyncRebuild() {
+    const now=performance.now();
+    this.syncRebuilds=this.syncRebuilds.filter(at=>now-at<300000);
+    if(this.syncRebuilds.length>=2)return false;
+    this.syncRebuilds.push(now);return true;
+  }
   async prepare(index: number, target: PlaybackTarget, signal: AbortSignal, prewarm=false): Promise<VideoDeck> {
     if (signal.aborted) throw aborted();
     const video = this.videos[index];
@@ -41,7 +49,7 @@ export class HlsDeckLoader {
     record('prepare','initial');
     const previous = this.decks.get(index); if (previous) await previous.release();
     let sessionId = '', engine: Hls | null = null, released = false, settled = false,acceptHevc=false,usingHevc=false,leaseTimer:ReturnType<typeof setInterval>|undefined,recoveryTimer:ReturnType<typeof setInterval>|undefined;
-    let lease:MediaSessionLease|null=null,reconnectPlayback:(session:MediaSession,position:number)=>void=()=>{},applyReplacement:(session:MediaSession,position:number)=>void=()=>{},requestReconnect:(position:number,message?:string,reason?:PlaybackTraceReason)=>void=()=>{};
+    let lease:MediaSessionLease|null=null,reconnectPlayback:(session:MediaSession,position:number)=>void=()=>{},applyReplacement:(session:MediaSession,position:number)=>void=()=>{},requestReconnect:(position:number,message?:string,reason?:PlaybackTraceReason,trace?:boolean)=>void=()=>{};
     let restoreListener:(()=>void)|undefined,reconnecting=false,reconnectPosition=0,reconnectHealthySince:number|null=null;
     const recovery=new PlaybackRecovery();
     let recoveryCoordinator:MediaReconnectCoordinator<MediaSession>;
@@ -147,12 +155,12 @@ export class HlsDeckLoader {
           recovery.rebase(performance.now(),position);
           reconnectPlayback(replacement,position);
         };
-        requestReconnect=(position,message='播放连接暂时中断，正在重新连接',reason='network-failed')=>{
+        requestReconnect=(position,message='播放连接暂时中断，正在重新连接',reason='network-failed',trace=true)=>{
           if(released||signal.aborted||recoveryCoordinator.recovering||!lease)return;
           reconnecting=true;reconnectPosition=position;reconnectHealthySince=null;
           recovery.rebase(performance.now(),position);
           this.onPreparing(target,message);
-          record('reconnect',reason);
+          if(trace)record('reconnect',reason);
           void recoveryCoordinator.run(()=>lease!.reconnect(checkpoint.read())).then(replacement=>{
             if(released||signal.aborted)return;
             if(replacement.id===deck.sessionId){reconnecting=false;return;}
@@ -322,7 +330,15 @@ export class HlsDeckLoader {
               jobGeneration,leaseGeneration,currentTime:position,playbackRate:video.playbackRate});
             return;
           }
-          if(sync==='reload'&&lease){requestReconnect(position,'正在恢复音画同步','pipeline-failed');return;}
+          if(sync==='reload'&&lease){
+            if(!this.claimSyncRebuild())return;
+            // A decoder-slot swap gives the element a fresh media pipeline, like
+            // leaving and reopening the player, without losing the position.
+            record('reconnect','pipeline-failed');
+            this.onPreparing(target,'正在恢复音画同步');
+            if(this.onSyncRebuild(deck))return;
+            requestReconnect(position,'正在恢复音画同步','pipeline-failed',false);return;
+          }
         }
         if(reconnecting){
           if(action==='resume')void video.play().catch(()=>{});

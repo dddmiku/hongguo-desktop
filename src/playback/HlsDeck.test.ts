@@ -761,4 +761,31 @@ describe('长播音画同步自愈', () => {
       deck.release(); abort.abort(); await Promise.resolve();
     }
   });
+
+  it('重建优先交给完整解码槽切换，不重复打开同槽会话', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const rebuild = vi.fn(() => true);
+    const loader = new HlsDeckLoader([f.video], { request: f.request } as unknown as NativeBridge,
+      f.fatal, f.preparingMessage, () => true, () => 1, undefined, undefined, rebuild);
+    const preparing = loader.prepare(0, { seriesId: '12345678', episode: 181, quality: '1080p', start: 0, compatible: true }, abort.signal);
+    const engine = await vi.waitFor(() => { expect((Hls as any).instances).toHaveLength(1); return (Hls as any).instances[0]; });
+    engine.emit((Hls as any).Events.MANIFEST_PARSED);
+    await vi.waitFor(() => expect(f.frames.length).toBeGreaterThan(0));
+    f.frames.shift()!(0, { mediaTime: 0 });
+    const deck = await preparing;
+    await deck.video.play();
+    f.video.currentTime = 10;
+    try {
+      for (let index = 0; index < 30 && !rebuild.mock.calls.length; index++) {
+        await vi.advanceTimersByTimeAsync(250);
+        f.video.currentTime += 0.25;
+        f.frames.shift()?.(0, { mediaTime: f.video.currentTime - 0.8 });
+      }
+      expect(rebuild).toHaveBeenCalledWith(deck);
+      expect(f.posts()).toBe(1);
+      expect(f.preparingMessage).toHaveBeenCalledWith(expect.objectContaining({ episode: 181 }), '正在恢复音画同步');
+    } finally {
+      deck.release(); abort.abort(); await Promise.resolve();
+    }
+  });
 });

@@ -312,6 +312,12 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       (deck,capacityLimited)=>{
         if(capacityLimited&&deck.hls)bufferBudget.current.capacityLimited(deck.hls.config);
         if(current()===deck&&visible.current&&!closed.current)applyBuffer(deck);
+      },
+      deck=>{
+        if(current()!==deck||!visible.current||closed.current||requested.current
+          ||seasonTransition.current||seasonPick.current||retryTarget.current)return false;
+        void selectEpisode(deck.target.episode,false,deck.video.currentTime,true,true);
+        return true;
       });
     const controller = new SeamlessSwitcher<VideoDeck>({
       prepare: async(index, wanted, signal, prewarm) => {const account=latest.current.accountKey;const deck=await loader.prepare(index,wanted,signal,prewarm);if(account!==latest.current.accountKey){await deck.release();throw new DOMException('Account changed','AbortError');}deckAccounts.current.set(deck,account);deck.video.dataset.seriesId=wanted.seriesId;deck.video.dataset.episode=String(wanted.episode);return deck;},
