@@ -13,7 +13,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "service"))
-from media import MediaBusy, MediaManager, _Job, _Session, _OWNER
+from media import MediaBusy, MediaManager, _CACHE_REVISION, _Job, _Session, _OWNER
 
 
 class MediaCachePerformanceTests(unittest.TestCase):
@@ -37,7 +37,7 @@ class MediaCachePerformanceTests(unittest.TestCase):
         (folder / "index.m3u8").write_text("#EXTM3U\n#EXTINF:2,\nseg000000.m4s\n#EXT-X-ENDLIST\n")
         (folder / "complete.json").write_text(json.dumps({
             "owner": _OWNER, "seriesId": "12345678", "episode": episode,
-            "quality": "1080p", "duration": 2,
+            "quality": "1080p", "duration": 2, "cacheRevision": _CACHE_REVISION,
         }))
         job = _Job(key, "12345678", episode, "1080p", folder, phase="ready")
         self.manager.jobs[key] = job

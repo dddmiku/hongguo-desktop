@@ -1,3 +1,14 @@
+# 1.5.31 片源编辑列表时间轴音画同步修复验收
+
+2026-12-17（Asia/Shanghai），Windows 10 x64。
+
+- `npm run verify`：类型检查通过，49 个测试文件、534/534 测试通过；`python -X utf8 -B tools/run-service-tests.py` 632 项通过（skipped=7）；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"` 85/85 通过。
+- 时间轴修复：服务层读取源 MP4 的视频/音频起始时间，对起始时间差达到阈值的片源，将较晚轨道的偏移写入全部 HLS fMP4 分片的 `tfdt`；低于阈值的普通片源不做改动。新增 `service/tests/test_media_av_offset.py` 覆盖轨道映射、`tfdt` v0/v1、阈值判断与旧缓存清理。
+- 旧缓存一次性重建：媒体缓存写入 `cacheRevision: 2`，启动时清理缺少该标记的旧 HLS 缓存并在播放时重新生成；不会清除账号、历史、收藏、设备身份。
+- 真实 Electron/Chromium MSE 播放器验收：使用匿名 QA 数据重新生成命中阈值的片源分片，Chromium 首帧媒体时间为校正后的轨道时间，播放与拖动后视频帧时间与播放时钟一致，无错误提示、无启动遮罩残留；普通片源不受影响。
+- 最终安装器 `release/hongguo-1.5.31-setup.exe` 为 **267,907,154 字节**，SHA-256 **`23ab0e1bf2ac512a934a9392a7da512e3c874cb363ae758d7c18a7ea99a1b897`**；`tools/publish.py verify_installer` 通过，运行时归档沿用 1.5.28 清单；安装包含 `resources/LICENSES/GPL-3.0-only.txt`，不含已移除的许可声明文件；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 本轮未执行真实登录账号或正式用户档案覆盖安装；匿名 QA 数据与缓存验证不代表正式用户数据迁移测试。
+
 # 1.5.30 长播音画同步完整管道重建验收
 
 2026-12-17（Asia/Shanghai），Windows 10 x64。基于 1.5.29 的完整榜单、详情资料与基础音画同步修复，进一步将持续漂移的二级恢复升级为完整解码槽切换。

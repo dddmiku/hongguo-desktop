@@ -7,6 +7,7 @@ import math
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -22,6 +23,8 @@ from fastapi.responses import Response
 _FILE = re.compile(r"(?:index\.m3u8|init\.mp4|seg[0-9]{6}\.m4s)")
 _KEY = re.compile(r"[0-9a-f]{64}(?:\.part|\.[0-9a-f]{16}\.part)?")
 _OWNER = "hongguo-media-v1"
+_CACHE_REVISION = 2
+_OFFSET_THRESHOLD = 0.5
 _QUALITIES = {"auto", "1080p", "720p", "540p", "480p", "360p"}
 
 
@@ -58,6 +61,99 @@ class _Job:
     size_bytes: int = 0
     evicting: bool = False
     wait_for: object = None
+    av_delay: float = 0.0
+    av_delayed_track: str = ""
+
+
+def _mp4_boxes(data, start, end):
+    offset = start
+    while offset + 8 <= end:
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1:
+            if offset + 16 > end:
+                return
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header = 16
+        elif size == 0:
+            size = end - offset
+        if size < header or offset + size > end:
+            return
+        yield kind, offset + header, offset + size
+        offset += size
+
+
+def _mp4_tracks(init_path):
+    """Map MP4 handler type to (track id, media timescale) from an fMP4 init."""
+    data = Path(init_path).read_bytes()
+    tracks = {}
+    for kind, start, end in _mp4_boxes(data, 0, len(data)):
+        if kind != b"moov":
+            continue
+        for child, a, b in _mp4_boxes(data, start, end):
+            if child != b"trak":
+                continue
+            track_id, timescale, handler = None, 0, ""
+            for field, c, d in _mp4_boxes(data, a, b):
+                if field == b"tkhd":
+                    version = data[c]
+                    offset = c + (20 if version == 1 else 12)
+                    track_id = struct.unpack_from(">I", data, offset)[0]
+                elif field == b"mdia":
+                    for leaf, x, y in _mp4_boxes(data, c, d):
+                        if leaf == b"hdlr":
+                            handler = data[x + 8:x + 12].decode("ascii", "ignore")
+                        elif leaf == b"mdhd":
+                            version = data[x]
+                            offset = x + (20 if version == 1 else 12)
+                            timescale = struct.unpack_from(">I", data, offset)[0]
+            if track_id and timescale and handler:
+                tracks[handler] = (track_id, timescale)
+    return tracks
+
+
+def _shift_track_time(directory, handler, delay):
+    """Bake an MP4 edit-list offset into fMP4 tfdt values for MSE clients.
+
+    Chromium MSE ignores edit lists in initialization segments, which would
+    otherwise drop a video/audio start offset and desynchronize the tracks.
+    """
+    if not math.isfinite(delay) or delay < _OFFSET_THRESHOLD:
+        return False
+    tracks = _mp4_tracks(directory / "init.mp4")
+    if handler not in tracks:
+        return False
+    track_id, timescale = tracks[handler]
+    delta = round(delay * timescale)
+    if delta <= 0:
+        return False
+    changed_any = False
+    for path in sorted(directory.glob("seg*.m4s")):
+        data = bytearray(path.read_bytes())
+        changed = False
+        for kind, start, end in _mp4_boxes(data, 0, len(data)):
+            if kind != b"moof":
+                continue
+            for child, a, b in _mp4_boxes(data, start, end):
+                if child != b"traf":
+                    continue
+                target = False
+                for field, c, d in _mp4_boxes(data, a, b):
+                    if field == b"tfhd":
+                        target = struct.unpack_from(">I", data, c + 4)[0] == track_id
+                    elif field == b"tfdt" and target:
+                        version = data[c]
+                        if version == 1:
+                            value = struct.unpack_from(">Q", data, c + 4)[0] + delta
+                            struct.pack_into(">Q", data, c + 4, value)
+                        else:
+                            value = struct.unpack_from(">I", data, c + 4)[0] + delta
+                            struct.pack_into(">I", data, c + 4, value)
+                        changed = True
+        if changed:
+            path.write_bytes(bytes(data))
+            changed_any = True
+    return changed_any
 
 
 @dataclass
@@ -121,6 +217,11 @@ class MediaManager:
             try:
                 metadata = json.loads((path / "complete.json").read_text(encoding="utf-8"))
                 if not isinstance(metadata, dict) or metadata.get("owner") != _OWNER:
+                    continue
+                if metadata.get("cacheRevision") != _CACHE_REVISION:
+                    # Older versions could preserve a source edit-list offset that
+                    # Chromium MSE ignores; rebuild such cached episodes once.
+                    self._remove(path)
                     continue
                 if not all((path / name).is_file() for name in
                            ("index.m3u8", "init.mp4", "seg000000.m4s")):
@@ -296,15 +397,27 @@ class MediaManager:
     def _delivery_command(self, source, job):
         # Hardware HEVC support is checked by the actual renderer, never guessed from a CPU name.
         codec, audio, pixel_format = "", "", ""
+        video_start = audio_start = 0.0
         try:
             import av
             with av.open(str(source)) as container:
                 video = container.streams.video[0]
                 codec = video.codec_context.name
                 pixel_format = video.codec_context.format.name
-                audio = container.streams.audio[0].codec_context.name if container.streams.audio else ""
+                audio_stream = container.streams.audio[0] if container.streams.audio else None
+                audio = audio_stream.codec_context.name if audio_stream is not None else ""
+                if video.start_time is not None:
+                    video_start = float(video.start_time * video.time_base)
+                if audio_stream is not None and audio_stream.start_time is not None:
+                    audio_start = float(audio_stream.start_time * audio_stream.time_base)
         except Exception:
             pass
+        offset = video_start - audio_start
+        if math.isfinite(offset) and abs(offset) >= _OFFSET_THRESHOLD:
+            # Chromium MSE ignores MP4 edit lists. Preserve a source's large
+            # start offset by baking it into the later track's fMP4 tfdt.
+            job.av_delay = abs(offset)
+            job.av_delayed_track = "vide" if offset > 0 else "soun"
         copy_video = pixel_format == "yuv420p" and (codec == "h264" or codec == "hevc" and job.accept_hevc)
         job.delivery = "remux" if copy_video else "transcode"
         job.video_codec = codec if copy_video else "h264"
@@ -333,7 +446,8 @@ class MediaManager:
                     if job.stop.wait(.05):
                         self._terminate(process)
                         raise MediaCancelled()
-                    self._mark_ready(job)
+                    if not job.av_delay:
+                        self._mark_ready(job)
                 if job.stop.is_set(): raise MediaCancelled()
                 if process.returncode != 0: raise RuntimeError("视频转换失败")
         finally:
@@ -359,6 +473,9 @@ class MediaManager:
             job.directory.mkdir(exist_ok=False)
             (job.directory / "owner").write_text(_OWNER, encoding="ascii")
             self._render(job, self._delivery_command(source, job))
+            if job.av_delay and job.av_delayed_track:
+                if not _shift_track_time(job.directory, job.av_delayed_track, job.av_delay):
+                    raise RuntimeError("音画时间轴校正失败")
             manifest = job.directory / "index.m3u8"
             text = manifest.read_text(encoding="utf-8")
             if "#EXT-X-ENDLIST" not in text or not self._mark_ready(job):
@@ -369,7 +486,8 @@ class MediaManager:
                 job.duration = sum(float(value) for value in re.findall(r"^#EXTINF:([0-9.]+),", text, re.MULTILINE))
             metadata = {"owner": _OWNER, "seriesId": job.series_id,
                         "episode": job.episode, "quality": job.quality, "duration": job.duration,
-                        "delivery": job.delivery, "videoCodec": job.video_codec}
+                        "delivery": job.delivery, "videoCodec": job.video_codec,
+                        "cacheRevision": _CACHE_REVISION}
             (job.directory / "complete.json").write_text(json.dumps(metadata), encoding="utf-8")
             self._promote(job)
         except Exception as error:
