@@ -1,6 +1,12 @@
 import type {MediaRequestResult} from './media-request';
 export type Genre = 'short_play' | 'comic_series' | 'ai_series';
-export interface Series { id: string; title: string; cover: string; intro: string; totalEpisodes: number; tags: string[]; actors: string[]; score?: string; }
+export interface SeriesCast { name: string; role?: string; kind?: string; avatar?: string; }
+export interface Series {
+  id: string; title: string; cover: string; intro: string; totalEpisodes: number; tags: string[]; actors: string[]; score?: string;
+  recommendText?: string; heatText?: string; likeText?: string; favoriteText?: string;
+  scoreCount?: number; playCount?: number; followCount?: number; diggCount?: number; hotScore?: number; commentCount?: number;
+  copyright?: string; producer?: string; status?: string; premiere?: string; cast?: SeriesCast[];
+}
 export interface Episode { index: number; vid: string; title: string; duration?: number; }
 export interface SeriesDetail { series: Series; episodes: Episode[]; }
 export interface NextSeason { seriesId:string; status:'found'|'none'|'ambiguous'; season:number|null; nextSeason:number|null; next:Series|null; source:'official'|'title'|null; firstEpisode:number|null; }

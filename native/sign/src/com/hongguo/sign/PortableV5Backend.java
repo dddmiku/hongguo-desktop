@@ -2,8 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  * Part of the V5 playback signing component derived from the THL portable
  * reference implementation; modified for this project on 2026-12-15.
- * See THIRD_PARTY_NOTICES.md for upstream attribution, corresponding source
- * and build information.
+ * See LICENSES/GPL-3.0-only.txt for the full license text.
  */
 package com.hongguo.sign;
 

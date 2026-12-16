@@ -51,13 +51,13 @@ try{
  const env={...process.env,HG_TEST_DATA_DIR:path.join(work,'profile'),HG_QA_ORIGIN:origin,TEMP:work,TMP:work};delete env.ELECTRON_RUN_AS_NODE;
  instance=await electron.launch({args:[path.join(work,'main.cjs')],cwd:root,env,timeout:60000});page=await instance.firstWindow();page.on('pageerror',error=>errors.push(error.name));
  await page.getByRole('tab',{name:'系列剧',exact:true}).click();await count(10);
- check('系列榜首屏请求目标为50部且不显示手动加载按钮',await page.evaluate(()=>new URLSearchParams(window.__qa.requests.at(-1).route.split('?')[1]).get('limit')==='50')&&await boardButton('推荐榜').getAttribute('aria-pressed')==='true'&&await rowsMatch('recommend',10)&&await more().count()===0&&await page.locator('.load-more[data-auto-load]').count()===1);
+check('系列榜首屏请求目标为99部且不显示手动加载按钮',await page.evaluate(()=>new URLSearchParams(window.__qa.requests.at(-1).route.split('?')[1]).get('limit')==='99')&&await boardButton('推荐榜').getAttribute('aria-pressed')==='true'&&await rowsMatch('recommend',10)&&await more().count()===0&&await page.locator('.load-more[data-auto-load]').count()===1);
  await page.evaluate(cursor=>window.__qa.fail={board:'recommend',cursor},token('recommend',1));
  await autoLoad();await page.waitForSelector('.catalog-warning');
  check('第二页失败保留首屏作品并提供重试',await rowsMatch('recommend',10)&&await page.locator('.catalog-warning').getByRole('button',{name:'重试',exact:true}).count()===1);
  await page.locator('.catalog-warning').getByRole('button',{name:'重试',exact:true}).click();await count(18);
  check('重试第二页成功并按ID去掉跨页重复作品',await rowsMatch('recommend',18)&&await page.locator('.catalog-warning').count()===0);
- check('系列榜后续页仍请求目标50部',await page.evaluate(()=>new URLSearchParams(window.__qa.requests.at(-1).route.split('?')[1]).get('limit')==='50'));
+check('系列榜后续页仍请求目标99部',await page.evaluate(()=>new URLSearchParams(window.__qa.requests.at(-1).route.split('?')[1]).get('limit')==='99'));
  check('包含特殊字符的游标完整编码并仍使用推荐榜',await page.evaluate(cursor=>{const request=window.__qa.requests.at(-1);return request.cursor===cursor&&request.board==='recommend'&&request.genre==='series'&&request.route.includes('cursor='+encodeURIComponent(cursor));},token('recommend',1)));
  check('合并第二页后名次按去重后的真实顺序连续',await ranksMatch(18));
  await autoLoad();await count(23);
@@ -81,7 +81,7 @@ try{
  check('跨榜后迟到的新季榜分页不能覆盖或混入推荐榜',await rowsMatch('recommend',10)&&await boardButton('推荐榜').getAttribute('aria-pressed')==='true'&&await more().count()===0&&await page.locator('.load-more[data-auto-load]').count()===1);
  await autoLoad();await count(18);
  check('跨榜后继续加载仍使用当前推荐榜游标',await rowsMatch('recommend',18)&&await page.evaluate(cursor=>window.__qa.requests.at(-1).cursor===cursor,token('recommend',1)));
- check('所有后续页保留所属榜单、50部目标和游标',await page.evaluate(()=>window.__qa.requests.filter(request=>request.cursor).every(request=>request.cursor.startsWith(request.board+'-p')&&request.refresh===null&&new URLSearchParams(request.route.split('?')[1]).get('limit')==='50')));
+check('所有后续页保留所属榜单、99部目标和游标',await page.evaluate(()=>window.__qa.requests.filter(request=>request.cursor).every(request=>request.cursor.startsWith(request.board+'-p')&&request.refresh===null&&new URLSearchParams(request.route.split('?')[1]).get('limit')==='99')));
  check('验收窗口隐藏静音且运行中无渲染异常',errors.length===0&&await instance.evaluate(({BrowserWindow,webContents})=>BrowserWindow.getAllWindows().every(window=>!window.isVisible())&&webContents.getAllWebContents().every(contents=>contents.isAudioMuted())));
 }catch(error){checks.push({name:'系列排行榜分页验收',ok:false,errorType:error.name,message:error.message});console.error(error.name+': '+error.message);process.exitCode=1;}
 finally{

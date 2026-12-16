@@ -31,7 +31,6 @@ LEGACY_BRIDGE_VERSION = "1.9.15"
 NSIS_PAYLOAD = r"$PLUGINSDIR\app-64.7z"
 BUNDLED_DEVICE = r"resources\service\vendor\device-bundled.json"
 LICENSE_RESOURCES = {
-    r"resources\THIRD_PARTY_NOTICES.md": Path("THIRD_PARTY_NOTICES.md"),
     r"resources\LICENSES\GPL-3.0-only.txt": Path("LICENSES") / "GPL-3.0-only.txt",
 }
 REQUIRED_RESOURCES = (
@@ -326,11 +325,11 @@ def verify_installer(installer):
             try:
                 expected = (ROOT / source_path).read_bytes()
             except OSError:
-                raise RuntimeError("仓库根的许可或来源声明文件缺失，停止发布") from None
+                raise RuntimeError("仓库根的许可文件缺失，停止发布") from None
             if not expected:
-                raise RuntimeError("仓库根的许可或来源声明文件为空，停止发布")
+                raise RuntimeError("仓库根的许可文件为空，停止发布")
             if _archive("x", "7z", payload, packaged_name) != expected:
-                raise RuntimeError("安装包内的许可或来源声明与仓库根文件不一致，停止发布")
+                raise RuntimeError("安装包内的许可文件与仓库根文件不一致，停止发布")
 
 
 def verified_ci_installer():

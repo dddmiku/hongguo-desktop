@@ -52,6 +52,32 @@ describe('公开片单缓存', () => {
     vi.resetModules(); cache = await import('./catalog-cache');
     expect(cache.readCatalog('/catalog/filters?genre=short_play')?.filters).toMatchObject({ groups });
   });
+  it('片单缓存保留真实榜单与详情统计字段并过滤不安全地址', async () => {
+    let cache = await import('./catalog-cache');
+    const key = '/catalog/rank?board=recommend&genre=short_play&limit=99';
+    const rich = { ...data.items[0], score: '8.6', scoreCount: 937, recommendText: '993万推荐', heatText: '4373万热度', likeText: '387.2万点赞',
+      favoriteText: '61.3万收藏', playCount: 4398, followCount: 613, commentCount: 698, copyright: '出品方有限公司', producer: '出品方有限公司',
+      cast: [{ name: '方洛', role: '主演', avatar: 'https://example.com/a.jpg' }, { name: '楚涵雅', role: '配角', avatar: 'javascript:alert(1)' }] };
+    cache.writeCatalog(key, { items: [rich], hasMore: false });
+    vi.resetModules(); cache = await import('./catalog-cache');
+    const restored = cache.readCatalog(key)!.items[0];
+    expect(restored).toMatchObject({ score: '8.6', scoreCount: 937, recommendText: '993万推荐', heatText: '4373万热度', likeText: '387.2万点赞',
+      favoriteText: '61.3万收藏', playCount: 4398, followCount: 613, commentCount: 698, copyright: '出品方有限公司', producer: '出品方有限公司' });
+    expect(restored.cast).toEqual([{ name: '方洛', role: '主演', avatar: 'https://example.com/a.jpg' }, { name: '楚涵雅', role: '配角' }]);
+  });
+  it('榜单分类与历史背景筛选组重启后完整保留，空 ID 总榜不被丢弃', async () => {
+    let cache = await import('./catalog-cache');
+    const key = '/catalog/rank?board=must_watch&genre=short_play&limit=99';
+    const groups = [
+      { type: 'other', name: '综合', items: [{ id: '', name: '总榜' }, { id: 'gender_male', name: '男频' }] },
+      { type: 'theme_plot', name: '主题情节', items: [{ id: 'cate_739', name: '逆袭' }] },
+      { type: 'rank_background', name: '2026年', items: [{ id: 'date_all', name: '总榜' }, { id: 'date_202612', name: '12月' }] },
+    ];
+    cache.writeCatalog(key, { items: [data.items[0]], filters: { groups } });
+    vi.resetModules();
+    cache = await import('./catalog-cache');
+    expect(cache.readCatalog(key)?.filters).toMatchObject({ groups });
+  });
   it('题材、设定、背景及后续页的缓存相互独立', async () => {
     const cache = await import('./catalog-cache');
     for (const [query, title] of [['theme=cate_5000', '爱情'], ['theme=cate_5021', '年代'], ['setting=cate_5221&background=cate_5338', '女强现代'], ['theme=cate_5000&cursor=next', '爱情第二页']]) cache.writeCatalog(`/catalog/browse?${query}`, { ...data, items: [{ ...data.items[0], title }] });

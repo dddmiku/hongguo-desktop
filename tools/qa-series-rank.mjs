@@ -12,7 +12,7 @@ const checks=[],errors=[],boards={};let instance,page,stage='启动隔离客户�
 const allPages=process.argv.includes('--all-pages');
 const autoLoad=()=>page.locator('.content-scroll:not([hidden])').evaluate(async node=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));node.scrollTop=node.scrollHeight;node.dispatchEvent(new Event('scroll'));});
 const check=(name,ok,detail)=>{checks.push({name,ok,...(detail===undefined?{}:{detail})});console.log(JSON.stringify(checks.at(-1)));if(!ok)throw new Error(name);};
-const route=board=>'/catalog/rank?board='+board+'&genre=series&limit=50';
+const route=board=>'/catalog/rank?board='+board+'&genre=series&limit=99';
 const validCover=value=>{try{return ['http:','https:'].includes(new URL(value).protocol);}catch{return false;}};
 const summary=rows=>rows.map(row=>({id:row.id,title:row.title,tags:row.tags,totalEpisodes:row.totalEpisodes,coverAvailable:validCover(row.cover)}));
 const visibleCoverState=()=>page.evaluate(()=>{const cards=Array.from(document.querySelectorAll('.catalog-page .series-card')).filter(card=>{const rect=card.getBoundingClientRect();return rect.width>0&&rect.height>0&&rect.top<innerHeight&&rect.bottom>0;});return {visible:cards.length,decoded:cards.filter(card=>{const image=card.querySelector('img.poster');return image?.complete&&image.naturalWidth>0;}).length};});
@@ -112,7 +112,7 @@ try{
   await page.getByRole('dialog').getByRole('button',{name:'关闭',exact:true}).click();
   stage='检查原榜单和独立选择';
   await page.getByRole('tab',{name:'漫剧',exact:true}).click();
-  check('原漫剧分类仍显示热播榜与新剧榜',await page.getByRole('button',{name:'热播榜',exact:true}).count()===1&&await page.getByRole('button',{name:'新剧榜',exact:true}).count()===1&&await page.getByRole('button',{name:'推荐榜',exact:true}).count()===0);
+  check('漫剧分类显示官方完整榜单集合',await page.getByRole('button',{name:'推荐榜',exact:true}).count()===1&&await page.getByRole('button',{name:'热播榜',exact:true}).count()===1&&await page.getByRole('button',{name:'新剧榜',exact:true}).count()===1&&await page.getByRole('button',{name:'预约榜',exact:true}).count()===1&&await page.getByRole('button',{name:'热搜榜',exact:true}).count()===1);
   await page.getByRole('tab',{name:'系列剧',exact:true}).click();await matchBoard(latest);
   check('返回系列剧恢复独立新季榜选择',await page.getByRole('button',{name:'新季榜',exact:true}).getAttribute('aria-pressed')==='true');
   await page.getByRole('button',{name:'推荐榜',exact:true}).click();await matchBoard(recommended);

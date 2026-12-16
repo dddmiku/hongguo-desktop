@@ -3,19 +3,40 @@ import type { CatalogFilterGroup, CatalogFilterOption, CatalogFilters } from './
 
 export type CatalogPage = 'discover' | 'recommend' | 'rank' | 'browse' | 'search';
 export type RankGenre = Genre | 'series';
-export function rankBoards(genre: RankGenre): { id: 'hot' | 'new' | 'recommend'; title: string }[] {
-  return genre === 'series' ? [{ id: 'recommend', title: '推荐榜' }, { id: 'new', title: '新季榜' }] : [{ id: 'hot', title: '热播榜' }, { id: 'new', title: '新剧榜' }];
+export type RankBoardId = 'recommend' | 'hot' | 'new' | 'subscribe' | 'hot_search' | 'must_watch' | 'followed';
+export interface RankBoard { id: RankBoardId; title: string; }
+const seriesBoards: RankBoard[] = [{ id: 'recommend', title: '推荐榜' }, { id: 'new', title: '新季榜' }];
+const comicBoards: RankBoard[] = [...seriesBoards.slice(0, 1), { id: 'hot', title: '热播榜' }, { id: 'new', title: '新剧榜' }, { id: 'subscribe', title: '预约榜' }, { id: 'hot_search', title: '热搜榜' }];
+const fullBoards: RankBoard[] = [...comicBoards, { id: 'must_watch', title: '必看榜' }, { id: 'followed', title: '收藏榜' }];
+export function rankBoards(genre: RankGenre): RankBoard[] {
+  return genre === 'series' ? seriesBoards : genre === 'comic_series' ? comicBoards : fullBoards;
 }
-export interface CatalogSelection { board: string; sort: string; theme: string; setting: string; background: string; gender: string; genderManual?: boolean; days: string; status: string; style: string; expanded: boolean; }
+export interface CatalogSelection { board: string; sort: string; theme: string; setting: string; background: string; gender: string; genderManual?: boolean; days: string; status: string; style: string; rankPanel?: string; rankBackground?: string; expanded: boolean; }
 export type CategoryKey = 'theme' | 'setting' | 'background' | 'gender' | 'days' | 'status' | 'style';
 export const categoryKeys: Record<string, CategoryKey> = { category_dim_theme: 'theme', category_dim_role: 'setting', category_dim_epoch: 'background', gender: 'gender', online_time: 'days', creation_status: 'status', category_dim_art_style: 'style' };
 const defaults: CatalogSelection = { board: 'hot', sort: 'hot_score', theme: '', setting: '', background: '', gender: '', days: '', status: '', style: '', expanded: false };
-const selectionDefaults = (scope: string): CatalogSelection => ({ ...defaults, board: scope === 'rank:series' ? 'recommend' : 'hot' });
+const scopeGenre = (scope: string): RankGenre => {
+  const value = scope.startsWith('rank:') ? scope.slice(5) : 'short_play';
+  return value === 'series' || value === 'comic_series' || value === 'ai_series' ? value : 'short_play';
+};
+const selectionDefaults = (scope: string): CatalogSelection => ({ ...defaults, board: scope.startsWith('rank:') ? 'recommend' : 'hot' });
 /** 排行榜默认落第一个页签（系列剧）；已保存的选择仍然优先。 */
 export const rankDefaultGenre: RankGenre = 'series';
 const preferences = new Map<string, CatalogSelection>();
 const STORAGE = 'hongguo:catalog-selection-v1';
+const RANK_FILTER_ID = /^[A-Za-z0-9_/-]{1,80}$/;
 let loaded = false;
+
+/** 上游 selector id 只允许这些字符；空 id 在选项里代表“总榜”。 */
+export function isRankFilterId(value: unknown): value is string {
+  return typeof value === 'string' && RANK_FILTER_ID.test(value);
+}
+
+function cleanRankSelection(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const parts = value.split(',').map(part => part.trim()).filter(isRankFilterId);
+  return [...new Set(parts)].slice(0, 12).join(',');
+}
 
 export function readCatalogSelection(scope: string): CatalogSelection {
   if (scope.startsWith('discover:')) return { ...defaults };
@@ -27,8 +48,12 @@ export function readCatalogSelection(scope: string): CatalogSelection {
         if (typeof key !== 'string' || key.startsWith('discover:') || !value || typeof value !== 'object') continue;
         const clean = selectionDefaults(key);
         for (const field of ['theme', 'setting', 'background', 'gender', 'days', 'status', 'style'] as const) if (typeof value[field] === 'string' && /^[A-Za-z0-9_-]{0,80}$/.test(value[field])) clean[field] = value[field];
+        for (const field of ['rankPanel', 'rankBackground'] as const) {
+          const selection = cleanRankSelection(value[field]);
+          if (selection) clean[field] = selection;
+        }
         if (['hot_score', 'online_time', 'hot_collect'].includes(value.sort)) clean.sort = value.sort;
-        if (rankBoards(key === 'rank:series' ? 'series' : 'short_play').some(board => board.id === value.board)) clean.board = value.board;
+        if (rankBoards(scopeGenre(key)).some(board => board.id === value.board)) clean.board = value.board;
         if (value.genderManual === true) clean.genderManual = true;
         clean.expanded = value.expanded === true;
         preferences.set(key.slice(0, 80), clean);
@@ -85,9 +110,42 @@ export function prioritizeCategoryOptions(options: CatalogFilterOption[], select
   return current ? [current, ...options.filter(option => option !== current)] : [...options];
 }
 
+/** Keep one option per upstream selector row while preserving other rows' selections. */
+export function toggleRankFilterValue(group: CatalogFilterGroup, id: string, current: string[]): string[] {
+  const groupIds = new Set(group.items.map(item => item.id));
+  if (group.type === 'rank_background') return id && !current.includes(id) ? [id] : [];
+  const others = current.filter(value => !groupIds.has(value));
+  const selectedInGroup = current.filter(value => groupIds.has(value));
+  return id && !selectedInGroup.includes(id) ? [...others, id] : others;
+}
+
+/**
+ * 全局内容偏好会由后端合并进榜单 panel；综合组真实提供该选项时，
+ * 菜单选中态和标签也跟随它，避免界面显示“总榜”而实际请求了性别筛选。
+ */
+export function effectiveRankPanel(panel: string | undefined, groups: CatalogFilterGroup[], preference: ContentGender | undefined): string[] {
+  const explicit = (panel || '').split(',').filter(Boolean);
+  if (explicit.includes('gender_male') || explicit.includes('gender_female')) return explicit;
+  const gender = contentGenderFilter(preference);
+  const inherited = gender === '1' ? 'gender_male' : gender === '0' ? 'gender_female' : '';
+  if (!inherited) return explicit;
+  const supported = groups.some(group => (group.name === '综合' || group.type === 'other')
+    && group.items.some(item => item.id === inherited));
+  return supported && !explicit.includes(inherited) ? [...explicit, inherited] : explicit;
+}
+
+/** 榜单后续页缺少 filters 时只保留该榜单自己的菜单，绝不回退到探索片库分类。 */
+export function catalogPageFilters(page: CatalogPage, incoming: CatalogFilters | undefined,
+  rankGroups: CatalogFilterGroup[], browseGroups: CatalogFilterGroup[]): CatalogFilters | undefined {
+  if (incoming) return incoming;
+  if (page === 'rank') return rankGroups.length ? { groups: rankGroups } : undefined;
+  if (page === 'browse') return browseGroups.length ? { groups: browseGroups } : undefined;
+  return undefined;
+}
+
 export function catalogRoute(page: CatalogPage, query: string, genre: Genre, value: CatalogSelection, rankGenre: RankGenre = genre, gender = '') {
   if (page === 'search') return `/catalog/search?q=${encodeURIComponent(query)}`;
-  if (page === 'rank') return catalogRankRoute(rankGenre === 'series' && value.board !== 'new' ? 'recommend' : value.board, rankGenre, gender);
+  if (page === 'rank') return catalogRankRoute(value.board, rankGenre, gender, value.rankPanel || '', value.rankBackground || '');
   if (page === 'browse') {
     const base = `/catalog/browse?genre=${genre}&sort=${value.sort}&theme=${encodeURIComponent(value.theme)}&setting=${encodeURIComponent(value.setting)}&background=${encodeURIComponent(value.background)}`;
     return base + (['gender', 'days', 'status', 'style'] as const).filter(key => !!value[key]).map(key => `&${key}=${encodeURIComponent(value[key])}`).join('');
@@ -95,6 +153,11 @@ export function catalogRoute(page: CatalogPage, query: string, genre: Genre, val
   return `/catalog/home?genre=${genre}&mode=${page === 'recommend' ? 'recommend' : 'discover'}` + (gender ? `&gender=${encodeURIComponent(gender)}` : '');
 }
 
-export function catalogRankRoute(board: string, genre: RankGenre, gender = '') {
-  return `/catalog/rank?board=${board}&genre=${genre}` + (gender && genre !== 'series' ? `&gender=${encodeURIComponent(gender)}` : '');
+export function catalogRankRoute(board: string, genre: RankGenre, gender = '', panel = '', background = '') {
+  const boards = rankBoards(genre);
+  const valid = boards.some(item => item.id === board) ? board : boards[0].id;
+  const safePanel = cleanRankSelection(panel);
+  const safeBackground = cleanRankSelection(background);
+  return `/catalog/rank?board=${valid}&genre=${genre}` + (gender && genre !== 'series' ? `&gender=${encodeURIComponent(gender)}` : '')
+    + (safePanel ? `&panel=${encodeURIComponent(safePanel)}` : '') + (safeBackground ? `&background=${encodeURIComponent(safeBackground)}` : '');
 }

@@ -661,3 +661,104 @@ describe('播放会话异步取消', () => {
     }
   });
 });
+
+describe('长播音画同步自愈', () => {
+  function syncFixture() {
+    vi.useFakeTimers();
+    vi.stubGlobal('performance', { now: () => Date.now() });
+    vi.stubGlobal('HTMLMediaElement', { HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2 });
+    const frames: ((now: number, metadata?: { mediaTime: number }) => void)[] = [];
+    const listeners = new Map<string, Set<(...args: any[]) => void>>();
+    const video = {
+      readyState: 4, videoWidth: 1920, duration: 80, currentTime: 0, paused: true, ended: false, playbackRate: 1,
+      buffered: { length: 1, start: () => 0, end: () => 80 }, style: { visibility: '' }, muted: false, volume: 1,
+      pause: vi.fn(() => { video.paused = true; }),
+      play: vi.fn(async () => { video.paused = false; }),
+      load: vi.fn(), removeAttribute: vi.fn(),
+      addEventListener: vi.fn((name: string, callback: (...args: any[]) => void) => {
+        const set = listeners.get(name) ?? new Set(); set.add(callback); listeners.set(name, set);
+      }),
+      removeEventListener: vi.fn((name: string, callback: (...args: any[]) => void) => listeners.get(name)?.delete(callback)),
+      requestVideoFrameCallback: vi.fn((callback: (now: number, metadata?: { mediaTime: number }) => void) => {
+        frames.push(callback); return frames.length;
+      }),
+      cancelVideoFrameCallback: vi.fn(),
+    } as unknown as HTMLVideoElement & { paused: boolean; currentTime: number };
+    let posts = 0;
+    const request = vi.fn(async (path: string, options?: { method?: string }) => {
+      if (path === '/media/session' && options?.method === 'POST') {
+        posts++;
+        return { id: `sync-${posts}`, phase: 'complete', url: `/media/sync-${posts}.m3u8`, duration: 80, videoCodec: 'h264' };
+      }
+      if (path.startsWith('/media/session/') && !options) {
+        return { id: `sync-${posts}`, phase: 'complete', url: `/media/sync-${posts}.m3u8`, duration: 80, videoCodec: 'h264' };
+      }
+      return {};
+    });
+    const fatal = vi.fn(), preparingMessage = vi.fn();
+    const loader = new HlsDeckLoader([video], { request } as unknown as NativeBridge, fatal,
+      preparingMessage, () => true, () => 1);
+    return { video, frames, request, fatal, preparingMessage, loader, posts: () => posts };
+  }
+
+  async function startDeck(f: ReturnType<typeof syncFixture>, abort: AbortController) {
+    const preparing = f.loader.prepare(0, { seriesId: '12345678', episode: 180, quality: '1080p', start: 0, compatible: true }, abort.signal);
+    const engine = await vi.waitFor(() => { expect((Hls as any).instances).toHaveLength(1); return (Hls as any).instances[0]; });
+    engine.emit((Hls as any).Events.MANIFEST_PARSED);
+    await vi.waitFor(() => expect(f.frames.length).toBeGreaterThan(0));
+    f.frames.shift()!(0, { mediaTime: 0 });
+    const deck = await preparing;
+    await deck.video.play();
+    f.video.currentTime = 10;
+    return { deck, engine };
+  }
+
+  it('视频帧持续落后时只做一次轻微跳转，不中断当前会话', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck } = await startDeck(f, abort);
+    let nudged = false;
+    try {
+      for (let index = 0; index < 14 && !nudged; index++) {
+        const before = f.video.currentTime;
+        await vi.advanceTimersByTimeAsync(250);
+        if (f.video.currentTime > before + 0.02) nudged = true;
+        f.video.currentTime += 0.25;
+        const callback = f.frames.shift();
+        callback?.(0, { mediaTime: f.video.currentTime - 0.8 });
+      }
+      expect(nudged).toBe(true);
+      expect(f.fatal).not.toHaveBeenCalled();
+      expect(f.posts()).toBe(1);
+    } finally {
+      deck.release(); abort.abort(); await Promise.resolve();
+    }
+  });
+
+  it('轻微跳转后漂移仍持续时重建当前片源并显示同步提示', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck, engine } = await startDeck(f, abort);
+    const loadSource = vi.spyOn(engine, 'loadSource');
+    let nudgedAt: number | null = null, reloaded = false;
+    try {
+      for (let index = 0; index < 36 && !reloaded; index++) {
+        const before = f.video.currentTime;
+        await vi.advanceTimersByTimeAsync(250);
+        if (nudgedAt === null && f.video.currentTime > before + 0.02) nudgedAt = index;
+        reloaded = f.preparingMessage.mock.calls.some(([, message]) => message === '正在恢复音画同步') || f.posts() > 1;
+        f.video.currentTime += 0.25;
+        const callback = f.frames.shift();
+        callback?.(0, { mediaTime: f.video.currentTime - 0.8 });
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      expect(nudgedAt).not.toBeNull();
+      expect(reloaded).toBe(true);
+      expect(f.posts()).toBe(2);
+      expect(f.preparingMessage).toHaveBeenCalledWith(expect.objectContaining({ episode: 180 }), '正在恢复音画同步');
+      expect(loadSource).toHaveBeenCalledWith('/media/sync-2.m3u8');
+      expect(f.fatal).not.toHaveBeenCalled();
+    } finally {
+      deck.release(); abort.abort(); await Promise.resolve();
+    }
+  });
+});

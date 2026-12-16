@@ -1009,11 +1009,35 @@ class Provider:
             episodes = [{"index": number(row.get("index")), "vid": identifier(row.get("vid")),
                          "title": str(row.get("title") or f"第 {number(row.get('index'))} 集")[:100],
                          "duration": number(row.get("duration"))} for row in rows if number(row.get("index"))]
+            meta = meta if isinstance(meta, dict) else {}
+            title = str(meta.get("title") or meta.get("series_title") or "").strip()
+            has_title = bool(title and title != sid)
+            meaningful = has_title or any(meta.get(key) for key in (
+                "intro", "series_intro", "cover", "series_cover",
+                "episode_cnt", "tags", "category", "actors", "celebrities", "cast",
+                "score", "hot_score", "play_cnt", "series_play_cnt", "followed_cnt", "digg_cnt",
+            ))
+            if not episodes and not meaningful:
+                # Reservation/upcoming entries can have no playable episodes yet.
+                # Keep the empty shell so enrichment/list metadata may still open
+                # the detail page; a truly unknown id stays a 404 below.
+                return {"series": None, "episodes": []}
+            raw = {**meta, "id": sid}
+            series = normalize_series(raw)
+            if not has_title:
+                series["title"] = ""
             if not episodes:
-                raise ProviderError("SERIES_NOT_FOUND", "这部剧暂时没有可播放的剧集", 404)
-            return {"series": normalize_series({**(meta or {}), "id": sid}), "episodes": episodes}
+                # Distinct from a true 404: metadata exists, playback is just not available yet.
+                return {"series": series, "episodes": []}
+            return {"series": series, "episodes": episodes}
         core = self.cache.get(("detail", sid), 600, lambda: self._read("读取剧集", read))
         enrichment = self._detail_enrichment(sid)
+        if core.get("series") is None:
+            if not enrichment:
+                raise ProviderError("SERIES_NOT_FOUND", "这部剧暂时没有可播放的剧集", 404)
+            base = normalize_series({"id": sid, "title": ""})
+            base["title"] = ""
+            return {"series": {**base, **enrichment}, "episodes": []}
         if not enrichment:
             return core
         return {**core, "series": {**core["series"], **enrichment}}

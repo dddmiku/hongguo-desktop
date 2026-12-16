@@ -10,6 +10,7 @@ import {playbackBufferConfig} from './BufferBudget';
 import {PlaybackRecovery} from './PlaybackRecovery';
 import {MediaReconnectCoordinator} from './MediaReconnectCoordinator';
 import {PlaybackTrace} from './PlaybackTrace';
+import {MediaSyncGuard} from './MediaSyncGuard';
 import {isRetryableMediaRequestError} from '../../shared/media-request';
 import type {PlaybackTraceAction,PlaybackTraceReason} from '../../shared/playback-diagnostics';
 
@@ -40,14 +41,16 @@ export class HlsDeckLoader {
     record('prepare','initial');
     const previous = this.decks.get(index); if (previous) await previous.release();
     let sessionId = '', engine: Hls | null = null, released = false, settled = false,acceptHevc=false,usingHevc=false,leaseTimer:ReturnType<typeof setInterval>|undefined,recoveryTimer:ReturnType<typeof setInterval>|undefined;
-    let lease:MediaSessionLease|null=null,reconnectPlayback:(session:MediaSession,position:number)=>void=()=>{},applyReplacement:(session:MediaSession,position:number)=>void=()=>{},requestReconnect:(position:number)=>void=()=>{};
+    let lease:MediaSessionLease|null=null,reconnectPlayback:(session:MediaSession,position:number)=>void=()=>{},applyReplacement:(session:MediaSession,position:number)=>void=()=>{},requestReconnect:(position:number,message?:string,reason?:PlaybackTraceReason)=>void=()=>{};
     let restoreListener:(()=>void)|undefined,reconnecting=false,reconnectPosition=0,reconnectHealthySince:number|null=null;
     const recovery=new PlaybackRecovery();
     let recoveryCoordinator:MediaReconnectCoordinator<MediaSession>;
+    const syncGuard=new MediaSyncGuard();
     let healthFrame=0,healthyFrameSince:number|null=null,healthyFrameStart=0,lastDecodedTime:number|null=null,lastDecodedAt:number|null=null;
     const resetDecodedHealth=()=>{
       if(healthFrame&&video.cancelVideoFrameCallback)video.cancelVideoFrameCallback(healthFrame);
       healthFrame=0;healthyFrameSince=null;lastDecodedTime=null;lastDecodedAt=null;
+      syncGuard.reset();
     };
     const checkpoint=new PlaybackCheckpoint(video,target.start);
     const suspendPlayback=()=>{record('suspend','window-hidden');recovery.reset();engine?.stopLoad();video.pause();};
@@ -144,12 +147,12 @@ export class HlsDeckLoader {
           recovery.rebase(performance.now(),position);
           reconnectPlayback(replacement,position);
         };
-        requestReconnect=(position)=>{
+        requestReconnect=(position,message='播放连接暂时中断，正在重新连接',reason='network-failed')=>{
           if(released||signal.aborted||recoveryCoordinator.recovering||!lease)return;
           reconnecting=true;reconnectPosition=position;reconnectHealthySince=null;
           recovery.rebase(performance.now(),position);
-          this.onPreparing(target,'播放连接暂时中断，正在重新连接');
-          record('reconnect','network-failed');
+          this.onPreparing(target,message);
+          record('reconnect',reason);
           void recoveryCoordinator.run(()=>lease!.reconnect(checkpoint.read())).then(replacement=>{
             if(released||signal.aborted)return;
             if(replacement.id===deck.sessionId){reconnecting=false;return;}
@@ -266,12 +269,21 @@ export class HlsDeckLoader {
       recoveryTimer=setInterval(()=>{
         if(released||signal.aborted)return;
         const enabled=this.playbackIntent(deck)===true;
+        const bufferedAheadAt=(position:number)=>{
+          for(let i=0;i<video.buffered.length;i++){
+            if(video.buffered.start(i)<=position+.05&&video.buffered.end(i)>position)return video.buffered.end(i)-position;
+          }
+          return 0;
+        };
         if(enabled&&!healthFrame&&video.requestVideoFrameCallback){
           const observedSession=deck.sessionId;
           healthFrame=video.requestVideoFrameCallback((_now,metadata)=>{
             healthFrame=0;
             if(released||observedSession!==deck.sessionId||!this.playbackIntent(deck)||recoveryCoordinator.recovering)return;
             const time=metadata?.mediaTime??video.currentTime,now=performance.now();
+            syncGuard.observeFrame({now,currentTime:video.currentTime,mediaTime:time,enabled:true,paused:video.paused,
+              ended:video.ended,seeking:video.seeking,readyState:video.readyState,
+              bufferedAhead:bufferedAheadAt(video.currentTime),rate:video.playbackRate});
             lastDecodedAt=now;
             if(lastDecodedTime!==null&&time>lastDecodedTime+.000001){
               if(healthyFrameSince===null){healthyFrameSince=now;healthyFrameStart=time;}
@@ -281,10 +293,7 @@ export class HlsDeckLoader {
           });
         }
         const position=checkpoint.read();
-        let bufferedAhead=0;
-        for(let i=0;i<video.buffered.length;i++){
-          if(video.buffered.start(i)<=position+.05&&video.buffered.end(i)>position){bufferedAhead=video.buffered.end(i)-position;break;}
-        }
+        const bufferedAhead=bufferedAheadAt(position);
         // The sealed final samples belong to PlaybackEnd's short completion check.
         this.trace?.sample({stage:'decoder',action:'sample',deckSlot:index,episode:target.episode,jobGeneration,leaseGeneration,
           currentTime:position,duration:video.duration,bufferedAhead,readyState:video.readyState,paused:video.paused,ended:video.ended,
@@ -299,9 +308,22 @@ export class HlsDeckLoader {
         const atTail=deck.sealed&&Number.isFinite(video.duration)&&video.duration-position<=.35;
         // Transport/preparation recovery has its own bounded budget. The 18s decoder
         // watchdog must not terminate an in-flight source preparation or its backoff.
-        if(recoveryCoordinator.recovering)return;
+        if(recoveryCoordinator.recovering){syncGuard.reset();return;}
         const action=recovery.inspect({time:position,now:performance.now(),enabled:enabled&&(!atTail||video.paused),paused:video.paused,ended:video.ended,seeking:video.seeking,bufferedAhead});
         if(action==='failed'){notifyFatal('播放停滞，自动恢复未成功，请重试当前集','no-progress');return;}
+        if(!action&&enabled&&!atTail&&!reconnecting){
+          const sync=syncGuard.inspect({now:performance.now(),currentTime:position,enabled,paused:video.paused,
+            ended:video.ended,seeking:video.seeking,readyState:video.readyState,bufferedAhead,rate:video.playbackRate});
+          if(sync==='soft-seek'){
+            const end=Number.isFinite(video.duration)?video.duration:deck.duration;
+            const destination=Math.min(position+.03,Math.max(0,end-.1));
+            if(Math.abs(destination-position)>.001)video.currentTime=destination;
+            this.trace?.record({stage:'decoder',action:'seek',reason:'none',deckSlot:index,episode:target.episode,
+              jobGeneration,leaseGeneration,currentTime:position,playbackRate:video.playbackRate});
+            return;
+          }
+          if(sync==='reload'&&lease){requestReconnect(position,'正在恢复音画同步','pipeline-failed');return;}
+        }
         if(reconnecting){
           if(action==='resume')void video.play().catch(()=>{});
           if(!video.paused&&position>=reconnectPosition+.5){

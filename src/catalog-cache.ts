@@ -22,7 +22,25 @@ function series(value: Series): Series | null {
   if (!value || !/^\d+$/.test(String(value.id))) return null;
   const text = (value: unknown, max = 300) => typeof value === 'string' ? value.slice(0, max) : '';
   const names = (value: unknown) => Array.isArray(value) ? value.filter(i => typeof i === 'string').slice(0, 20).map(i => i.slice(0, 80)) : [];
-  return { id: String(value.id), title: text(value.title), cover: /^https?:\/\//.test(value.cover || '') ? text(value.cover, 3000) : '', intro: text(value.intro, 3000), totalEpisodes: Number.isFinite(value.totalEpisodes) ? Math.max(0, value.totalEpisodes) : 0, tags: names(value.tags), actors: names(value.actors), ...(value.score ? { score: text(value.score, 30) } : {}) };
+  const positive = (value: unknown) => Number.isFinite(value) && Number(value) > 0 ? Math.max(0, Math.floor(Number(value))) : 0;
+  const optionalText = (key: 'score' | 'recommendText' | 'heatText' | 'likeText' | 'favoriteText' | 'copyright' | 'producer' | 'status' | 'premiere', max: number) => {
+    const clean = text(value[key], max).trim();
+    return clean ? { [key]: clean } : {};
+  };
+  const cast = Array.isArray(value.cast) ? value.cast.slice(0, 20).flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const name = text(item.name, 80).trim();
+    if (!name) return [];
+    const role = text(item.role, 80).trim(), kind = text(item.kind, 30).trim(), avatar = /^https?:\/\//.test(item.avatar || '') ? text(item.avatar, 3000) : '';
+    return [{ name, ...(role ? { role } : {}), ...(kind ? { kind } : {}), ...(avatar ? { avatar } : {}) }];
+  }) : [];
+  const scoreCount = positive(value.scoreCount), playCount = positive(value.playCount), followCount = positive(value.followCount),
+    diggCount = positive(value.diggCount), hotScore = positive(value.hotScore), commentCount = positive(value.commentCount);
+  return { id: String(value.id), title: text(value.title), cover: /^https?:\/\//.test(value.cover || '') ? text(value.cover, 3000) : '', intro: text(value.intro, 3000), totalEpisodes: Number.isFinite(value.totalEpisodes) ? Math.max(0, value.totalEpisodes) : 0, tags: names(value.tags), actors: names(value.actors),
+    ...optionalText('score', 30), ...optionalText('recommendText', 40), ...optionalText('heatText', 40), ...optionalText('likeText', 40), ...optionalText('favoriteText', 40),
+    ...(scoreCount ? { scoreCount } : {}), ...(playCount ? { playCount } : {}), ...(followCount ? { followCount } : {}),
+    ...(diggCount ? { diggCount } : {}), ...(hotScore ? { hotScore } : {}), ...(commentCount ? { commentCount } : {}),
+    ...optionalText('copyright', 120), ...optionalText('producer', 120), ...optionalText('status', 30), ...optionalText('premiere', 40), ...(cast.length ? { cast } : {}) };
 }
 function clean(data: CatalogResult, continuation = true): CatalogResult {
   const options = (rows: unknown) => Array.isArray(rows) ? rows.slice(0, 160).filter(row => row && typeof row.id === 'string' && typeof row.name === 'string').map(row => ({ id: row.id.slice(0, 80), name: row.name.slice(0, 80) })) : [];

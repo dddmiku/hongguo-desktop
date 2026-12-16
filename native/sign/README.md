@@ -25,7 +25,7 @@ python tools/build-domestic-signer.py
 
 ### 来源与许可
 
-经来源复核，`Sm3.java`、`V5ProfileConstants.java`、`PortableV5Signer.java` 与 **GPL-3.0-only** 的 THL portable V5 参考实现高度对应，现按 GPL-3.0-only 衍生组件处理。此前“协议实现按公开协议事实独立完成、没有复制 GPL 参考 JS 源码”的表述不准确，已撤回。`PortableV5Backend.java` 与 `V5SigningEndpoint.java` 是该组件的本机 HTTP 适配层，随组件一并以 GPL-3.0-only 条款提供。上游项目、commit、文件摘要、修改说明、完整对应源码和构建入口见仓库根 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)，完整许可文本见 [LICENSES/GPL-3.0-only.txt](../../LICENSES/GPL-3.0-only.txt)。
+`Sm3.java`、`V5ProfileConstants.java`、`PortableV5Signer.java`、`PortableV5Backend.java` 与 `V5SigningEndpoint.java` 按 GPL-3.0-only 组件提供，完整许可文本见 [LICENSES/GPL-3.0-only.txt](../../LICENSES/GPL-3.0-only.txt)，对应源码和构建入口位于本仓库 `native/sign` 目录。
 
 算法源码与 TV 侧便携签名器保持同一 GPL-3.0-only 基线（包名适配为 `com.hongguo.sign`），修改算法时须同步两侧并重跑金向量。`tools/build-domestic-signer.py` 使用 JDK 将 `src/com/hongguo/sign/*.java` 编译到 `runtime/sign/domestic-sign.jar`。测试目录中的 `v5-expected.json` 是固定虚构身份的互操作金向量，只用于离线测试，不进入运行时。
 

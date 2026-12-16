@@ -462,7 +462,6 @@ class PublishTests(unittest.TestCase):
                  r"resources\runtime\capture\domestic\libc++_shared.so",
                  r"resources\runtime\capture\domestic\sdk-metadata.bin",
                  r"resources\runtime\licenses\registration-encoder.json",
-                 r"resources\THIRD_PARTY_NOTICES.md",
                  r"resources\LICENSES\GPL-3.0-only.txt")
         for name in names:
             with self.subTest(resource=name), patch.object(P, "ROOT", self.root), \
@@ -479,10 +478,9 @@ class PublishTests(unittest.TestCase):
                      self.assertRaisesRegex(RuntimeError, pattern):
                     P.verify_installer(self.asset)
 
-    def test_electron_builder_ships_notice_and_licenses_outside_asar(self):
+    def test_electron_builder_ships_licenses_outside_asar(self):
         config = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
         entries = {(item["from"], item["to"]) for item in config["build"]["extraResources"]}
-        self.assertIn(("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"), entries)
         self.assertIn(("LICENSES", "LICENSES"), entries)
 
     def test_public_version_is_never_modified(self):

@@ -1,12 +1,12 @@
-import { ArrowRight, Bookmark, Check, Film, Grid2X2, LoaderCircle, Play, RefreshCw, Search, TrendingUp } from 'lucide-react';
+import { ArrowRight, Bookmark, Check, ChevronDown, Film, Flame, Grid2X2, LoaderCircle, Play, RefreshCw, Search, SlidersHorizontal, ThumbsUp, TrendingUp } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ContentGender, Genre, HistoryItem, Series } from '../../shared/contracts';
 import { Empty, Failure, Poster, message } from './ui';
 import { canAutoLoadMore, shouldAutoLoadNow } from '../catalog-autoload';
 import { isConfirmedEmptySearch, readCatalog, writeCatalog } from '../catalog-cache';
 import { isExpiredCursor, mergeContinuation, resumableCursor, uniqueCatalogItems } from '../catalog-pagination';
-import type { CatalogFilterGroup, CatalogResult } from '../catalog-cache';
-import { catalogGroups, catalogRoute, categoryKeys, categorySelected, contentGenderFilter, rankBoards, rankDefaultGenre, readCatalogSelection, resolveCatalogSelection, saveCatalogSelection, updateCatalogSelection } from '../catalog-filters';
+import type { CatalogFilterGroup, CatalogFilters, CatalogResult } from '../catalog-cache';
+import { catalogGroups, catalogPageFilters, catalogRoute, categoryKeys, categorySelected, contentGenderFilter, effectiveRankPanel, isRankFilterId, rankBoards, rankDefaultGenre, readCatalogSelection, resolveCatalogSelection, saveCatalogSelection, toggleRankFilterValue, updateCatalogSelection } from '../catalog-filters';
 import type { CatalogPage, CatalogSelection, RankGenre } from '../catalog-filters';
 import { continueWatchingLabel } from '../history-query';
 import Discovery, { DiscoverySkeleton } from './Discovery';
@@ -19,20 +19,34 @@ interface Props { page: CatalogPage; query: string; genre: Genre; contentGender:
 const genres: { id: Genre; title: string }[] = [{ id: 'short_play', title: '真人短剧' }, { id: 'comic_series', title: '漫剧' }, { id: 'ai_series', title: 'AI 剧' }];
 const titles = { discover: '发现好剧', recommend: '为你推荐', rank: '热播排行榜', browse: '探索片库', search: '搜索结果' };
 const subtitles = { discover: '热门剧集与新故事，找到下一部想看的剧。', recommend: '来自红果推荐流，刷新看看更多故事。', rank: '按热度或更新时间，看看大家正在追什么。', browse: '按题材和排序筛选，轻松找到想看的作品。', search: '搜索剧名、演员或关键词。' };
+function rankFilterGroups(filters?: CatalogFilters): CatalogFilterGroup[] {
+  const rows = Array.isArray(filters) ? filters : filters?.groups || [];
+  return rows.filter(row => row && typeof row.type === 'string' && Array.isArray(row.items)).map(row => ({
+    type: row.type, name: row.name || row.type,
+    items: row.items.filter(item => item && (item.id === '' || isRankFilterId(item.id)) && typeof item.name === 'string').slice(0, 200),
+  })).filter(row => row.items.length > 0).slice(0, 24);
+}
 
 export function SeriesCard({ series, index, favorite, onOpen, onFavorite }: { series: Series; index?: number; favorite: boolean; onOpen: () => void; onFavorite: () => void }) {
-  return <article className="series-card" data-series-id={series.id}><button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} />{index !== undefined && <span className={`rank-number rank-${index + 1}`}>{String(index + 1).padStart(2, '0')}</span>}<span className="poster-label">{series.totalEpisodes ? `${series.totalEpisodes} 集` : '连载中'}</span><span className="poster-play"><Play size={27} fill="currentColor" /></span></button><div className="series-info"><button className="series-title" onClick={onOpen}>{series.title}</button><button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={16} /> : <Bookmark size={16} />}</button><p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '红果短剧'}</p></div></article>;
+  const statText = (value: unknown) => typeof value === 'string' ? value.trim().slice(0, 80) : '';
+  const stats = [
+    { kind: 'recommend', text: statText(series.recommendText), icon: <Flame size={11} /> },
+    { kind: 'heat', text: statText(series.heatText), icon: <Flame size={11} /> },
+    { kind: 'like', text: statText(series.likeText), icon: <ThumbsUp size={11} /> },
+    { kind: 'favorite', text: statText(series.favoriteText), icon: <Bookmark size={11} /> },
+  ].filter(item => !!item.text);
+  return <article className="series-card" data-series-id={series.id}><button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} />{index !== undefined && <span className={`rank-number rank-${index + 1}`}>{String(index + 1).padStart(2, '0')}</span>}<span className="poster-label">{series.totalEpisodes ? `${series.totalEpisodes} 集` : '连载中'}</span><span className="poster-play"><Play size={27} fill="currentColor" /></span></button><div className="series-info"><button className="series-title" onClick={onOpen}>{series.title}</button><button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={16} /> : <Bookmark size={16} />}</button><p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '红果短剧'}</p>{stats.length > 0 && <div className="series-stats" aria-label="作品数据">{stats.map(item => <span className={`series-stat ${item.kind}`} key={item.kind}>{item.icon}{item.text}</span>)}</div>}</div></article>;
 }
 
 export default function Catalog({ page, query, genre, contentGender, accountKey, favorites, history, onOpen, onFavorite, onGenre, onReady, onNavigate }: Props) {
   // 只有用户主动点过排行榜页签，才记忆其选择；否则排行榜固定默认第一个页签。
   const [rankPicked, setRankPicked] = useState<RankGenre>(rankDefaultGenre);
   const rankGenre = page === 'rank' ? rankPicked : genre;
-  const seriesRank = page === 'rank' && rankGenre === 'series';
   const preferenceKey = `${page}:${page === 'rank' ? rankGenre : genre}`;
   const [selection, setSelection] = useState(() => ({ scope: preferenceKey, value: readCatalogSelection(preferenceKey) }));
   const savedSelection = selection.scope === preferenceKey ? selection.value : readCatalogSelection(preferenceKey);
   const selected = resolveCatalogSelection(savedSelection, contentGender);
+  const rankFilterScope = page === 'rank' ? `${rankGenre}:${selected.board}` : '';
   const changeSelection = (patch: Partial<CatalogSelection>) => {
     const value = updateCatalogSelection(savedSelection, patch);
     saveCatalogSelection(preferenceKey, value);
@@ -41,11 +55,15 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
   const [reload, setReload] = useState(0), [filterReload, setFilterReload] = useState(0);
   // A private result and its in-flight request belong to the account that opened it.
   const catalogPath = catalogRoute(page, query, genre, selected, rankGenre, contentGenderFilter(contentGender));
-  // Series ranking pages aggregate official cursor pages into 50 works per
-  // request. Allow the bounded upstream scan to finish before the UI times out.
-  const path = seriesRank ? `${catalogPath}&limit=50` : catalogPath;
+  // Ranking pages aggregate official cursor pages up to 99 works per request.
+  // Allow the bounded upstream scan to finish before the UI times out.
+  const path = page === 'rank' ? `${catalogPath}&limit=99` : catalogPath;
+  const rankOptions = page === 'rank' ? { timeout: 180000 } : undefined;
   const cacheKey = path + (page === 'recommend' || page === 'search' ? `#account=${accountKey}` : '');
   const initial = readCatalog(cacheKey);
+  const [rankFilterState, setRankFilterState] = useState<{ scope: string; groups: CatalogFilterGroup[] }>(() => ({
+    scope: rankFilterScope, groups: page === 'rank' ? rankFilterGroups(initial?.filters) : [],
+  }));
   const [items, setItems] = useState<Series[]>(initial?.items || []), [loading, setLoading] = useState(true), [error, setError] = useState('');
   // A restored prefix is display-only: its continuation token died with the
   // previous app session, so wait for the live first page before offering more.
@@ -90,7 +108,8 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
       if (!retained) { liveScope.current = cacheKey; setLiveRevision(value => value + 1); }
       setCached(keep || retained || !!data.cached);
       setUpdating(!!data.updating);
-      if (data.filters) { setFilterState({ genre, groups: catalogGroups(data.filters) }); setFilterError(''); }
+      if (page === 'browse' && data.filters) { setFilterState({ genre, groups: catalogGroups(data.filters) }); setFilterError(''); }
+      if (page === 'rank' && data.filters) setRankFilterState({ scope: rankFilterScope, groups: rankFilterGroups(data.filters) });
     };
     if (scope.current !== cacheKey) {
       liveScope.current = '';
@@ -104,9 +123,12 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     const slowTimer = setTimeout(() => { if (id === generation.current) setSlow(true); }, 6000);
     const request = async (refresh = false) => {
       try {
-        const data = await window.hongguo.request<CatalogResult>(path + (refresh && (page === 'discover' || page === 'recommend' || page === 'search' || page === 'rank') ? '&refresh=true' : ''), seriesRank ? { timeout: 180000 } : undefined);
+        const data = await window.hongguo.request<CatalogResult>(path + (refresh && (page === 'discover' || page === 'recommend' || page === 'search' || page === 'rank') ? '&refresh=true' : ''), rankOptions);
         if (id !== generation.current) return;
-        apply(data); writeCatalog(cacheKey, data); setError(data.warning || '');
+        apply(data);
+        const filtersForCache = catalogPageFilters(page, data.filters, rankGroups, groups);
+        writeCatalog(cacheKey, filtersForCache ? { ...data, filters: filtersForCache } : data);
+        setError(data.warning || '');
         if (first) { first = false; requestAnimationFrame(() => ready.current?.()); }
         if (data.updating && polls++ < 10) poll = setTimeout(() => void request(), 1500);
         else setUpdating(false);
@@ -125,7 +147,8 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
       if (id !== generation.current) return;
       setItems(current => {
         const merged = mergeContinuation(current, { items: pageData.items || [], hasMore: !!pageData.hasMore, cursor: pageData.cursor || '' });
-        writeCatalog(cacheKey, { ...pageData, filters: pageData.filters || { groups }, items: merged.items });
+        const cachedFilters = catalogPageFilters(page, pageData.filters, rankGroups, groups);
+        writeCatalog(cacheKey, { ...pageData, ...(cachedFilters ? { filters: cachedFilters } : {}), items: merged.items });
         setHasMore(merged.hasMore); setCursor(merged.cursor);
         return merged.items;
       });
@@ -133,18 +156,18 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     };
     try {
       let pageData: CatalogResult, recovered = false;
-      try { pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(cursor)}`, seriesRank ? { timeout: 180000 } : undefined); }
+      try { pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(cursor)}`, rankOptions); }
       catch (error) {
         if (!isExpiredCursor(error)) throw error;
         // The continuation token expired (for example after the window sat
         // idle). Reload this exact filter/board session and resume one page
         // from its fresh cursor instead of dropping the user into a retry.
         // Bypass a cached first page: it may still carry the same dead token.
-        const fresh = await window.hongguo.request<CatalogResult>(path + `${path.includes('?') ? '&' : '?'}refresh=true`, seriesRank ? { timeout: 180000 } : undefined);
+        const fresh = await window.hongguo.request<CatalogResult>(path + `${path.includes('?') ? '&' : '?'}refresh=true`, rankOptions);
         if (id !== generation.current) return;
         recovered = true;
         if (!fresh.cursor) { commit({ ...fresh, items: [], hasMore: false, cursor: '' }, true); return; }
-        pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(fresh.cursor)}`, seriesRank ? { timeout: 180000 } : undefined);
+        pageData = await window.hongguo.request<CatalogResult>(`${path}&cursor=${encodeURIComponent(fresh.cursor)}`, rankOptions);
       }
       commit(pageData, recovered);
     } catch (e) { if (id === generation.current) { setError(message(e)); setMoreError(true); } }
@@ -197,14 +220,63 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
   const rankTitles: Record<string, string> = { series: '系列剧', comic_series: '漫剧', ai_series: 'AI 剧', short_play: '真人短剧' };
   const tabs: { id: RankGenre; title: string }[] = page === 'rank' ? rankOrder.map(id => ({ id, title: rankTitles[id] })) : genres;
   const activeGenre = page === 'rank' ? rankGenre : genre, boards = rankBoards(rankGenre);
+  const activeBoard = boards.find(board => board.id === selected.board) || boards[0];
+  const activeBoardTitle = activeBoard?.title || '推荐榜';
+  const pageTitle = page === 'rank' ? `${rankTitles[activeGenre]}排行榜` : titles[page];
+  const pageSubtitle = page === 'rank' ? `${activeBoardTitle} · 官方榜单按顺序展示。` : subtitles[page];
+  const rankGroups = page === 'rank' ? (rankFilterState.scope === rankFilterScope ? rankFilterState.groups : rankFilterGroups(readCatalog(cacheKey)?.filters)) : [];
+  const panelGroups = rankGroups.filter(group => group.type !== 'rank_background');
+  const backgroundGroups = rankGroups.filter(group => group.type === 'rank_background');
+  const panelIds = (selected.rankPanel || '').split(',').filter(Boolean), backgroundIds = (selected.rankBackground || '').split(',').filter(Boolean);
+  const effectivePanelIds = effectiveRankPanel(selected.rankPanel, rankGroups, contentGender);
+  const selectedFilterNames = rankGroups.flatMap(group => {
+    const active = group.type === 'rank_background' ? backgroundIds : effectivePanelIds;
+    return group.items.filter(item => !!item.id && active.includes(item.id)).map(item => item.name);
+  });
+  const rankFilterLabel = selectedFilterNames.length ? `分类 · ${selectedFilterNames.slice(0, 2).join('、')}${selectedFilterNames.length > 2 ? ` +${selectedFilterNames.length - 2}` : ''}` : '分类';
+  const rankMenuRef = useRef<HTMLDetailsElement>(null);
+  const toggleRankFilter = (group: CatalogFilterGroup, id: string) => {
+    const source = group.type === 'rank_background' ? backgroundIds : panelIds;
+    const next = toggleRankFilterValue(group, id, source).filter(Boolean).join(',');
+    changeSelection(group.type === 'rank_background' ? { rankBackground: next } : { rankPanel: next });
+  };
+  const rankMenu = page === 'rank' && rankGroups.length > 0 && <details className="rank-filter-menu" ref={rankMenuRef}>
+    <summary aria-label={`选择榜单分类，当前${rankFilterLabel}`}><SlidersHorizontal size={14} /><span>{rankFilterLabel}</span><ChevronDown size={14} /></summary>
+    <div className="rank-filter-panel">
+      <div className="rank-filter-panel-head"><strong>榜单分类</strong><button type="button" onClick={() => changeSelection({ rankPanel: '', rankBackground: '' })}>重置</button></div>
+      {[...panelGroups, ...backgroundGroups].map(group => {
+        const active = group.type === 'rank_background' ? backgroundIds : effectivePanelIds;
+        const activeInGroup = group.items.filter(item => !!item.id && active.includes(item.id));
+        return <div className="rank-filter-group" key={`${group.type}-${group.name}`}>
+          <span>{group.name}</span>
+          <div>{group.items.map(item => {
+            const pressed = item.id ? active.includes(item.id) : activeInGroup.length === 0;
+            return <button type="button" className={pressed ? 'active' : ''} aria-pressed={pressed} key={item.id || 'all'} onClick={() => toggleRankFilter(group, item.id)}>{item.name}</button>;
+          })}</div>
+        </div>;
+      })}
+      <button type="button" className="rank-filter-done" onClick={() => { if (rankMenuRef.current) rankMenuRef.current.open = false; }}>查看所选榜单</button>
+    </div>
+  </details>;
+  const rankGroupKey = rankGroups.map(group => `${group.type}:${group.items.map(item => item.id).join(',')}`).join('|');
+  useEffect(() => {
+    if (page !== 'rank' || !rankGroups.length) return;
+    const allowed = new Set(rankGroups.flatMap(group => group.items.map(item => item.id)).filter(Boolean));
+    const cleanPanel = panelIds.filter(id => allowed.has(id)).join(','), cleanBackground = backgroundIds.filter(id => allowed.has(id)).join(',');
+    if (cleanPanel !== (selected.rankPanel || '') || cleanBackground !== (selected.rankBackground || '')) changeSelection({ rankPanel: cleanPanel, rankBackground: cleanBackground });
+  }, [page, rankFilterScope, rankGroupKey, selected.rankPanel, selected.rankBackground]);
+  const rankControls = page === 'rank' && <div className="rank-controls">
+    <div className="chips" role="group" aria-label="排行榜类型">{boards.map(b => <button className={`chip ${selected.board === b.id ? 'active' : ''}`} aria-pressed={selected.board === b.id} key={b.id} onClick={() => changeSelection({ board: b.id, rankPanel: '', rankBackground: '' })}>{b.title}</button>)}</div>
+    {rankMenu}
+  </div>;
   const changeGenre = (value: RankGenre) => {
     if (page === 'rank') setRankPicked(value);
     if (value !== 'series') onGenre(value);
   };
-  const filterBar = page !== 'search' && <div className="catalog-filter"><div className="genre-tabs" role="tablist" aria-label="作品类型">{tabs.map(g => <button key={g.id} role="tab" aria-selected={activeGenre === g.id} className={activeGenre === g.id ? 'active' : ''} onClick={() => changeGenre(g.id)}>{g.title}</button>)}</div>{page === 'rank' && <div className="chips" role="group" aria-label="排行榜类型">{boards.map(b => <button className={`chip ${selected.board === b.id ? 'active' : ''}`} aria-pressed={selected.board === b.id} key={b.id} onClick={() => changeSelection({ board: b.id })}>{b.title}</button>)}</div>}{(page === 'browse' || filtered) && <div className="chips catalog-sorts" role="group" aria-label="片单排序">{[{ id: 'hot_score', name: '热门' }, { id: 'online_time', name: '最新' }, { id: 'hot_collect', name: '收藏最多' }].map(option => <button key={option.id} className={`chip ${selected.sort === option.id ? 'active' : ''}`} aria-pressed={selected.sort === option.id} onClick={() => changeSelection({ sort: option.id })}>{option.name}</button>)}</div>}</div>;
+  const filterBar = page !== 'search' && <div className="catalog-filter"><div className="genre-tabs" role="tablist" aria-label="作品类型">{tabs.map(g => <button key={g.id} role="tab" aria-selected={activeGenre === g.id} className={activeGenre === g.id ? 'active' : ''} onClick={() => changeGenre(g.id)}>{g.title}</button>)}</div>{rankControls}{(page === 'browse' || filtered) && <div className="chips catalog-sorts" role="group" aria-label="片单排序">{[{ id: 'hot_score', name: '热门' }, { id: 'online_time', name: '最新' }, { id: 'hot_collect', name: '收藏最多' }].map(option => <button key={option.id} className={`chip ${selected.sort === option.id ? 'active' : ''}`} aria-pressed={selected.sort === option.id} onClick={() => changeSelection({ sort: option.id })}>{option.name}</button>)}</div>}</div>;
   const activeFilters = groups.flatMap(group => { const key = categoryKeys[group.type], option = group.items.find(item => item.id === selected[key]); return option ? [{ key, name: option.name }] : []; });
   const categoryPanel = showCategories && <CatalogCategories groups={groups} selected={selected} loading={filterLoading} error={filterError} onChange={changeSelection} onRetry={() => setFilterReload(value => value + 1)} />;
-  return <div className={`catalog-page catalog-${page} ${page === 'discover' ? 'discovery-page' : ''}`}><div className="page-heading"><div><h1>{page === 'search' ? `“${query}” 的搜索结果` : seriesRank ? '系列剧排行榜' : titles[page]}</h1><p>{page === 'search' && !loading && !error ? `找到 ${visibleItems.length} 部作品` : seriesRank ? '推荐榜与新季榜，发现值得追的系列剧。' : subtitles[page]}</p></div><div className="catalog-refresh"><span className="catalog-status" role="status">{visibleItems.length ? loading || updating ? '片单已显示，正在更新' : cached ? '已显示最近片单' : '' : slow ? '首次连接较慢，正在准备片单…' : ''}</span><button className="btn subtle refresh-button" onClick={refresh} disabled={loading}><RefreshCw size={16} className={loading || updating ? 'spin' : ''} />{page === 'recommend' ? '换一批' : '刷新'}</button></div></div>
+  return <div className={`catalog-page catalog-${page} ${page === 'discover' ? 'discovery-page' : ''}`}><div className="page-heading"><div><h1>{page === 'search' ? `“${query}” 的搜索结果` : pageTitle}</h1><p>{page === 'search' && !loading && !error ? `找到 ${visibleItems.length} 部作品` : pageSubtitle}</p></div><div className="catalog-refresh"><span className="catalog-status" role="status">{visibleItems.length ? loading || updating ? '片单已显示，正在更新' : cached ? '已显示最近片单' : '' : slow ? '首次连接较慢，正在准备片单…' : ''}</span><button className="btn subtle refresh-button" onClick={refresh} disabled={loading}><RefreshCw size={16} className={loading || updating ? 'spin' : ''} />{page === 'recommend' ? '换一批' : '刷新'}</button></div></div>
     {filterBar}{categoryPanel}
     {loading && !visibleItems.length ? page === 'discover' ? <DiscoverySkeleton /> : <>{page === 'recommend' && <div className="hero-skeleton skeleton" />}<div className="series-grid">{Array.from({ length: 12 }, (_, i) => <div className="card-skeleton" key={i}><div className="skeleton" /><span className="skeleton" /><small className="skeleton" /></div>)}</div></> : error && !visibleItems.length ? <Failure text={error} retry={refresh} /> : !visibleItems.length ? <Empty title={page === 'search' ? '没有找到相关作品' : '暂时没有片单'} text={page === 'search' ? '试试完整剧名，或换一个关键词。' : '稍后刷新，看看有没有新故事。'} /> : <>
       {page === 'discover' ? <Discovery items={visibleItems} genre={genre} contentGender={contentGender} history={history} favorites={ids} reload={reload} onOpen={onOpen} onFavorite={onFavorite} onNavigate={onNavigate} /> : <>
@@ -215,7 +287,7 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
         {history.length > 0 && <section className="continue-section"><div className="continue-title"><h3>接着看</h3><span>从上次停下的地方继续</span></div><div className="continue-strip">{history.map(item => <button key={item.series.id} className="continue-card" onClick={() => onOpen(item.series, true, item)} aria-label={`继续观看 ${item.series.title}`}><Poster cover={item.series.cover} title={item.series.title} /><span><strong>{item.series.title}</strong><small>{continueWatchingLabel(item)}</small></span><Play size={16} fill="currentColor" /></button>)}</div></section>}
       </>}
 
-      <div className="section-heading"><h2>{page === 'rank' ? <><TrendingUp size={21} />{seriesRank ? `系列剧${boards.find(board => board.id === selected.board)?.title || '推荐榜'}` : '正在热播'}</> : page === 'search' ? <><Search size={21} />相关作品</> : <><Grid2X2 size={20} />{filtered ? activeFilters.map(option => option.name).join(' · ') || '分类作品' : page === 'browse' ? '全部作品' : '值得追的故事'}</>}</h2><span>{visibleItems.length} 部作品{hasMore ? ' · 可继续浏览' : ''}</span></div>
+      <div className="section-heading"><h2>{page === 'rank' ? <><TrendingUp size={21} />{`${rankTitles[activeGenre]} · ${activeBoardTitle}`}</> : page === 'search' ? <><Search size={21} />相关作品</> : <><Grid2X2 size={20} />{filtered ? activeFilters.map(option => option.name).join(' · ') || '分类作品' : page === 'browse' ? '全部作品' : '值得追的故事'}</>}</h2><span>{visibleItems.length} 部作品{hasMore ? ' · 可继续浏览' : ''}</span></div>
       <div className="series-grid">{visibleItems.map((s, i) => <SeriesCard key={s.id} series={s} index={page === 'rank' ? i : undefined} favorite={ids.has(s.id)} onOpen={() => onOpen(s)} onFavorite={() => onFavorite(s)} />)}</div>
       </>}
       {moreRecovered && !error && <p className="catalog-recovered" role="status">{page === 'search' ? '搜索结果已更新' : page === 'browse' ? '片单已更新' : '榜单已更新'}，已自动继续加载</p>}

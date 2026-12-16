@@ -888,6 +888,28 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(result["filters"]["themes"], ["剧情"])
         self.assertEqual(result["filters"]["themeOptions"], [{"id": "cate_plot", "name": "剧情"}])
 
+    def test_upcoming_detail_without_episodes_keeps_metadata_and_disables_playback(self):
+        self.sdk.get_episodes.return_value = (
+            {"series_id": "12345678", "title": "预约新剧", "intro": "即将上线",
+             "episode_cnt": 0, "category": ["都市"]}, [])
+        self.sdk.book_stats = Mock(return_value={"score": "8.5", "scoreCount": 12})
+        self.sdk.main_creators = Mock(return_value={
+            "cast": [{"name": "主演甲", "kind": "主演"}], "producer": "出品甲"})
+        detail = self.provider.detail("12345678")
+        self.assertEqual(detail["series"]["title"], "预约新剧")
+        self.assertEqual(detail["series"]["scoreCount"], 12)
+        self.assertEqual(detail["series"]["producer"], "出品甲")
+        self.assertEqual(detail["episodes"], [])
+
+    def test_unknown_empty_detail_still_reports_not_found(self):
+        self.sdk.get_episodes.return_value = (
+            {"series_id": "12345678", "title": "12345678", "episode_cnt": 0}, [])
+        self.sdk.book_stats = Mock(return_value={})
+        self.sdk.main_creators = Mock(return_value={})
+        with self.assertRaises(ProviderError) as caught:
+            self.provider.detail("12345678")
+        self.assertEqual(caught.exception.code, "SERIES_NOT_FOUND")
+
     def test_invalid_query_does_not_touch_sdk(self):
         with self.assertRaises(ProviderError):
             self.provider.search("\n")

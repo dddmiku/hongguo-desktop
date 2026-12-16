@@ -48,6 +48,14 @@ describe('真实分类查询与返回状态', () => {
     const series = readCatalogSelection('rank:series');
     expect(series.board).toBe('recommend');
     expect(rankBoards('series')).toEqual([{ id: 'recommend', title: '推荐榜' }, { id: 'new', title: '新季榜' }]);
+    expect(rankBoards('comic_series')).toEqual([
+      { id: 'recommend', title: '推荐榜' }, { id: 'hot', title: '热播榜' }, { id: 'new', title: '新剧榜' },
+      { id: 'subscribe', title: '预约榜' }, { id: 'hot_search', title: '热搜榜' }]);
+    expect(rankBoards('short_play')).toEqual([
+      { id: 'recommend', title: '推荐榜' }, { id: 'hot', title: '热播榜' }, { id: 'new', title: '新剧榜' },
+      { id: 'subscribe', title: '预约榜' }, { id: 'hot_search', title: '热搜榜' }, { id: 'must_watch', title: '必看榜' },
+      { id: 'followed', title: '收藏榜' }]);
+    expect(rankBoards('ai_series')).toEqual(rankBoards('short_play'));
     expect(catalogRoute('rank', '', 'short_play', series, 'series')).toBe('/catalog/rank?board=recommend&genre=series');
     expect(catalogRoute('rank', '', 'comic_series', { ...series, board: 'new' }, 'series')).toBe('/catalog/rank?board=new&genre=series');
     expect(catalogRoute('rank', '', 'comic_series', selected)).toBe('/catalog/rank?board=hot&genre=comic_series');
@@ -61,17 +69,52 @@ describe('真实分类查询与返回状态', () => {
     vi.resetModules(); helper = await import('./catalog-filters');
     expect(helper.readCatalogSelection('rank:series').board).toBe('new');
     expect(helper.readCatalogSelection('rank:short_play').board).toBe('hot');
-    expect(helper.readCatalogSelection('rank:comic_series').board).toBe('hot');
+    expect(helper.readCatalogSelection('rank:comic_series').board).toBe('recommend');
     helper.saveCatalogSelection('rank:series', { ...selected, board: 'recommend' });
     vi.resetModules(); helper = await import('./catalog-filters');
     expect(helper.readCatalogSelection('rank:series').board).toBe('recommend');
   });
-  it('拒绝给原榜单恢复推荐榜，系列剧旧热播选择回落到推荐榜', async () => {
-    storage.set('hongguo:catalog-selection-v1', JSON.stringify([['rank:series', selected], ['rank:short_play', { ...selected, board: 'recommend' }]]));
-    const { readCatalogSelection, catalogRoute } = await import('./catalog-filters');
+  it('按作品类型校验并恢复各自真实子榜，未知或跨类型值回落到推荐榜', async () => {
+    storage.set('hongguo:catalog-selection-v1', JSON.stringify([
+      ['rank:series', selected], ['rank:short_play', { ...selected, board: 'followed' }],
+      ['rank:comic_series', { ...selected, board: 'must_watch' }], ['rank:ai_series', { ...selected, board: 'hot_search' }]
+    ]));
+    const { readCatalogSelection, catalogRoute, catalogRankRoute } = await import('./catalog-filters');
     expect(readCatalogSelection('rank:series').board).toBe('recommend');
-    expect(readCatalogSelection('rank:short_play').board).toBe('hot');
+    expect(readCatalogSelection('rank:short_play').board).toBe('followed');
+    expect(readCatalogSelection('rank:comic_series').board).toBe('recommend');
+    expect(readCatalogSelection('rank:ai_series').board).toBe('hot_search');
     expect(catalogRoute('rank', '', 'short_play', selected, 'series')).toBe('/catalog/rank?board=recommend&genre=series');
+    expect(catalogRoute('rank', '', 'short_play', { ...selected, board: 'must_watch' }, 'short_play')).toBe('/catalog/rank?board=must_watch&genre=short_play');
+    expect(catalogRankRoute('must_watch', 'comic_series')).toBe('/catalog/rank?board=recommend&genre=comic_series');
+    expect(catalogRankRoute('subscribe', 'ai_series')).toBe('/catalog/rank?board=subscribe&genre=ai_series');
+  });
+  it('榜单分类与历史筛选只转发真实上游 ID，非法值不进入请求', async () => {
+    let helper = await import('./catalog-filters');
+    const withPanel = { ...selected, board: 'recommend', rankPanel: 'gender_female,cate_739', rankBackground: 'date_202611' };
+    helper.saveCatalogSelection('rank:short_play', withPanel);
+    vi.resetModules(); helper = await import('./catalog-filters');
+    const restored = helper.readCatalogSelection('rank:short_play');
+    expect(restored.rankPanel).toBe('gender_female,cate_739');
+    expect(restored.rankBackground).toBe('date_202611');
+    expect(helper.catalogRoute('rank', '', 'short_play', restored, 'short_play', '0'))
+      .toBe('/catalog/rank?board=recommend&genre=short_play&gender=0&panel=gender_female%2Ccate_739&background=date_202611');
+    expect(helper.catalogRankRoute('recommend', 'comic_series', '', 'cate_7', 'date_all'))
+      .toBe('/catalog/rank?board=recommend&genre=comic_series&panel=cate_7&background=date_all');
+    expect(helper.catalogRankRoute('recommend', 'short_play', '', '<script>', 'bad value'))
+      .toBe('/catalog/rank?board=recommend&genre=short_play');
+  });
+  it('榜单分类每组单选并跨组保留，总榜和月份按上游规则切换', async () => {
+    const { toggleRankFilterValue } = await import('./catalog-filters');
+    const gender = { type: 'other', name: '综合', items: [{ id: '', name: '总榜' }, { id: 'gender_female', name: '女频' }, { id: 'gender_male', name: '男频' }] };
+    const theme = { type: 'theme_plot', name: '主题情节', items: [{ id: 'cate_739', name: '逆袭' }, { id: 'cate_316', name: '剧情' }] };
+    const month = { type: 'rank_background', name: '历史榜单', items: [{ id: 'date_all', name: '总榜' }, { id: 'date_202611', name: '11月' }] };
+    expect(toggleRankFilterValue(gender, 'gender_male', [])).toEqual(['gender_male']);
+    expect(toggleRankFilterValue(gender, 'gender_female', ['gender_male', 'cate_739'])).toEqual(['cate_739', 'gender_female']);
+    expect(toggleRankFilterValue(theme, 'cate_739', ['gender_female', 'cate_316'])).toEqual(['gender_female', 'cate_739']);
+    expect(toggleRankFilterValue(theme, '', ['gender_female', 'cate_739'])).toEqual(['gender_female']);
+    expect(toggleRankFilterValue(month, 'date_202611', ['date_all'])).toEqual(['date_202611']);
+    expect(toggleRankFilterValue(month, 'date_202611', ['date_202611'])).toEqual([]);
   });
   it('新筛选仅转发真实选项ID，保留女频零值，展开与否不改变请求', async () => {
     const { catalogRoute, categorySelected } = await import('./catalog-filters');
@@ -153,5 +196,49 @@ describe('真实分类查询与返回状态', () => {
     helper = await import('./catalog-filters');
     expect(helper.readCatalogSelection('browse:short_play')).toMatchObject({ gender: '', genderManual: true });
     expect(helper.resolveCatalogSelection(helper.readCatalogSelection('browse:short_play'), 'female').gender).toBe('');
+  });
+  it('榜单菜单选中态与后端合并后的全局受众一致，显式性别和题材筛选优先生效', async () => {
+    const { effectiveRankPanel } = await import('./catalog-filters');
+    const groups = [
+      { type: 'other', name: '综合', items: [{ id: '', name: '总榜' }, { id: 'gender_female', name: '女频' }, { id: 'gender_male', name: '男频' }] },
+      { type: 'theme_plot', name: '主题情节', items: [{ id: 'cate_739', name: '逆袭' }] },
+    ];
+    expect(effectiveRankPanel('', groups, 'male')).toEqual(['gender_male']);
+    expect(effectiveRankPanel('cate_739', groups, 'female')).toEqual(['cate_739', 'gender_female']);
+    expect(effectiveRankPanel('gender_female,cate_739', groups, 'male')).toEqual(['gender_female', 'cate_739']);
+    expect(effectiveRankPanel('', groups, 'all')).toEqual([]);
+    const noGender = [{ type: 'other', name: '综合', items: [{ id: '', name: '总榜' }] }];
+    expect(effectiveRankPanel('cate_739', noGender, 'male')).toEqual(['cate_739']);
+    expect(effectiveRankPanel('', groups.filter(group => group.name !== '综合'), 'male')).toEqual([]);
+  });
+  it('榜单后续页缺少筛选组时不会把探索片库分类写进榜单缓存', async () => {
+    const { catalogPageFilters } = await import('./catalog-filters');
+    const rankGroups = [{ type: 'other', name: '综合', items: [{ id: 'gender_male', name: '男频' }] }];
+    const browseGroups = [{ type: 'category_dim_theme', name: '题材', items: [{ id: 'cate_1', name: '剧情' }] }];
+    const incoming = { groups: [{ type: 'theme_plot', name: '主题情节', items: [{ id: 'cate_2', name: '逆袭' }] }] };
+    expect(catalogPageFilters('rank', undefined, [], browseGroups)).toBeUndefined();
+    expect(catalogPageFilters('rank', undefined, rankGroups, browseGroups)).toEqual({ groups: rankGroups });
+    expect(catalogPageFilters('rank', incoming, rankGroups, browseGroups)).toBe(incoming);
+    expect(catalogPageFilters('browse', undefined, rankGroups, browseGroups)).toEqual({ groups: browseGroups });
+    expect(catalogPageFilters('browse', undefined, rankGroups, [])).toBeUndefined();
+    expect(catalogPageFilters('discover', undefined, rankGroups, browseGroups)).toBeUndefined();
+    expect(catalogPageFilters('search', undefined, rankGroups, browseGroups)).toBeUndefined();
+  });
+  it('榜单筛选保存与路由只转发合法真实 ID，兼容上游斜杠和去重上限', async () => {
+    storage.set('hongguo:catalog-selection-v1', JSON.stringify([[
+      'rank:short_play',
+      { ...selected, rankPanel: 'gender_male,bad value,date_2026/11,gender_male', rankBackground: 'ok_1,<script>' },
+    ]]));
+    const helper = await import('./catalog-filters');
+    const restored = helper.readCatalogSelection('rank:short_play');
+    expect(restored.rankPanel).toBe('gender_male,date_2026/11');
+    expect(restored.rankBackground).toBe('ok_1');
+    expect(helper.catalogRankRoute('hot', 'short_play', '', 'gender_female,date_2026/11,bad value', 'bad value,date_all'))
+      .toBe('/catalog/rank?board=hot&genre=short_play&panel=gender_female%2Cdate_2026%2F11&background=date_all');
+    const many = Array.from({ length: 15 }, (_, index) => `cate_${index}`).join(',');
+    expect(helper.catalogRankRoute('hot', 'short_play', '', many, ''))
+      .toBe(`/catalog/rank?board=hot&genre=short_play&panel=${encodeURIComponent(Array.from({ length: 12 }, (_, index) => `cate_${index}`).join(','))}`);
+    expect(helper.isRankFilterId('')).toBe(false);
+    expect(helper.isRankFilterId('date_2026/11')).toBe(true);
   });
 });

@@ -1,3 +1,19 @@
+# 1.5.29 完整官方榜单、详情资料与长播音画同步验收
+
+2026-12-17（Asia/Shanghai），Windows 10 x64。使用独立且持久的自有匿名 QA 数据，不读取或重置正式用户档案。
+
+- 
+pm run verify：类型检查通过，49 个测试文件、533/533 测试通过；python -X utf8 -B tools/run-service-tests.py 630 项通过（skipped=7）；Python tools 测试 85/85 通过；	ools.test_release_privacy 3/3 通过。
+- 官方榜单矩阵真实匿名验收（
+ode tools/qa-rank-matrix-live.mjs --full）全部通过：系列剧推荐/新季各 99；漫剧推荐/热播/新剧/热搜 99、预约 96；真人短剧推荐 97，热播/新剧/热搜 99、预约 98，必看/收藏 50（上游到底）；AI 剧推荐/热播/新剧/热搜/收藏 99、预约 98，必看 62（上游到底）。界面实测 99 条展示、卡片真实数据、官方分类菜单、女频筛选、历史背景筛选和详情真实数据均通过。
+- 预约榜无剧集详情匿名校验：漫剧预约前 3 条与真人预约前 3 条均成功打开，series.id 匹配、pisodes=[]，标题/评分/收藏/标签/主演/出品方等真实字段存在，缺失字段隐藏；可播放系列剧详情 127 集与评分/主创/热度/收藏等字段正常，无渲染异常。
+- Electron 回归：qa-rank-tabs 10/10、qa-series-pagination 16/16、滚动自动续页、播放返回保留片单/筛选/滚动与内容偏好全流程通过；封面回归发现 28/28、片库 54/54、排行前后各 99/99 全部加载；自动切集、慢线路、重试、控制栏交互回归全部通过。
+- 长播音画同步：检查 6 个真实缓存片源，视频 	fdt 与 m3u8 累计时长一致，音频仅有 AAC 帧取整抖动、无累积漂移；1200 秒 H.264 3 倍速真实解码（600 对音视频脉冲，400 秒墙钟）、600 秒 HEVC 3 倍速与 15 集连续自动切集均未发现持续增长偏移。播放器新增真实帧时间/播放时钟守卫：持续偏差先约 +0.03 秒轻量校正，仍持续偏差时重建当前片源并保留进度；qa-av-sync 6/6 通过，包含正常播放不误触、轻量校正不换会话、持续漂移重建并显示「正在恢复音画同步」、恢复后不再反复重建及诊断事件记录。
+- 最终安装器 
+elease/hongguo-1.5.29-setup.exe 为 **267,905,048 字节**，SHA-256 **75b0eb8768b50a6dec4932a1f14fedc548d79d53c5343236c98ead07357fba0f**；	ools/publish.py verify_installer 通过，运行时归档沿用 1.5.28 清单（172,564,502 字节，SHA-256 1f985684098dd688fd48bfb4438ee970a478a93f9e0381d735268afd306e91c5）。安装包含 
+esources/LICENSES/GPL-3.0-only.txt，不含已移除的许可声明文件；本机 signExecutable=false，通过 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 本轮未执行真实短信/MFA、评论/弹幕/进度/收藏写入、正式用户档案覆盖安装，也不把合成/匿名验证当作实体设备验收。
+
 # 1.5.28 当前播放接口、便携 V5 签名与设备身份迁移验收
 
 2026-12-16（Asia/Shanghai），版本目标 `1.5.28`。运行时由 `tools/build-domestic-signer.py` 与 `tools/package-runtime.py` 重新生成，`runtime-manifest.json` 更新为 `1.5.28`，不手填或假定摘要。
@@ -18,7 +34,7 @@
 
 ## 许可、打包与边界
 
-- V5 Java 源文件已补充 GPL-3.0-only SPDX 头；PC 安装包 `resources/THIRD_PARTY_NOTICES.md` 与 `resources/LICENSES/GPL-3.0-only.txt` 与仓库根文件逐字节一致，`tools/publish.py` 会在发布预检中校验。
+- V5 Java 源文件已保留 GPL-3.0-only SPDX 头；PC 安装包 `resources/LICENSES/GPL-3.0-only.txt` 与仓库根文件逐字节一致，`tools/publish.py` 会在发布预检中校验。
 - 最终安装器 `release/hongguo-1.5.28-setup.exe` 为 **267,886,219 字节**，SHA-256 **`7071ade38fab3c88ad8951dad2836b38835f0e469f9e97e2516055104e523990`**；运行时归档 **172,564,502 字节**，SHA-256 **`1f985684098dd688fd48bfb4438ee970a478a93f9e0381d735268afd306e91c5`**。`tools/publish.py verify_installer/verify_runtime_archive` 预检通过，3016 项运行时清单校验通过。本机配置 `signExecutable=false`，PC 安装包为未签名，发布验收使用 SHA-256 与内容核对，不写“Authenticode 已签名”。
 - 本机实测未执行真实短信/MFA、评论/弹幕/进度/收藏写入、实际媒体字节解密/remux 与正式用户 profile 启动迁移；这些边界不以匿名与只读测试替代。Windows 覆盖安装和正式 Update 链路由发布后安装验收另行记录。
 

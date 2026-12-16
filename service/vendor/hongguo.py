@@ -864,6 +864,10 @@ def main_creators(series_id):
                 role_name = str(base.get('role_name') or user.get('role_name') or '').strip()
                 sub_title = str(base.get('sub_title') or user.get('sub_title') or '').strip()
                 role = role_name or (sub_title if sub_title.startswith('饰') else '')
+                if group_type == '出品方' and not producer:
+                    producer = name
+                if len(cast) >= 20:
+                    continue
                 entry = {'name': name}
                 if group_type:
                     entry['kind'] = group_type
@@ -876,12 +880,6 @@ def main_creators(series_id):
                     continue
                 seen.add(key)
                 cast.append(entry)
-                if group_type == '出品方' and not producer:
-                    producer = name
-                if len(cast) >= 20:
-                    break
-            if len(cast) >= 20:
-                break
         out = {}
         if cast:
             out['cast'] = cast
