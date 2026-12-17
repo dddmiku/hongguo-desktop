@@ -1,5 +1,11 @@
 export const AUTO_LOAD_DISTANCE = 480;
 
+/**
+ * 排行榜是有限榜单（实测全部 21 个官方榜单在 50–101 部内结束）。
+ * 连续后台补批直到 hasMore=false；500 只是防止异常上游游标的保护上限。
+ */
+export const RANK_PREFETCH_LIMIT = 500;
+
 export interface AutoLoadGuard {
   hasMore: boolean;
   loading: boolean;
@@ -20,9 +26,23 @@ export function isNearCatalogEnd(sentinelTop: number, viewportBottom: number, di
   return Number.isFinite(sentinelTop) && Number.isFinite(viewportBottom) && sentinelTop <= viewportBottom + distance;
 }
 
+/** 排行榜进入页面或切榜后持续补批到全部榜单，不等待用户滚动。 */
+export function shouldPrefetchNextBatch(page: string, state: {
+  hasMore: boolean;
+  loading: boolean;
+  moreLoading: boolean;
+  moreError: boolean;
+  cursor: string;
+  count: number;
+  limit?: number;
+}) {
+  return page === 'rank' && state.hasMore && !state.loading && !state.moreLoading
+    && !state.moreError && !!state.cursor && state.count < (state.limit ?? RANK_PREFETCH_LIMIT);
+}
+
 /**
- * 首屏只有内容短到无法滚动时主动补页；其余情况必须等滚动事件，
- * 避免进入页面或刷新后就擅自连续翻页。
+ * 搜索/推荐/片库仍只在接近容器底部时续页，避免进入页面就连续翻页；
+ * 排行榜由 shouldPrefetchNextBatch 连续补批到全部加载完毕。
  */
 export function shouldAutoLoadNow(initial: boolean, state: {
   sentinelTop: number;

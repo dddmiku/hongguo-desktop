@@ -1,5 +1,13 @@
-// Deterministic production-renderer QA for scroll-driven catalog continuation.
-// Uses a fixture Electron main (mock IPC + blocked network) and an owned QA profile only.
+/**
+ * 红果桌面目录自动续页受控回归（PC 1.5.34）
+ * 参考 1.5.29 版自动续页验收脚本与 1.5.34 排行榜连续补批改动（2026-12-17）。
+ * 流程：
+ * 1) 以夹具 Electron main（mock IPC + 禁网）加载生产 dist 渲染层与隔离 QA 档案；
+ * 2) 核对推荐、搜索、探索片库仍只在触底时续页；
+ * 3) 核对排行榜进入页面后无需滚动，自动按 27 部批次连续补到官方末页；
+ * 4) 核对切榜隔离、刷新、窗口放大补齐与无渲染异常。
+ * 依赖：dist/index.html、esbuild/Electron、_work/catalog-autoload 输出目录。
+ */
 import { quietElectron as electron } from './quiet-electron.mjs';
 import { expect } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -478,35 +486,26 @@ try {
   // own cursor, without stale rows or responses from the previous board.
   await page.locator('.top-nav').getByRole('button', { name: '排行榜', exact: true }).click();
   await page.waitForSelector('.catalog-rank');
-  await waitCardCount('.catalog-rank', 10);
-  await wait(250);
+  await waitCardCount('.catalog-rank', 23, 12000);
   auditNow = await audit();
   const seriesRank = (board, cursor) => row => row.path === '/catalog/rank' && row.genre === 'series' && row.board === board && row.cursor === cursor;
   check('系列榜默认推荐榜首批独立加载', requestsMatching(auditNow, seriesRank('recommend', '')).length === 1 &&
-    sameIds(await ids(), expectedIds(15000000, 10)) &&
-    requestsMatching(auditNow, seriesRank('recommend', 'rank-rec-1')).length === 0);
-  await scrollToBottom();
-  await waitCardCount('.catalog-rank', 20);
-  check('榜单滚动自动续页且名次连续到二十', sameIds(await ids(), expectedIds(15000000, 20)) &&
+    sameIds(await ids(), expectedIds(15000000, 23)) &&
+    requestsMatching(auditNow, seriesRank('recommend', 'rank-rec-1')).length === 1);
+  check('榜单无需滚动自动续页到末页且名次连续', sameIds(await ids(), expectedIds(15000000, 23)) &&
     await page.locator('.catalog-rank .rank-number').allTextContents().then(ranks =>
-      ranks.length === 20 && ranks.every((rank, index) => rank === String(index + 1).padStart(2, '0'))));
+      ranks.length === 23 && ranks.every((rank, index) => rank === String(index + 1).padStart(2, '0'))));
   await noLegacyButton('系列榜');
 
   await page.locator('.content-scroll:not([hidden])').evaluate(node => { node.scrollTop = 0; });
   await page.getByRole('group', { name: '排行榜类型' }).getByRole('button', { name: '新季榜', exact: true }).click();
-  await page.waitForFunction(() => {
-    const cards = [...document.querySelectorAll('.catalog-rank .series-card')];
-    return cards.length === 10 && cards.every(card => card.dataset.seriesId.startsWith('160000'));
-  });
-  await wait(250);
+  await waitCardCount('.catalog-rank', 20, 12000);
   auditNow = await audit();
-  check('切换榜单后重置自动续页状态且不混入旧榜作品',
+  check('切换榜单后自动补批且不混入旧榜作品',
     requestsMatching(auditNow, seriesRank('new', '')).length === 1 &&
-    requestsMatching(auditNow, seriesRank('new', 'rank-new-1')).length === 0 &&
-    sameIds(await ids(), expectedIds(16000000, 10)),
+    requestsMatching(auditNow, seriesRank('new', 'rank-new-1')).length === 1 &&
+    sameIds(await ids(), expectedIds(16000000, 20)),
     { newInitial: requestsMatching(auditNow, seriesRank('new', '')).length });
-  await scrollToBottom();
-  await waitCardCount('.catalog-rank', 20);
   check('切换后的新榜使用独立游标自动续页', sameIds(await ids(), expectedIds(16000000, 20)) &&
     requestsMatching(await audit(), seriesRank('new', 'rank-new-1')).length === 1);
   await noLegacyButton('新季榜');

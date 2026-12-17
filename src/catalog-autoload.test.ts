@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AUTO_LOAD_DISTANCE, canAutoLoadMore, isNearCatalogEnd, shouldAutoLoadNow } from './catalog-autoload';
+import { AUTO_LOAD_DISTANCE, RANK_PREFETCH_LIMIT, canAutoLoadMore, isNearCatalogEnd, shouldAutoLoadNow, shouldPrefetchNextBatch } from './catalog-autoload';
 
 const ready = {
   hasMore: true, loading: false, moreLoading: false, moreError: false,
@@ -43,5 +43,29 @@ describe('目录滚动自动续页', () => {
     expect(shouldAutoLoadNow(false, {
       sentinelTop: 1300, viewportBottom: 900, scrollTop: 300, scrollHeight: 1800, clientHeight: 900,
     })).toBe(true);
+  });
+});
+
+describe('排行榜后台连续补批', () => {
+  const state = {
+    hasMore: true, loading: false, moreLoading: false, moreError: false,
+    cursor: 'next-page', count: 10,
+  };
+
+  it('排行榜首批完成后无需滚动就允许继续补批', () => {
+    expect(shouldPrefetchNextBatch('rank', state)).toBe(true);
+    expect(shouldPrefetchNextBatch('rank', { ...state, loading: true })).toBe(false);
+    expect(shouldPrefetchNextBatch('rank', { ...state, moreLoading: true })).toBe(false);
+    expect(shouldPrefetchNextBatch('rank', { ...state, moreError: true })).toBe(false);
+    expect(shouldPrefetchNextBatch('rank', { ...state, hasMore: false })).toBe(false);
+    expect(shouldPrefetchNextBatch('rank', { ...state, cursor: '' })).toBe(false);
+  });
+
+  it('达到全部加载完成或保护上限后停止，不自动补其它目录页', () => {
+    expect(shouldPrefetchNextBatch('rank', { ...state, count: 99, hasMore: false })).toBe(false);
+    expect(shouldPrefetchNextBatch('rank', { ...state, count: RANK_PREFETCH_LIMIT })).toBe(false);
+    for (const page of ['browse', 'search', 'recommend', 'discover']) {
+      expect(shouldPrefetchNextBatch(page, state)).toBe(false);
+    }
   });
 });

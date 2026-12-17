@@ -2,7 +2,7 @@ import { ArrowRight, Bookmark, CalendarHeart, Check, ChevronDown, Film, Flame, G
 import { useEffect, useRef, useState } from 'react';
 import type { ContentGender, Genre, HistoryItem, Series } from '../../shared/contracts';
 import { Empty, Failure, Poster, message } from './ui';
-import { canAutoLoadMore, shouldAutoLoadNow } from '../catalog-autoload';
+import { canAutoLoadMore, shouldAutoLoadNow, shouldPrefetchNextBatch } from '../catalog-autoload';
 import { isConfirmedEmptySearch, readCatalog, writeCatalog } from '../catalog-cache';
 import { isExpiredCursor, mergeContinuation, resumableCursor, uniqueCatalogItems } from '../catalog-pagination';
 import type { CatalogFilterGroup, CatalogFilters, CatalogResult } from '../catalog-cache';
@@ -192,6 +192,18 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     finally { if (id === generation.current) { moreInFlight.current = false; setMoreLoading(false); } }
   };
   loadMoreRef.current = () => { void loadMore(); };
+  useEffect(() => {
+    if (!shouldPrefetchNextBatch(page, { hasMore, loading, moreLoading, moreError, cursor, count: items.length })) return;
+    if (scope.current !== cacheKey || liveScope.current !== cacheKey) return;
+    if (attemptedCursor.current === cursor) return;
+    const timer = setTimeout(() => {
+      if (scope.current !== cacheKey || liveScope.current !== cacheKey) return;
+      if (attemptedCursor.current === cursor) return;
+      attemptedCursor.current = cursor;
+      loadMoreRef.current();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [page, hasMore, loading, moreLoading, moreError, cursor, items.length, cacheKey, liveRevision]);
   useEffect(() => {
     if (page === 'discover' || !hasMore || loading || moreLoading || moreError || !cursor) return;
     const sentinel = loadMoreSentinel.current;

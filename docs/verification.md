@@ -1,3 +1,14 @@
+# 1.5.34 排行榜自动连续补批验收
+
+2026-12-17（Asia/Shanghai），Windows 10 x64。
+
+- `npm run verify`：类型检查通过，49 个测试文件、544/544 测试通过；`python -X utf8 -B tools/run-service-tests.py` 645 项通过（skipped=7）；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"` 85/85 通过。
+- 受控排行榜分页回归：`node tools/qa-series-pagination.mjs` 9/9 通过，覆盖首屏 10 部后无需滚动自动请求下一页、失败保留首屏并手动重试、重试后自动补齐到末页、按 ID 去重与名次连续、切榜隔离、刷新后重新自动补批、迟到响应不串榜以及隐藏静音窗口。
+- 受控目录自动续页回归：`node tools/qa-catalog-autoload.mjs` 全部通过，确认排行榜无需滚动自动补批到末页，推荐、搜索与探索片库仍只在接近容器底部时续页，既有失败重试、无进展保护、播放返回保留列表与窗口放大补齐均保持通过。
+- 真实匿名 QA 实测：进入漫剧推荐榜后不滚动，首屏 10 部约 5.0 秒出现，随后自动连续补批到 99 部，全程约 18.6 秒；切换到漫剧热播榜后不滚动自动补到 99 部，约 11.6 秒；重启后首屏缓存约 0.11 秒恢复，并按已确认游标继续自动补齐。
+- 最终安装器 `release/hongguo-1.5.34-setup.exe` 为 **267,939,618 字节**，SHA-256 **`32061e2db243a887f7ed8517355459d64b10a81178945fa6c07f1600c9dfb36c`**；`tools/publish.py verify_installer` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 本轮未执行正式用户档案覆盖安装；缓存与榜单验证均使用公开匿名 QA 档案，不包含账号、Cookie、Token 或设备身份。
+
 # 1.5.33 片单与封面磁盘缓存验收
 
 2026-12-17（Asia/Shanghai），Windows 10 x64。
