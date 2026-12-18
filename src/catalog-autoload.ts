@@ -32,11 +32,14 @@ export function shouldPrefetchNextBatch(page: string, state: {
   loading: boolean;
   moreLoading: boolean;
   moreError: boolean;
+  updating?: boolean;
   cursor: string;
   count: number;
   limit?: number;
 }) {
-  return page === 'rank' && state.hasMore && !state.loading && !state.moreLoading
+  // 首屏仍在后台刷新时不能按旧游标自动补批，否则会把上一轮会话的
+  // 续页拼进刷新后的新榜单里。等刷新完成后再从确认过的游标继续。
+  return page === 'rank' && !state.updating && state.hasMore && !state.loading && !state.moreLoading
     && !state.moreError && !!state.cursor && state.count < (state.limit ?? RANK_PREFETCH_LIMIT);
 }
 

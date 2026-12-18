@@ -124,6 +124,26 @@ class CatalogStoreTests(unittest.TestCase):
         third = self.state_store()
         self.assertIsNone(third.get(key))
 
+    def test_detail_response_cache_skips_empty_shell_and_survives_restart(self):
+        key = response_key("detail", "12345678")
+        cacheable = lambda value: value.get("series") is not None
+        cache = self.response_cache()
+        empty = cache.get(key, lambda: {"series": None, "episodes": []}, cacheable=cacheable)
+        self.assertFalse(empty["cached"])
+        self.assertIsNone(empty["series"])
+        self.assertEqual(list(cache.root.glob("*.json")), [])
+        loaded = cache.get(key, lambda: {"series": {"id": "12345678", "title": "剧"},
+                                         "episodes": [{"index": 1, "vid": "23456789"}]},
+                           cacheable=cacheable)
+        self.assertFalse(loaded["cached"])
+        restarted = self.response_cache()
+        calls = []
+        again = restarted.get(key, lambda: calls.append(1) or {"series": None, "episodes": []},
+                              cacheable=cacheable)
+        self.assertTrue(again["cached"])
+        self.assertEqual(calls, [])
+        self.assertEqual(again["episodes"][0]["vid"], "23456789")
+
 
 if __name__ == "__main__":
     unittest.main()

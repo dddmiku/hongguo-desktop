@@ -50,6 +50,20 @@ class FeatureRoutesTests(unittest.TestCase):
         self.provider.next_season.assert_called_once_with('12345678',refresh=True)
         self.provider.season_overview.assert_called_once_with('12345678',refresh=True)
 
+    def test_detail_route_returns_fast_core_and_enrichment_is_separate(self):
+        self.provider.detail_fast=Mock(return_value={'series':{'id':'12345678','title':'剧'},'episodes':[]})
+        self.provider.detail_enrichment=Mock(return_value={'score':'8.5','scoreCount':12})
+        client=TestClient(create_app(self.provider,'a'*64))
+        self.assertEqual(client.get('/catalog/series/12345678').status_code,401)
+        core=client.get('/catalog/series/12345678',headers=self.headers)
+        self.assertEqual(core.status_code,200)
+        self.assertEqual(core.json(),{'series':{'id':'12345678','title':'剧'},'episodes':[]})
+        extra=client.get('/catalog/series/12345678/enrichment',headers=self.headers)
+        self.assertEqual(extra.status_code,200)
+        self.assertEqual(extra.json(),{'score':'8.5','scoreCount':12})
+        self.provider.detail_fast.assert_called_once_with('12345678')
+        self.provider.detail_enrichment.assert_called_once_with('12345678')
+
     def test_qr_routes_require_bearer_and_errors_use_fixed_public_messages(self):
         identifier='b'*32
         self.provider.qr_login.create=Mock(return_value={'id':identifier,'status':'waiting'})

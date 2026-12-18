@@ -15,7 +15,7 @@ import CatalogCategories from './CatalogCategories';
 import './Catalog.css';
 
 export type { CatalogPage } from '../catalog-filters';
-interface Props { page: CatalogPage; query: string; genre: Genre; contentGender: ContentGender; accountKey: string; favorites: Series[]; history: HistoryItem[]; onOpen: (series: Series, play?: boolean, progress?: HistoryItem) => void; onFavorite: (series: Series) => void; onGenre: (genre: Genre) => void; onReady?: () => void; onNavigate?: (page: DiscoveryDestination, genre?: Genre) => void; }
+interface Props { page: CatalogPage; query: string; genre: Genre; contentGender: ContentGender; accountKey: string; favorites: Series[]; history: HistoryItem[]; onOpen: (series: Series, play?: boolean, progress?: HistoryItem) => void; onFavorite: (series: Series) => void; onPrefetch?: (series: Series) => void; paused?: boolean; onGenre: (genre: Genre) => void; onReady?: () => void; onNavigate?: (page: DiscoveryDestination, genre?: Genre) => void; }
 const genres: { id: Genre; title: string }[] = [{ id: 'short_play', title: '真人短剧' }, { id: 'comic_series', title: '漫剧' }, { id: 'ai_series', title: 'AI 剧' }];
 const titles = { discover: '发现好剧', recommend: '为你推荐', rank: '热播排行榜', browse: '探索片库', search: '搜索结果' };
 const subtitles = { discover: '热门剧集与新故事，找到下一部想看的剧。', recommend: '来自红果推荐流，刷新看看更多故事。', rank: '按热度或更新时间，看看大家正在追什么。', browse: '按题材和排序筛选，轻松找到想看的作品。', search: '搜索剧名、演员或关键词。' };
@@ -29,7 +29,12 @@ function rankFilterGroups(filters?: CatalogFilters): CatalogFilterGroup[] {
   })).filter(row => row.items.length > 0).slice(0, 24);
 }
 
-export function SeriesCard({ series, index, favorite, onOpen, onFavorite }: { series: Series; index?: number; favorite: boolean; onOpen: () => void; onFavorite: () => void }) {
+export function SeriesCard({ series, index, favorite, onOpen, onFavorite, onPrefetch }: { series: Series; index?: number; favorite: boolean; onOpen: () => void; onFavorite: () => void; onPrefetch?: () => void }) {
+  const hoverTimer = useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+  useEffect(() => () => clearTimeout(hoverTimer.current), []);
+  // 鼠标在卡片上停留片刻先预取详情，真正点击时直接命中本地缓存。
+  const startPrefetch = () => { clearTimeout(hoverTimer.current); if (onPrefetch) hoverTimer.current = setTimeout(onPrefetch, 220); };
+  const cancelPrefetch = () => clearTimeout(hoverTimer.current);
   const statText = (value: unknown) => typeof value === 'string' ? value.trim().slice(0, 80) : '';
   const stats = [
     { kind: 'recommend', text: statText(series.recommendText), icon: <Flame size={11} /> },
@@ -39,10 +44,10 @@ export function SeriesCard({ series, index, favorite, onOpen, onFavorite }: { se
     { kind: 'expect', text: statText(series.expectText), icon: <Flame size={11} /> },
     { kind: 'reserve', text: statText(series.reserveText), icon: <CalendarHeart size={11} /> },
   ].filter(item => !!item.text);
-  return <article className="series-card" data-series-id={series.id}><button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} />{index !== undefined && <span className={`rank-number rank-${index + 1}`}>{String(index + 1).padStart(2, '0')}</span>}<span className="poster-label">{series.totalEpisodes ? `${series.totalEpisodes} 集` : '连载中'}</span><span className="poster-play"><Play size={27} fill="currentColor" /></span></button><div className="series-info"><button className="series-title" onClick={onOpen}>{series.title}</button><button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={16} /> : <Bookmark size={16} />}</button><p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '红果短剧'}</p>{stats.length > 0 && <div className="series-stats" aria-label="作品数据">{stats.map(item => <span className={`series-stat ${item.kind}`} key={item.kind}>{item.icon}{item.text}</span>)}</div>}</div></article>;
+  return <article className="series-card" data-series-id={series.id} onMouseEnter={startPrefetch} onMouseLeave={cancelPrefetch}><button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} />{index !== undefined && <span className={`rank-number rank-${index + 1}`}>{String(index + 1).padStart(2, '0')}</span>}<span className="poster-label">{series.totalEpisodes ? `${series.totalEpisodes} 集` : '连载中'}</span><span className="poster-play"><Play size={27} fill="currentColor" /></span></button><div className="series-info"><button className="series-title" onClick={onOpen}>{series.title}</button><button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={16} /> : <Bookmark size={16} />}</button><p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '红果短剧'}</p>{stats.length > 0 && <div className="series-stats" aria-label="作品数据">{stats.map(item => <span className={`series-stat ${item.kind}`} key={item.kind}>{item.icon}{item.text}</span>)}</div>}</div></article>;
 }
 
-export default function Catalog({ page, query, genre, contentGender, accountKey, favorites, history, onOpen, onFavorite, onGenre, onReady, onNavigate }: Props) {
+export default function Catalog({ page, query, genre, contentGender, accountKey, favorites, history, onOpen, onFavorite, onPrefetch, paused, onGenre, onReady, onNavigate }: Props) {
   // 只有用户主动点过排行榜页签，才记忆其选择；否则排行榜固定默认第一个页签。
   const [rankPicked, setRankPicked] = useState<RankGenre>(rankDefaultGenre);
   const rankGenre = page === 'rank' ? rankPicked : genre;
@@ -158,7 +163,7 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     ? `${path}&limit=${RANK_FIRST_BATCH}&refresh=true`
     : `${path}${path.includes('?') ? '&' : '?'}refresh=true`;
   const loadMore = async (retry = false) => {
-    if (moreInFlight.current || moreLoading || loading || !hasMore || !cursor || (!retry && moreError)) return;
+    if (moreInFlight.current || moreLoading || loading || updating || !hasMore || !cursor || (!retry && moreError)) return;
     moreInFlight.current = true;
     const id = generation.current; setMoreLoading(true);
     const commit = (pageData: CatalogResult, recovered = false) => {
@@ -193,7 +198,7 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
   };
   loadMoreRef.current = () => { void loadMore(); };
   useEffect(() => {
-    if (!shouldPrefetchNextBatch(page, { hasMore, loading, moreLoading, moreError, cursor, count: items.length })) return;
+    if (paused || !shouldPrefetchNextBatch(page, { hasMore, loading, moreLoading, moreError, updating, cursor, count: items.length })) return;
     if (scope.current !== cacheKey || liveScope.current !== cacheKey) return;
     if (attemptedCursor.current === cursor) return;
     const timer = setTimeout(() => {
@@ -203,9 +208,9 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
       loadMoreRef.current();
     }, 0);
     return () => clearTimeout(timer);
-  }, [page, hasMore, loading, moreLoading, moreError, cursor, items.length, cacheKey, liveRevision]);
+  }, [page, hasMore, loading, moreLoading, moreError, updating, cursor, items.length, cacheKey, liveRevision, paused]);
   useEffect(() => {
-    if (page === 'discover' || !hasMore || loading || moreLoading || moreError || !cursor) return;
+    if (paused || page === 'discover' || updating || !hasMore || loading || moreLoading || moreError || !cursor) return;
     const sentinel = loadMoreSentinel.current;
     const scroller = sentinel?.closest('.content-scroll') as HTMLElement | null;
     if (!sentinel || !scroller) return;
@@ -241,7 +246,7 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
       scroller.removeEventListener('scroll', schedule);
       resize?.disconnect();
     };
-  }, [page, hasMore, loading, moreLoading, moreError, cursor, cacheKey, items.length, liveRevision]);
+  }, [page, hasMore, loading, moreLoading, moreError, updating, cursor, cacheKey, items.length, liveRevision, paused]);
   // A cached page must already have its full height when the parent's layout effect restores scrolling.
   const visibleItems = scope.current === cacheKey ? items : initial?.items || [];
   const ids = new Set(favorites.map(s => s.id)), hero = visibleItems[0];
@@ -318,7 +323,7 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
       </>}
 
       <div className="section-heading"><h2>{page === 'rank' ? <><TrendingUp size={21} />{`${rankTitles[activeGenre]} · ${activeBoardTitle}`}</> : page === 'search' ? <><Search size={21} />相关作品</> : <><Grid2X2 size={20} />{filtered ? activeFilters.map(option => option.name).join(' · ') || '分类作品' : page === 'browse' ? '全部作品' : '值得追的故事'}</>}</h2><span>{visibleItems.length} 部作品{hasMore ? ' · 可继续浏览' : ''}</span></div>
-      <div className="series-grid">{visibleItems.map((s, i) => <SeriesCard key={s.id} series={s} index={page === 'rank' ? i : undefined} favorite={ids.has(s.id)} onOpen={() => onOpen(s)} onFavorite={() => onFavorite(s)} />)}</div>
+<div className="series-grid">{visibleItems.map((s, i) => <SeriesCard key={s.id} series={s} index={page === 'rank' ? i : undefined} favorite={ids.has(s.id)} onOpen={() => onOpen(s)} onFavorite={() => onFavorite(s)} onPrefetch={onPrefetch ? () => onPrefetch(s) : undefined} />)}</div>
       </>}
       {moreRecovered && !error && <p className="catalog-recovered" role="status">{page === 'search' ? '搜索结果已更新' : page === 'browse' ? '片单已更新' : '榜单已更新'}，已自动继续加载</p>}
       {error && <div className="catalog-warning" role="status"><span>{visibleItems.length ? '已保留片单。' : ''}{error}</span><button className="btn subtle" onClick={() => moreError ? void loadMore(true) : refresh()} disabled={loading || moreLoading}>重试<RefreshCw size={14} /></button></div>}{hasMore && page !== 'discover' && <div className={`load-more ${moreLoading ? 'loading' : ''}`} ref={loadMoreSentinel} data-auto-load="true" aria-live="polite">{moreLoading ? <span role="status"><LoaderCircle className="spin" size={17} />正在加载更多…</span> : <span>{moreError ? '加载失败，可点击上方重试' : '继续下滑加载更多'}</span>}</div>}

@@ -152,7 +152,11 @@ def create_app(provider, token, media_manager=None, signer_ok=lambda: True, cove
 
     @app.get("/catalog/series/{series_id}")
     def detail(series_id: str):
-        return provider.detail(series_id)
+        return provider.detail_fast(series_id)
+
+    @app.get("/catalog/series/{series_id}/enrichment")
+    def detail_enrichment(series_id: str):
+        return provider.detail_enrichment(series_id)
 
     @app.get("/catalog/series/{series_id}/next-season")
     def next_season(series_id: str, refresh: bool = Query(False)):

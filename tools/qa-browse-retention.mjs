@@ -37,12 +37,13 @@ function fixtureMain(data) {
     if (url.pathname === '/account/session') return { loggedIn: false, uid: '', nickname: '', avatar: '', mobile: '' };
     if (url.pathname === '/catalog/filters') return { filters: { groups } };
     if (url.pathname === '/catalog/search/suggestions') return { items: [], queries: [] };
-    const detail = url.pathname.match(/^\/catalog\/series\/(\d+)(?:\/(seasons|next-season|comments))?$/);
+    const detail = url.pathname.match(/^\/catalog\/series\/(\d+)(?:\/(seasons|next-season|comments|enrichment))?$/);
     if (detail) {
       const series = rows.find(row => row.id === detail[1]);
       if (detail[2] === 'seasons') return { seriesId: series.id, status: 'single', source: null, currentSeason: null, seasons: [], complete: true };
       if (detail[2] === 'next-season') return { seriesId: series.id, status: 'none', next: null, season: null, nextSeason: null, firstEpisode: null, source: null };
       if (detail[2] === 'comments') return { items: [], total: 0, cursor: '', hasMore: false };
+      if (detail[2] === 'enrichment') return { score: '8.6', scoreCount: 12 };
       return { series, episodes: [{ index: 1, vid: 'fixture-video', title: '第 1 集', duration: 100 }] };
     }
     if (['/catalog/home', '/catalog/browse', '/catalog/rank', '/catalog/search'].includes(url.pathname)) {

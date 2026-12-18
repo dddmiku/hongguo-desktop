@@ -538,7 +538,7 @@ class MediaManager:
         except Exception:
             pass
         # 部分容器没有duration；SDK剧集元数据是独立的可信来源。
-        detail = getattr(self.provider, "detail", None)
+        detail = getattr(self.provider, "detail_core", None) or getattr(self.provider, "detail", None)
         if callable(detail):
             try:
                 episode = next(item for item in detail(job.series_id)["episodes"] if item["index"] == job.episode)

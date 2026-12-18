@@ -139,7 +139,7 @@ function fixtureMain(config) {
     failIfNeeded(cursor);
     await holdIfNeeded(cursor);
 
-    const detail = pathname.match(/^\/catalog\/series\/(\d+)(?:\/(seasons|next-season|comments))?$/);
+    const detail = pathname.match(/^\/catalog\/series\/(\d+)(?:\/(seasons|next-season|comments|enrichment))?$/);
     if (detail) {
       const id = detail[1];
       const series = byId.get(id) || {
@@ -152,6 +152,7 @@ function fixtureMain(config) {
         return { seriesId: id, status: 'none', next: null, season: null, nextSeason: null, firstEpisode: null, source: null };
       }
       if (detail[2] === 'comments') return { items: [], total: 0, cursor: '', hasMore: false };
+      if (detail[2] === 'enrichment') return { score: '8.6', scoreCount: 12 };
       return { series, episodes: [{ index: 1, vid: 'fixture-video', title: '第 1 集', duration: 100 }] };
     }
 

@@ -20,7 +20,7 @@ import threading
 import time
 
 
-_RESPONSE_KEY = re.compile(r"(?:rank|browse|filters):[0-9a-f]{64}")
+_RESPONSE_KEY = re.compile(r"(?:rank|browse|filters|detail):[0-9a-f]{64}")
 _FILE = re.compile(r"[0-9a-f]{64}\.json")
 _PART = re.compile(r"\.[0-9a-f]{64}\.[0-9a-f]{16}\.part")
 
@@ -30,7 +30,7 @@ def _digest(serialized: str) -> str:
 
 
 def response_key(kind: str, *parts) -> str:
-    if kind not in ("rank", "browse", "filters"):
+    if kind not in ("rank", "browse", "filters", "detail"):
         raise ValueError("Invalid catalog cache family")
     serialized = json.dumps(parts, ensure_ascii=False, separators=(",", ":"), default=str)
     return kind + ":" + _digest(serialized)
@@ -49,6 +49,9 @@ def _valid_value(key: str, value) -> bool:
         return isinstance(value.get("items"), list)
     if kind == "filters":
         return isinstance(value.get("rows"), list)
+    if kind == "detail":
+        return ((value.get("series") is None or isinstance(value.get("series"), dict))
+                and isinstance(value.get("episodes"), list))
     return False
 
 
@@ -215,11 +218,13 @@ class CatalogResponseCache:
             out["warning"] = warning
         return out
 
-    def _refresh(self, key: str, loader, fresh_age: float):
+    def _refresh(self, key: str, loader, fresh_age: float, cacheable=None):
         try:
             value = loader()
             if not _valid_value(key, value):
                 raise ValueError("empty catalog response")
+            if cacheable is not None and not cacheable(value):
+                return
             now = self.clock()
             with self._condition:
                 if self._closed:
@@ -236,7 +241,8 @@ class CatalogResponseCache:
                 self._running.discard(key)
                 self._condition.notify_all()
 
-    def get(self, key: str, loader, *, refresh=False, fresh_age: float | None = None) -> dict:
+    def get(self, key: str, loader, *, refresh=False, fresh_age: float | None = None,
+            cacheable=None) -> dict:
         if not isinstance(key, str) or not _RESPONSE_KEY.fullmatch(key):
             raise ValueError("Invalid catalog cache key")
         fresh = self.fresh_age if fresh_age is None else max(0.0, float(fresh_age))
@@ -264,7 +270,7 @@ class CatalogResponseCache:
                                       updating=background or key in self._running)
                     if view is not None:
                         if background:
-                            threading.Thread(target=self._refresh, args=(key, loader, fresh),
+                            threading.Thread(target=self._refresh, args=(key, loader, fresh, cacheable),
                                              name="catalog-response-refresh", daemon=True).start()
                         return view
                     entry = None
@@ -287,6 +293,11 @@ class CatalogResponseCache:
             value = loader()
             if not _valid_value(key, value):
                 raise ValueError("empty catalog response")
+            if cacheable is not None and not cacheable(value):
+                out = copy.deepcopy(value)
+                out.update({"cached": False, "stale": False, "updating": False,
+                            "updatedAt": self.clock()})
+                return out
             now = self.clock()
             with self._condition:
                 stored = self._write_locked(key, value, now)

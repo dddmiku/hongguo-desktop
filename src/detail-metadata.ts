@@ -29,6 +29,12 @@ export function mergeSeriesDetail(listed: Series, detail: SeriesDetail): SeriesD
   return { ...detail, series: mergeDetailSeries(listed, detail.series) };
 }
 
+/** Applies async public enrichment (score/counts/cast/producer) without dropping loaded fields. */
+export function applyDetailEnrichment(current: Series, enrichment: Partial<Series>): Series {
+  if (enrichment.id && String(enrichment.id) !== String(current.id)) return current;
+  return mergeDetailSeries(current, { ...current, ...enrichment, id: current.id });
+}
+
 export function compactCount(value: unknown): string {
   const numeric = typeof value === 'number' ? value
     : typeof value === 'string' && value.trim() ? Number(value) : NaN;

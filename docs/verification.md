@@ -1,3 +1,14 @@
+# 1.5.35 剧集详情提速、榜单刷新修复与回到顶部验收
+
+2026-12-18（Asia/Shanghai），Windows 10 x64。
+
+- `npm run verify`：类型检查通过，50 个测试文件、547/547 测试通过（新增详情异步补全与详情补全合并测试）；`python -X utf8 -B tools/run-service-tests.py` 649 项通过（skipped=7，新增无 enrichment 的轻量详情、详情磁盘缓存跨重启命中、独立 enrichment 路由测试）；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"` 85/85 通过。
+- 受控榜单回归：`node tools/qa-series-pagination.mjs` 9/9 通过；`node tools/qa-rank-session-race.mjs` 7/7 通过；`node tools/qa-rank-stale-refresh.mjs` 6/6 通过（恢复旧缓存、首屏后台刷新、轮询新会话与迟到的旧会话续页均不串页）；`node tools/qa-catalog-autoload.mjs` 全部通过（补齐 enrichment 夹具路由后无意外 API）。
+- 真实匿名 QA 实测（真实上游、匿名 QA 档案、Electron 窗口）：点击榜单卡片后详情头部约 20–92 毫秒渲染（此前整窗停在加载提示约 5–8 秒）；冷详情在剧集列表返回后约 2.8–5.9 秒显示选集，再次打开或重启后命中详情磁盘缓存约 50–66 毫秒；评分/剧评/主创的独立 enrichment 请求约 3.0–4.8 秒返回，不阻塞剧集列表与播放按钮；卡片悬停约 0.22 秒后发起详情预取，实测预取请求在点击前约 1.6 秒已发出。
+- 回到顶部按钮：真实窗口向下滚动后出现，点击后回到顶部并隐藏（`_work/detail-speed-probe/result.json` 中 `backToTop.visibleThenHidden=true`）。
+- 最终安装器 `release/hongguo-1.5.35-setup.exe` 为 **267,943,160 字节**，SHA-256 **`c7e502cc1469b7acb853cd179b894cb8c29c29ddf43b7975a9c8a82b0ee90a30`**；`tools/publish.py verify_installer` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 本轮未执行正式用户档案覆盖安装；缓存与详情验证均使用公开匿名 QA 档案，不含账号、Cookie、Token 或设备身份。
+
 # 1.5.34 排行榜自动连续补批验收
 
 2026-12-17（Asia/Shanghai），Windows 10 x64。

@@ -68,4 +68,9 @@ describe('排行榜后台连续补批', () => {
       expect(shouldPrefetchNextBatch(page, state)).toBe(false);
     }
   });
+
+  it('首屏仍在后台刷新时先不按旧游标自动补批', () => {
+    expect(shouldPrefetchNextBatch('rank', { ...state, updating: true })).toBe(false);
+    expect(shouldPrefetchNextBatch('rank', { ...state, updating: false })).toBe(true);
+  });
 });

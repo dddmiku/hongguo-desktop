@@ -73,6 +73,39 @@ class ProviderTests(unittest.TestCase):
         self.provider.detail("12345678")
         self.sdk.get_episodes.assert_called_once()
 
+    def test_detail_fast_skips_enrichment_and_persists_core_across_restart(self):
+        self.sdk.book_stats = Mock(return_value={"score": "8.6", "scoreCount": 9})
+        self.sdk.main_creators = Mock(return_value={"cast": [{"name": "主演甲"}], "producer": "出品甲"})
+        started = time.monotonic()
+        fast = self.provider.detail_fast("12345678")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(fast["series"]["title"], "测试短剧")
+        self.assertEqual(len(fast["episodes"]), 2)
+        self.assertFalse(fast["series"].get("score"))
+        self.assertNotIn("producer", fast["series"])
+        self.sdk.book_stats.assert_not_called()
+        self.sdk.main_creators.assert_not_called()
+        self.provider.close()
+        restarted = Provider(self.work, self.sdk, self.account)
+        self.addCleanup(restarted.close)
+        again = restarted.detail_core("12345678")
+        self.assertEqual(again["episodes"][0]["vid"], "23456789")
+        self.sdk.get_episodes.assert_called_once()
+        enrichment = restarted.detail_enrichment("12345678")
+        self.assertEqual(enrichment["score"], "8.6")
+        self.assertEqual(enrichment["producer"], "出品甲")
+        self.sdk.book_stats.assert_called_once_with("12345678")
+
+    def test_detail_fast_unknown_empty_shell_still_reports_not_found(self):
+        self.sdk.get_episodes.return_value = (
+            {"series_id": "12345678", "title": "12345678", "episode_cnt": 0}, [])
+        self.sdk.book_stats = Mock(return_value={})
+        self.sdk.main_creators = Mock(return_value={})
+        with self.assertRaises(ProviderError) as caught:
+            self.provider.detail_fast("12345678")
+        self.assertEqual(caught.exception.code, "SERIES_NOT_FOUND")
+
     def test_initial_content_read_waits_for_device_identity_then_retries(self):
         calls = []
         def loader():

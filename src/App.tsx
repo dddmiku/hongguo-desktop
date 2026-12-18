@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Bookmark, Check, ChevronRight, Clock3, Compass, Heart, Layers3, LoaderCircle, Maximize2, Minus, Play, RefreshCw, Settings2, ShieldCheck, Sparkles, Trash2, Trophy, UserRound, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowUp, Bookmark, Check, ChevronRight, Clock3, Compass, Heart, Layers3, LoaderCircle, Maximize2, Minus, Play, RefreshCw, Settings2, ShieldCheck, Sparkles, Trash2, Trophy, UserRound, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Genre, HistoryItem, Library, Series, SeriesDetail, Session, Settings as Preferences } from '../shared/contracts';
 import Catalog from './components/Catalog';
@@ -15,7 +15,7 @@ import PlaybackPlaceholder from './components/PlaybackPlaceholder';
 import SeasonOverview from './components/SeasonOverview';
 import DetailMetadata from './components/DetailMetadata';
 import SearchBox from './components/SearchBox';
-import { mergeSeriesDetail } from './detail-metadata';
+import { applyDetailEnrichment, mergeSeriesDetail } from './detail-metadata';
 import brandIcon from '../assets/brand.png';
 const loadPlayer=()=>import('./components/Player');
 const Player = lazy(loadPlayer);
@@ -30,10 +30,11 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [settings, setSettings] = useState<Preferences>(defaults), [library, setLibrary] = useState<Library>(emptyLibrary);
   const [booting, setBooting] = useState(true), [bootError, setBootError] = useState(''), [syncing, setSyncing] = useState(false), [toast, setToast] = useState('');
-  const [detail, setDetail] = useState<SeriesDetail | null>(null), [detailId, setDetailId] = useState(''), [detailError, setDetailError] = useState(''), [episodeLimit, setEpisodeLimit] = useState(120);
+  const [detail, setDetail] = useState<SeriesDetail | null>(null), [detailId, setDetailId] = useState(''), [detailError, setDetailError] = useState(''), [detailLoading, setDetailLoading] = useState(false), [episodeLimit, setEpisodeLimit] = useState(120);
   const [play, setPlay] = useState<{ key:number;detail: SeriesDetail; episode: number; position?: number } | null>(null), [selectedHistory, setSelectedHistory] = useState<HistoryItem | undefined>();
   const playbackSequence=useRef(0);
   const [playVisible, setPlayVisible] = useState(false);
+  const [backToTop, setBackToTop] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const lastVisibleLibrary = useRef(library);
   const [drawer, setDrawer] = useState(false);
@@ -67,6 +68,7 @@ export default function App() {
     setDetailId('');
     setDetail(null);
     setDetailError('');
+    setDetailLoading(false);
     setDrawer(false);
     setPlay(null);
     setPlayVisible(false);
@@ -112,6 +114,19 @@ export default function App() {
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 5500); return () => clearTimeout(timer); }, [toast]);
   const restoreScroll = useCallback((settled=false) => { if (!scroll.current || playVisible) return; restoringScroll.current = true; scroll.current.scrollTop = scrollPositions.current.get(contentKey) || 0; const waitingForCatalog=['discover','recommend','rank','browse','search'].includes(page);if(settled||!waitingForCatalog)requestAnimationFrame(() => { restoringScroll.current = false; }); }, [contentKey,page,playVisible]);
   const catalogReady=useCallback(()=>restoreScroll(true),[restoreScroll]);
+  const backToTopVisible = !playVisible && backToTop;
+  const scrollToTop = useCallback(() => {
+    const node = scroll.current;
+    if (!node) return;
+    setBackToTop(false);
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    node.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+  }, []);
+  useEffect(() => {
+    if (playVisible) { setBackToTop(false); return; }
+    const frame = requestAnimationFrame(() => setBackToTop((scroll.current?.scrollTop || 0) > 480));
+    return () => cancelAnimationFrame(frame);
+  }, [contentKey, playVisible]);
   useLayoutEffect(() => {
     if (playVisible) { listWasHidden.current = true; return; }
     restoreScroll(listWasHidden.current);
@@ -175,18 +190,19 @@ export default function App() {
     const current = await window.hongguo.removeHistory(id);
     if (identity === account.current) setLibrary(current);
   };
-  const closeDetail = useCallback((preservePrepared=false) => {clearTimeout(preloadTimer.current);if(!preservePrepared)mediaPreload(window.hongguo).clear();requests.current++; setDetailId(''); setDetail(null); setDetailError(''); }, []);
+  const closeDetail = useCallback((preservePrepared=false) => {clearTimeout(preloadTimer.current);if(!preservePrepared)mediaPreload(window.hongguo).clear();requests.current++; setDetailId(''); setDetail(null); setDetailError(''); setDetailLoading(false); }, []);
   const prepareEpisode=(value:SeriesDetail,index:number,position=0)=>{mediaPreload(window.hongguo).prepare({seriesId:value.series.id,episode:index,quality:latestSettings.current.quality,start:position,duration:value.episodes.find(item=>item.index===index)?.duration});};
   const openDetail = async (series: Series, autoplay = false, progress?: HistoryItem) => {
     void loadPlayer().catch(()=>{});
     clearTimeout(preloadTimer.current);mediaPreload(window.hongguo).clear();
     setDrawer(false);
     const remembered = progress || library.history.find(item=>item.series.id===series.id); setSelectedHistory(remembered);
-    const id = ++requests.current; setDetailId(series.id); setDetail(null); setDetailError(''); setEpisodeLimit(120);
+    const id = ++requests.current; setDetailId(series.id); setDetail({ series, episodes: [] }); setDetailLoading(true); setDetailError(''); setEpisodeLimit(120);
     retryDetail.current = () => void openDetail(series, autoplay, remembered);
     try {
       const result = mergeSeriesDetail(series, await window.hongguo.request<SeriesDetail>(`/catalog/series/${encodeURIComponent(series.id)}`));
       if (id !== requests.current) return;
+      setDetailLoading(false);
       const target = historyPlaybackTarget(result.episodes, remembered);
       if (autoplay && target) {
         prepareEpisode(result, target.episode, target.position);
@@ -195,13 +211,22 @@ export default function App() {
         setDetailId('');
       } else {
         setDetail(result);
+        // 评分、剧评与主创走独立请求，不再拖住剧集列表和播放按钮。
+        void window.hongguo.request<Partial<Series>>(`/catalog/series/${encodeURIComponent(series.id)}/enrichment`)
+          .then(patch => { if (id === requests.current) setDetail(current => current && current.series.id === series.id ? { ...current, series: applyDetailEnrichment(current.series, patch) } : current); })
+          .catch(() => {});
         if (target) preloadTimer.current = setTimeout(() => {
           if (requests.current === id) prepareEpisode(result, target.episode, target.position);
         }, 250);
       }
     }
-    catch (e) { if (id === requests.current) setDetailError(message(e)); }
+    catch (e) { if (id === requests.current) { setDetailLoading(false); setDetailError(message(e)); } }
   };
+  const prefetchDetail = useCallback((series: Series) => {
+    if (detailId) return;
+    // 悬停预取只命中服务端/磁盘详情缓存，不打开弹窗也不改变当前列表。
+    void window.hongguo.request<SeriesDetail>(`/catalog/series/${encodeURIComponent(series.id)}`).catch(() => {});
+  }, [detailId]);
   const start = (value: SeriesDetail, episode: number, position?: number) => {prepareEpisode(value,episode,position); closeDetail(true); setPlay({ key:++playbackSequence.current,detail: value, episode, position }); setPlayVisible(true); };
   const go = (next: Page) => {
     setPage(next); setPlayVisible(false); setDrawer(false); closeDetail();
@@ -227,11 +252,12 @@ export default function App() {
     </header>
       {play && !playVisible && <div className="playback-resume-bar"><button aria-label="返回播放" onClick={returnPlayer}><Play size={16}/><span><strong>返回播放</strong><small>{play.detail.series.title}</small></span><ArrowRight size={16}/></button><span>播放已暂停 · 进度保留</span><button className="icon-button" aria-label="结束播放" title="结束播放" onClick={closePlayer}><X size={16}/></button></div>}
       {/* Playback hides the current page without discarding its list, cursor or local filters. */}
-      <div className="content-scroll" hidden={playVisible} ref={scroll} onScroll={e => { if (!playVisible && !restoringScroll.current) scrollPositions.current.set(contentKey, e.currentTarget.scrollTop); }}>{booting ? <Loading text="正在打开你的片库…" /> : bootError ? <Failure text={bootError} retry={boot} /> : (['discover', 'recommend', 'rank', 'browse', 'search'].includes(page) ? <Catalog page={page as CatalogPage} query={query} genre={genre} contentGender={settings.contentGender || 'all'} onGenre={setGenre} favorites={library.favorites} history={recent} accountKey={session?.uid || 'local'} onReady={catalogReady} onOpen={(series, immediate, progress) => void openDetail(series, immediate, progress)} onFavorite={series => void favorite(series)} onNavigate={catalogNavigate} /> : page === 'account' ? !playVisible && <Account onLibrary={afterLogin} notify={notify} /> : page === 'settings' ? !playVisible && <Settings settings={settings} onChange={saveSettings} notify={notify} /> : page === 'history' ? <History key={session?.uid || 'local'} onOpen={(series, immediate, progress)=>void openDetail(series, immediate, progress)} onRemove={removeHistory} onSync={sync} syncing={syncing} revision={historyRevision} notify={notify}/> : <Favorites key={session?.uid || 'local'} items={library.favorites} syncing={syncing} onSync={sync} onOpen={series=>void openDetail(series)} onFavorite={series=>void favorite(series)} onDiscover={()=>go('discover')}/>)}</div>
+      <div className="content-scroll" hidden={playVisible} ref={scroll} onScroll={e => { const top = e.currentTarget.scrollTop; if (!playVisible && !restoringScroll.current) scrollPositions.current.set(contentKey, top); setBackToTop(top > 480); }}>{booting ? <Loading text="正在打开你的片库…" /> : bootError ? <Failure text={bootError} retry={boot} /> : (['discover', 'recommend', 'rank', 'browse', 'search'].includes(page) ? <Catalog page={page as CatalogPage} query={query} genre={genre} contentGender={settings.contentGender || 'all'} onGenre={setGenre} favorites={library.favorites} history={recent} accountKey={session?.uid || 'local'} onReady={catalogReady} onOpen={(series, immediate, progress) => void openDetail(series, immediate, progress)} onFavorite={series => void favorite(series)} onPrefetch={prefetchDetail} paused={!!detailId} onNavigate={catalogNavigate} /> : page === 'account' ? !playVisible && <Account onLibrary={afterLogin} notify={notify} /> : page === 'settings' ? !playVisible && <Settings settings={settings} onChange={saveSettings} notify={notify} /> : page === 'history' ? <History key={session?.uid || 'local'} onOpen={(series, immediate, progress)=>void openDetail(series, immediate, progress)} onRemove={removeHistory} onSync={sync} syncing={syncing} revision={historyRevision} notify={notify}/> : <Favorites key={session?.uid || 'local'} items={library.favorites} syncing={syncing} onSync={sync} onOpen={series=>void openDetail(series)} onFavorite={series=>void favorite(series)} onDiscover={()=>go('discover')}/>)}</div>
       {!booting && !bootError && play && <div key={play.key} className="content-scroll playback-scroll" hidden={!playVisible}>{playerView}</div>}
+      <button type="button" className={`back-to-top ${backToTopVisible ? 'visible' : ''}`} aria-label="回到顶部" title="回到顶部" aria-hidden={!backToTopVisible} tabIndex={backToTopVisible ? 0 : -1} onClick={scrollToTop}><ArrowUp size={16} /><span>回到顶部</span></button>
     </main>
     {drawer && <Dialog drawer title="我的片库" onClose={closeDrawer}><div className="drawer-heading"><span className="drawer-kicker">自己的片库</span><h2>我的片库</h2><p>继续观看，或者找回收藏的故事。</p></div><div className="drawer-shortcuts"><button aria-label="观看历史" onClick={() => go('history')}><Clock3 size={22} /><span><strong>观看历史</strong><small>{library.historyTotal ?? library.history.length} 部作品</small></span><ChevronRight size={16} /></button><button aria-label="我的收藏" onClick={() => go('favorites')}><Bookmark size={22} /><span><strong>我的收藏</strong><small>{library.favorites.length} 部作品</small></span><ChevronRight size={16} /></button></div><div className="drawer-section-title"><h3>接着看</h3>{library.history.length > 0 && <button aria-label="观看历史" onClick={() => go('history')}>查看全部<ArrowRight size={14} /></button>}</div>{recent.length ? <div className="drawer-history">{recent.map(item => <button key={item.series.id} onClick={() => void openDetail(item.series, true, item)} aria-label={`继续观看 ${item.series.title}`}><Poster cover={item.series.cover} title={item.series.title} /><span><strong>{item.series.title}</strong><small>{continueWatchingLabel(item)}</small></span><Play size={17} fill="currentColor" /></button>)}</div> : <Empty title={library.history.length ? '暂无可续看的剧集' : '还没有观看记录'} text={library.history.length ? '看完的剧仍保留在观看历史中。' : '看过的剧会自动保存在这里。'} />}<div className="drawer-footer"><button aria-label="我的账号" onClick={() => go('account')}><span className="drawer-account-icon"><UserRound size={21} /></span><span><strong>{session?.loggedIn ? session.nickname || '我的账号' : '登录账号'}</strong><small>{session?.loggedIn ? '已登录 · 账号与同步' : '登录后同步手机记录'}</small></span><ChevronRight size={16} /></button><button aria-label="设置" onClick={() => go('settings')}><Settings2 size={21} /><span>设置</span><ChevronRight size={16} /></button><p><ShieldCheck size={13} />本机记录 · 离线也可查看</p></div></Dialog>}
-    {detailId && <Dialog title={detail?.series.title || '剧集详情'} onClose={closeDetail} wide>{!detail && !detailError ? <Loading text="正在加载剧集详情…" /> : detailError ? <Failure text={detailError} retry={() => retryDetail.current?.()} /> : detail && <><div className="detail-hero"><div className="detail-poster"><Poster cover={detail.series.cover} title={detail.series.title} /></div><div className="detail-copy"><span className="eyebrow">剧集详情</span><h2>{detail.series.title}</h2><div className="detail-meta"><span>{detail.episodes.length || detail.series.totalEpisodes ? `全 ${detail.episodes.length || detail.series.totalEpisodes} 集` : '集数待更新'}</span></div><p>{detail.series.intro || '暂无剧情简介。'}</p>{!detail.series.cast?.length && detail.series.actors?.length > 0 && <p className="detail-cast">主演：{detail.series.actors.join('、')}</p>}<div className="detail-actions"><button className="btn primary" disabled={!detailTarget} onClick={() => detailTarget && start(detail, detailTarget.episode, detailTarget.position)}><Play size={18} fill="currentColor" />{detailTarget ? detailPlaybackLabel(detailTarget) : '立即播放'}</button><button className={`btn secondary ${isFavorite ? 'favorite-saved' : ''}`} onClick={() => void favorite(detail.series)}>{isFavorite ? <Check size={17} /> : <Bookmark size={17} />}{isFavorite ? '已收藏' : '收藏'}</button></div></div></div><DetailMetadata series={detail.series} episodeCount={detail.episodes.length} /><SeasonOverview key={detail.series.id} series={detail.series} onSelect={series=>void openDetail(series)}/><div className="detail-episodes"><div className="section-heading"><h3>选集播放</h3><span>{detail.episodes.length} 集</span></div>{detail.episodes.length ? <><div className="episode-grid">{detail.episodes.slice(0, episodeLimit).map(ep => <button key={ep.index} className={currentHistory?.episode === ep.index ? 'watched' : ''} onClick={() => start(detail, ep.index)} aria-label={`播放第 ${ep.index} 集`}>{String(ep.index).padStart(2, '0')}{currentHistory?.episode === ep.index && <Play size={10} />}</button>)}</div>{episodeLimit < detail.episodes.length && <button className="btn subtle episodes-more" onClick={() => setEpisodeLimit(n => n + 120)}>显示更多集数<ArrowRight size={15} /></button>}</> : <Empty title="暂时没有可播放的剧集" text="稍后再来查看这部作品。" />}</div></>}</Dialog>}
+    {detailId && <Dialog title={detail?.series.title || '剧集详情'} onClose={closeDetail} wide>{!detail && !detailError ? <Loading text="正在加载剧集详情…" /> : detailError ? <Failure text={detailError} retry={() => retryDetail.current?.()} /> : detail && <><div className="detail-hero"><div className="detail-poster"><Poster cover={detail.series.cover} title={detail.series.title} /></div><div className="detail-copy"><span className="eyebrow">剧集详情</span><h2>{detail.series.title}</h2><div className="detail-meta"><span>{detail.episodes.length || detail.series.totalEpisodes ? `全 ${detail.episodes.length || detail.series.totalEpisodes} 集` : '集数待更新'}</span></div><p>{detail.series.intro || '暂无剧情简介。'}</p>{!detail.series.cast?.length && detail.series.actors?.length > 0 && <p className="detail-cast">主演：{detail.series.actors.join('、')}</p>}<div className="detail-actions"><button className="btn primary" disabled={!detailTarget} onClick={() => detailTarget && start(detail, detailTarget.episode, detailTarget.position)}><Play size={18} fill="currentColor" />{detailTarget ? detailPlaybackLabel(detailTarget) : detailLoading ? '正在加载…' : '立即播放'}</button><button className={`btn secondary ${isFavorite ? 'favorite-saved' : ''}`} onClick={() => void favorite(detail.series)}>{isFavorite ? <Check size={17} /> : <Bookmark size={17} />}{isFavorite ? '已收藏' : '收藏'}</button></div></div></div><DetailMetadata series={detail.series} episodeCount={detail.episodes.length} />{detailLoading ? <div className="detail-loading" role="status"><LoaderCircle size={18} className="spin" /><span>正在加载剧集列表…</span></div> : <><SeasonOverview key={detail.series.id} series={detail.series} onSelect={series=>void openDetail(series)}/><div className="detail-episodes"><div className="section-heading"><h3>选集播放</h3><span>{detail.episodes.length} 集</span></div>{detail.episodes.length ? <><div className="episode-grid">{detail.episodes.slice(0, episodeLimit).map(ep => <button key={ep.index} className={currentHistory?.episode === ep.index ? 'watched' : ''} onClick={() => start(detail, ep.index)} aria-label={`播放第 ${ep.index} 集`}>{String(ep.index).padStart(2, '0')}{currentHistory?.episode === ep.index && <Play size={10} />}</button>)}</div>{episodeLimit < detail.episodes.length && <button className="btn subtle episodes-more" onClick={() => setEpisodeLimit(n => n + 120)}>显示更多集数<ArrowRight size={15} /></button>}</> : <Empty title="暂时没有可播放的剧集" text="稍后再来查看这部作品。" />}</div></>}</>}</Dialog>}
     {toast && <div className="toast" role="status"><Check size={17} /><span>{toast}</span><button aria-label="关闭提示" onClick={() => setToast('')}><X size={15} /></button></div>}
   </div>;
 }

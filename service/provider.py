@@ -387,11 +387,14 @@ class Provider:
         self.web_search = web_search
         self.source_downloader=SourceDownloader(lambda *args,**kwargs:self.sdk.http_request(*args,**kwargs))
         self.cache = RequestCache()
-        self.seasons = SeasonResolver(self.sdk, self.detail, self._read,
+        self.seasons = SeasonResolver(self.sdk, self.detail_core, self._read,
             search_fallback=web_search.candidates if web_search and callable(getattr(web_search,'candidates',None)) else None)
         self.catalog_cache = CatalogCache(self.data_dir / "catalog-cache.json")
         self.catalog_responses = CatalogResponseCache(self.data_dir / "catalog-cache-v2",
                                                        fresh_age=300, max_age=14 * 86400)
+        self.detail_responses = CatalogResponseCache(self.data_dir / "detail-cache-v2",
+                                                      capacity=256, max_bytes=64 * 1024 * 1024,
+                                                      fresh_age=300, max_age=14 * 86400)
         self.catalog_state = CatalogStateStore(self.data_dir / "catalog-state")
         self._source_guard = threading.Condition()
         self._sources_running = set()
@@ -1052,7 +1055,8 @@ class Provider:
             result["resumable"] = True
         return result
 
-    def detail(self, series_id):
+    def detail_core(self, series_id):
+        """Episodes and container metadata only; never waits for public enrichment."""
         sid = identifier(series_id)
         def read():
             meta, rows = self.sdk.get_episodes(sid)
@@ -1070,17 +1074,36 @@ class Provider:
             if not episodes and not meaningful:
                 # Reservation/upcoming entries can have no playable episodes yet.
                 # Keep the empty shell so enrichment/list metadata may still open
-                # the detail page; a truly unknown id stays a 404 below.
+                # the detail page; a truly unknown id stays a 404 in detail().
                 return {"series": None, "episodes": []}
             raw = {**meta, "id": sid}
             series = normalize_series(raw)
             if not has_title:
                 series["title"] = ""
-            if not episodes:
-                # Distinct from a true 404: metadata exists, playback is just not available yet.
-                return {"series": series, "episodes": []}
             return {"series": series, "episodes": episodes}
-        core = self.cache.get(("detail", sid), 600, lambda: self._read("读取剧集", read))
+        key = response_key("detail", sid)
+        result = self.detail_responses.get(
+            key, lambda: self._read("读取剧集", read),
+            cacheable=lambda value: value.get("series") is not None)
+        return {"series": result.get("series"), "episodes": result.get("episodes") or []}
+
+    def detail_enrichment(self, series_id):
+        """Public score/comment/creator metadata, cached separately from the episode list."""
+        return self._detail_enrichment(identifier(series_id))
+
+    def detail_fast(self, series_id):
+        """Detail dialog payload: episodes arrive without waiting for slow enrichment."""
+        sid = identifier(series_id)
+        core = self.detail_core(sid)
+        if core.get("series") is None:
+            # Rare empty shell: keep the legacy lookup so unknown ids still 404
+            # and upcoming entries may resolve through public enrichment.
+            return self.detail(sid)
+        return core
+
+    def detail(self, series_id):
+        sid = identifier(series_id)
+        core = self.detail_core(sid)
         enrichment = self._detail_enrichment(sid)
         if core.get("series") is None:
             if not enrichment:
@@ -1158,7 +1181,7 @@ class Provider:
                 or any(ord(char) < 32 for char in str(cursor))
                 or (str(cursor).lstrip("-").isdigit() and not 0 <= int(cursor) <= 1000000)):
             raise ProviderError("INPUT_INVALID", "评论页码不正确", 400)
-        target = next((row for row in self.detail(sid)["episodes"] if row["index"] == int(episode)), None)
+        target = next((row for row in self.detail_core(sid)["episodes"] if row["index"] == int(episode)), None)
         if not target:
             raise ProviderError("EPISODE_NOT_FOUND", "这集不存在", 404)
         credentials = dict(self.account.load_session() or {})
@@ -1209,7 +1232,7 @@ class Provider:
             danmaku_contract.milliseconds(duration)
         except ValueError:
             raise ProviderError("INPUT_INVALID", "弹幕播放位置不正确", 400) from None
-        detail = self.detail(sid)
+        detail = self.detail_core(sid)
         target = next((row for row in detail["episodes"] if row["index"] == episode), None)
         if not target:
             raise ProviderError("EPISODE_NOT_FOUND", "这集不存在", 404)
@@ -1594,7 +1617,7 @@ class Provider:
                 raise ProviderError("SYNC_COOLDOWN", "云端同步正在冷却，请稍后重试", 429)
             if self.account._account_changed(session):
                 raise ProviderError("ACCOUNT_CHANGED", "账号已切换，已取消旧账号的同步", 409)
-            detail = self.detail(sid)
+            detail = self.detail_core(sid)
             target = next((row for row in detail["episodes"] if row["index"] == episode), None)
             if not target:
                 raise ProviderError("EPISODE_NOT_FOUND", "这集不存在", 404)
@@ -1821,7 +1844,7 @@ class Provider:
         sid = identifier(series_id)
         if quality not in QUALITIES:
             raise ProviderError("INPUT_INVALID", "清晰度不正确", 400)
-        detail = self.detail(sid)
+        detail = self.detail_core(sid)
         target = next((row for row in detail["episodes"] if row["index"] == int(episode)), None)
         if not target:
             raise ProviderError("EPISODE_NOT_FOUND", "这集不存在", 404)
@@ -2044,6 +2067,7 @@ class Provider:
         self.seasons.clear()
         self.catalog_cache.close()
         self.catalog_responses.close()
+        self.detail_responses.close()
         self.catalog_state.close()
         with self._source_guard:
             self._source_guard.notify_all()
