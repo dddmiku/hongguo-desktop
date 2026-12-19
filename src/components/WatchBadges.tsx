@@ -1,5 +1,6 @@
 /**
- * 片单卡片观看徽标：第N季、看过N季、已看完/看到第N集、第N集/共M集。
+ * 片单卡片观看徽标：看到第N季、已看完/看到第N集、第N集/共M集。
+ * 多季作品只显示同系列已看到的最高季数，不再显示当前季标签。
  * 数据来自主进程 HistoryStore.watchBadges（按需查询当前可见卡片，最多 120 个）。
  */
 import { useEffect, useState } from 'react';
@@ -35,11 +36,6 @@ export function watchProgressText(series: Series, badge?: WatchBadge): string {
   return `第${view.episode}集/共${view.totalEpisodes}集`;
 }
 
-export function seasonBadgeText(series: Series, badge?: WatchBadge): string {
-  const view = watchDisplay(series, badge);
-  return view && view.season > 0 ? `第${view.season}季` : '';
-}
-
 export function watchedSeasonText(series: Series, badge?: WatchBadge): string {
   const view = watchDisplay(series, badge);
   return view && view.multiSeason && view.watchedSeason > 0 ? `看到第${view.watchedSeason}季` : '';
@@ -49,17 +45,14 @@ export function watchedSeasonText(series: Series, badge?: WatchBadge): string {
 export function CardBadges({ series, badge, hasRank = false }: { series: Series; badge?: WatchBadge; hasRank?: boolean }) {
   const view = watchDisplay(series, badge);
   if (!view) return null;
-  const seasonText = view.season > 0 ? `第${view.season}季` : '';
   const watchedText = view.multiSeason && view.watchedSeason > 0 ? `看到第${view.watchedSeason}季` : '';
-  const showTop = !!seasonText || !!watchedText;
   const percent = view.watched && view.totalEpisodes > 0
     ? Math.max(2, Math.min(100, Math.round(view.episode / view.totalEpisodes * 100))) : 0;
   const state = view.finished ? '已看完' : `看到第${view.episode}集`;
   const progress = view.totalEpisodes > 0 ? `第${view.episode}集/共${view.totalEpisodes}集` : '';
   return <>
-    {showTop && <span className={`card-top-badges${hasRank ? ' has-rank' : ''}`}>
-      {seasonText && <span className="card-season-badge">{seasonText}</span>}
-      {watchedText && <span className="card-seasons-watched">{watchedText}</span>}
+    {watchedText && <span className={`card-top-badges${hasRank ? ' has-rank' : ''}`}>
+      <span className="card-seasons-watched">{watchedText}</span>
     </span>}
     {view.watched && (view.finished || progress) && <span className={`card-watch-footer${view.finished ? ' finished' : ' watching'}`} aria-label={view.finished ? `${state}${progress ? ` ${progress}` : ''}` : progress}>
       {view.finished && <span className="card-watch-state">{state}</span>}

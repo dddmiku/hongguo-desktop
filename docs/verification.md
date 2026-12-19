@@ -447,3 +447,13 @@ HLS 故障组使用本机受控回复，不表示所有公网中断均已覆盖�
 - `node tools/qa-hot-update.mjs`：在隔离 `HG_TEST_DATA_DIR` 下基于 `release/win-unpacked/红果桌面.exe` 完成 5 组端到端检查并通过，包括基础版本启动、模拟下一热版本加载（界面元数据、健康检查版本与热目录服务标记一致）、主进程同步加载失败回滚、界面未就绪的下次启动回滚、运行中第二实例隔离。模拟版本仅存放在 `_work/hot-update-qa/`，未触碰正式用户数据。
 - 构建与安装包校验：`release/hongguo-1.5.39-setup.exe` 为 267981035 字节，SHA-256 `fd3faea3c0765cf4845241cd9706492356edfcc5fff4e1851a4e6c55e19d73f6`；`tools/publish.py` 的 `verify_installer` 通过，包内 `resources/app.asar` 的 `package.json` `main` 为 `out/loader.cjs` 且包含该文件。`release/hongguo-hot-1.5.39.zip` 为 2375479 字节、103 个文件，SHA-256 `ed0ff17bf334c5b994cf3ad6cc8bd337980be134e3ada52d198b9e7217ea219d`，未包含 `out/loader.cjs` 与源码映射。
 - 1.5.38 及更早版本不含加载器，本次仍需完整安装一次；完整安装后同一运行组件的后续版本可走热更新。
+
+# 1.5.40 片单卡片只保留看到第几季
+
+2026-12-19，Windows 10 x64。范围为 PC 片单卡片徽标显示。
+
+- 移除卡片左上角当前季标签（`card-season-badge`），仅保留同系列已看到最高季数的右上角「看到第 N 季」；未看过任何一季或单季作品不显示季数标签，已看完、集数进度与底部进度条保持不变。
+- `npm run verify`：58 个测试文件、590 项通过；`src/components/WatchBadges.test.ts` 覆盖已看完、看到一半、未看当前季、未看过任何季、单季与无徽标场景。构建后的 `dist/assets/index-*.js` 中 `card-season-badge` 出现次数为 0。
+- 打包后实际渲染检查：使用 1.5.40 打包程序加载真实 `styles.css`，多季已看卡片只渲染 1 个「看到第 5 季」徽标，距海报右边缘与上边缘均为 9 像素，未渲染当前季标签；截图见 `_work/card-badge-qa/card-badges.png`。
+- `node tools/qa-hot-update.mjs`：5 组热更新端到端检查通过（1.5.40 基础启动、模拟下一热版本加载、同步加载失败回滚、界面未就绪回滚、第二实例隔离）。
+- 构建与安装包校验：`release/hongguo-1.5.40-setup.exe` 为 267981217 字节，SHA-256 `e90dc58f6171f5c9168960f2a2e88c74d6614e82befde257bfade27a79e1fd85`；`tools/publish.py` 的 `verify_installer` 通过。`release/hongguo-hot-1.5.40.zip` 为 2375424 字节、103 个文件，SHA-256 `00e86e05e8d8f4ffbe0305c82d8c6579338d062bd577408348667b8ce65e40f5`，运行键与 1.5.39 相同，可走热更新。
