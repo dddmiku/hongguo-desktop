@@ -11,6 +11,7 @@ const bridge:NativeBridge={
   getSettings:()=>ipcRenderer.invoke('settings:get'),saveSettings:value=>ipcRenderer.invoke('settings:save',value),
   getLibrary:()=>ipcRenderer.invoke('library:get'),saveProgress:value=>ipcRenderer.invoke('library:progress',value),
   getHistory:query=>ipcRenderer.invoke('history:query',query),
+  historyBadges:items=>ipcRenderer.invoke('history:badges',items),
   toggleFavorite:(series,desired)=>ipcRenderer.invoke('library:favorite',series,desired),removeHistory:id=>ipcRenderer.invoke('library:remove',id),syncLibrary:options=>ipcRenderer.invoke('library:sync',options),
   setOnline:online=>ipcRenderer.invoke('library:online',online),
   recordPlaybackDiagnostics:snapshot=>ipcRenderer.invoke('playback:diagnostics',snapshot),

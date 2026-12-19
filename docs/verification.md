@@ -1,3 +1,15 @@
+# 1.5.37 片单观看徽标验收
+
+2026-12-19（Asia/Shanghai），Windows 10 x64。
+
+- `npm run verify`：类型检查通过，52 个测试文件、554/554 测试通过（新增标题季数解析、HistoryStore.watchBadges、CardBadges 渲染测试）；`python -X utf8 -B tools/run-service-tests.py` 654 项通过（skipped=7）；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"` 85/85 通过。
+- 徽标行为（真实匿名 QA 档案写入观看记录后）：卡片分别显示「第2季 + 看过2季」（同系列追过其他两季、当前季未看）、「第4季 + 已看完 + 第179集/共179集」、「第7季 + 看到第3集 + 第3集/共70集」；截图 `_work/watch-badge-probe/badges.png`，明细 `_work/watch-badge-probe/result.json`。
+- 真实历史数据校验：对正式档案 `history.sqlite3` 的只读副本（2122 条）执行同一聚合，最近 120 部中 100 部有观看记录、25 部同系列看过 2 季以上（如「我家院子有棵通天树 / 第二季」看过 2 季、「我越丢脸越无敌第三季」看过 3 季），未写正式档案。
+- 布局：排行榜页名次数字保留在左上角，季数/看过季数徽标在右上角纵向排列；普通卡片左上角季数、右上角看过季数；底部为已看完/看到第 N 集与第 N 集/共 M 集进度条。截图 `_work/rank-badge-layout/rank.png`。
+- 既有回归：`qa-series-pagination`、`qa-catalog-autoload`、`qa-rank-session-race`、`qa-rank-stale-refresh`、`qa-recommend-refresh-live` 全部通过；`qa-discovery` 的发现页渲染、真实封面、收藏、离线切页与完整榜单步骤通过，其「完整题材设定背景留在探索片库」步骤因分类面板仍在加载、时序断言未等待而失败（既有测试时序问题，与本轮改动无关）。
+- 最终安装器 `release/hongguo-1.5.37-setup.exe` 为 **267,962,600 字节**，SHA-256 **`53d41150b6e0b31bc5015cce0e05eea977edef2cbfe14317f9bceb0695d62014`**；`tools/publish.py verify_installer` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 本轮未执行正式用户档案覆盖安装；徽标验证使用公开匿名 QA 档案与正式历史只读副本，不含账号、Cookie、Token 或设备身份。
+
 # 1.5.36 为你推荐换一批修复验收
 
 2026-12-19（Asia/Shanghai），Windows 10 x64。

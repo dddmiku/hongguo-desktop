@@ -1,10 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import type { HistoryItem, HistoryPage, HistoryQuery } from '../shared/contracts';
+import type { HistoryItem, HistoryPage, HistoryQuery, WatchBadge, WatchBadgeQuery } from '../shared/contracts';
+import { parseSeasonTitle } from './season-title';
 export const epochSeconds=(value:number)=>Number.isFinite(value)&&value>0?(value>100000000000?value/1000:value):0;
 const finished=(item:HistoryItem)=>item.series.totalEpisodes>0&&item.episode>=item.series.totalEpisodes&&item.duration>0&&item.position>=Math.max(0,item.duration-3);
 export class HistoryStore {
   private db:DatabaseSync;
+  private familyCache = new Map<string, Map<string, Set<number>>>();
   constructor(file:string){
     this.db=new DatabaseSync(file);this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS history(uid TEXT NOT NULL,sid TEXT NOT NULL,series_json TEXT NOT NULL,episode INTEGER NOT NULL,position REAL NOT NULL,duration REAL NOT NULL,watched_at REAL NOT NULL,finished INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(uid,sid));
@@ -33,10 +35,71 @@ export class HistoryStore {
         else continue;
       }
       write.run(uid,item.series.id,JSON.stringify(item.series),item.episode,item.position,item.duration,item.watchedAt,finished(item)?1:0);
-    }this.db.exec('COMMIT');}catch(error){this.db.exec('ROLLBACK');throw error;}
+    }this.db.exec('COMMIT');this.familyCache.delete(uid);}catch(error){this.db.exec('ROLLBACK');throw error;}
   }
   count(uid:string){return Number((this.db.prepare('SELECT COUNT(*) AS n FROM history WHERE uid=?').get(uid) as {n:number}).n);}
-  remove(uid:string,sid:string){this.db.exec('BEGIN IMMEDIATE');try{this.db.prepare('DELETE FROM history WHERE uid=? AND sid=?').run(uid,sid);this.db.prepare('INSERT INTO hidden_history VALUES(?,?,?) ON CONFLICT(uid,sid) DO UPDATE SET hidden_at=excluded.hidden_at').run(uid,sid,Date.now()/1000);this.db.exec('COMMIT');}catch(e){this.db.exec('ROLLBACK');throw e;}}
+  remove(uid:string,sid:string){this.db.exec('BEGIN IMMEDIATE');try{this.db.prepare('DELETE FROM history WHERE uid=? AND sid=?').run(uid,sid);this.db.prepare('INSERT INTO hidden_history VALUES(?,?,?) ON CONFLICT(uid,sid) DO UPDATE SET hidden_at=excluded.hidden_at').run(uid,sid,Date.now()/1000);this.db.exec('COMMIT');this.familyCache.delete(uid);}catch(e){this.db.exec('ROLLBACK');throw e;}}
+  private families(uid: string): Map<string, Set<number>> {
+    const cached = this.familyCache.get(uid);
+    if (cached) return cached;
+    const families = new Map<string, Set<number>>();
+    const rows = this.db.prepare('SELECT series_json FROM history WHERE uid=?').all(uid) as { series_json: string }[];
+    for (const row of rows) {
+      let series: { title?: unknown } | null = null;
+      try { series = JSON.parse(String(row.series_json)); } catch { series = null; }
+      const info = parseSeasonTitle(series?.title);
+      const key = info.base.normalize('NFKC').toLowerCase();
+      if (!key) continue;
+      let set = families.get(key);
+      if (!set) families.set(key, set = new Set());
+      set.add(info.season);
+    }
+    this.familyCache.set(uid, families);
+    return families;
+  }
+  /** 卡片徽标：看完状态、当前集/总集数、第N季与本系列已看季数。 */
+  watchBadges(uid: string, items: WatchBadgeQuery[]): Record<string, WatchBadge> {
+    const wanted = new Map<string, WatchBadgeQuery>();
+    for (const item of Array.isArray(items) ? items.slice(0, 120) : []) {
+      if (!item || typeof item.id !== 'string' || !/^\d{8,24}$/.test(item.id)) continue;
+      const total = Number(item.totalEpisodes);
+      wanted.set(item.id, {
+        id: item.id,
+        title: typeof item.title === 'string' ? item.title.slice(0, 200) : '',
+        totalEpisodes: Number.isFinite(total) && total > 0 ? Math.floor(total) : 0,
+      });
+    }
+    const out: Record<string, WatchBadge> = {};
+    if (!wanted.size) return out;
+    const ids = Array.from(wanted.keys());
+    const rows = this.db.prepare(`SELECT sid,series_json,episode,finished FROM history WHERE uid=? AND sid IN (${ids.map(() => '?').join(',')})`).all(uid, ...ids) as Record<string, unknown>[];
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const row of rows) byId.set(String(row.sid), row);
+    const families = this.families(uid);
+    for (const [id, query] of wanted) {
+      const row = byId.get(id);
+      let series: { title?: unknown; totalEpisodes?: unknown } | null = null;
+      if (row) { try { series = JSON.parse(String(row.series_json)); } catch { series = null; } }
+      const info = parseSeasonTitle(series?.title || query.title);
+      const familyKey = info.base.normalize('NFKC').toLowerCase();
+      const watchedSeasons = familyKey ? (families.get(familyKey)?.size || 0) : 0;
+      const storedTotal = Number(series?.totalEpisodes);
+      const totalEpisodes = Number.isFinite(storedTotal) && storedTotal > 0 ? Math.floor(storedTotal) : (query.totalEpisodes || 0);
+      if (!row) {
+        out[id] = { watched: false, episode: 0, totalEpisodes, finished: false, season: info.season, watchedSeasons };
+        continue;
+      }
+      out[id] = {
+        watched: true,
+        episode: Number(row.episode) || 0,
+        totalEpisodes,
+        finished: Number(row.finished) === 1,
+        season: info.season,
+        watchedSeasons: Math.max(watchedSeasons, 1),
+      };
+    }
+    return out;
+  }
   query(uid:string,query:HistoryQuery={}):HistoryPage{
     if(!query||typeof query!=='object'||(query.search!==undefined&&typeof query.search!=='string')||(query.cursor!==undefined&&typeof query.cursor!=='string')||(query.limit!==undefined&&!Number.isFinite(query.limit))||!['all','today','week','month',undefined].includes(query.period)||!['all','unfinished','finished',undefined].includes(query.status))throw new Error('历史筛选参数不正确');
     const limit=Math.max(1,Math.min(100,Math.floor(query.limit||50))),clauses=['uid=?'],values:(string|number)[]=[uid];
@@ -51,5 +114,5 @@ export class HistoryStore {
     const items=rows.slice(0,limit).map(row=>({series:JSON.parse(String(row.series_json)),episode:Number(row.episode),position:Number(row.position),duration:Number(row.duration),watchedAt:Number(row.watched_at),uid}));
     const last=items.at(-1);return {items,total,nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({scope,at:last.watchedAt,sid:last.series.id})).toString('base64url'):null};
   }
-  close(){this.db.close();}
+  close(){this.familyCache.clear();this.db.close();}
 }

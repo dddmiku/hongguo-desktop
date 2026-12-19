@@ -3,11 +3,13 @@ import { ArrowRight, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 import type { Series } from '../../shared/contracts';
 import { SeriesCard } from './Catalog';
 import { Empty } from './ui';
+import { useWatchBadges } from './WatchBadges';
 import './Favorites.css';
 
 interface Props {
   items: Series[];
   syncing: boolean;
+  watchSignal?: string;
   onSync: () => Promise<void>;
   onOpen: (series: Series) => void;
   onFavorite: (series: Series) => void;
@@ -16,12 +18,13 @@ interface Props {
 
 const searchable = (value: string) => value.normalize('NFKC').toLowerCase();
 
-export default function Favorites({ items, syncing, onSync, onOpen, onFavorite, onDiscover }: Props) {
+export default function Favorites({ items, syncing, watchSignal, onSync, onOpen, onFavorite, onDiscover }: Props) {
   const [value, setValue] = useState('');
   const input = useRef<HTMLInputElement>(null);
   const query = searchable(value).trim();
   const visible = query ? items.filter(series =>
     searchable(series.title).includes(query) || series.actors?.some(actor => searchable(actor).includes(query))) : items;
+  const badges = useWatchBadges(visible, watchSignal || '');
   const clear = () => { setValue(''); input.current?.focus(); };
 
   return <div className="library-page favorites-page">
@@ -44,7 +47,7 @@ export default function Favorites({ items, syncing, onSync, onOpen, onFavorite, 
       <span role="status">{query ? '匹配 ' : ''}{visible.length} 部作品</span>
     </div>
     {visible.length > 0 ? <div className="series-grid">
-      {visible.map(series => <SeriesCard key={series.id} series={series} favorite onOpen={() => onOpen(series)} onFavorite={() => onFavorite(series)}/>)}
+      {visible.map(series => <SeriesCard key={series.id} series={series} favorite badge={badges[series.id]} onOpen={() => onOpen(series)} onFavorite={() => onFavorite(series)}/>)}
     </div> : query ? <Empty title="没有匹配的收藏" text="换个剧名或演员试试。">
       <button className="btn secondary" onClick={clear}>查看全部收藏<ArrowRight size={16}/></button>
     </Empty> : <Empty title="还没有收藏" text="在片单或详情里点击收藏，就能在这里快速找到。">

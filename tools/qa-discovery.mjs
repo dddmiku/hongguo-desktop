@@ -28,7 +28,7 @@ try {
     const original = globalThis.fetch;
     globalThis.fetch = async (...args) => {
       const url = new URL(String(args[0]));
-      if (!url.pathname.startsWith('/catalog/')) return original(...args);
+      if (!url.pathname.startsWith('/catalog/') || url.pathname === '/catalog/cover') return original(...args);
       const row = { route: url.pathname + url.search, started: Date.now() }; globalThis.__discoveryRequests.push(row);
       if (globalThis.__discoveryOffline) { row.failed = true; throw new Error('QA isolated offline'); }
       // A real response is delayed to prove secondary sections do not hold up the hero.
@@ -76,8 +76,9 @@ try {
   await instance.evaluate(() => { globalThis.__discoveryOffline = false; });
 
   await page.locator('.content-scroll').evaluate(node => { node.scrollTop = 0; });
-  await page.getByRole('button', { name: '完整榜单', exact: true }).click(); await page.waitForSelector('.chips .chip.active');
-  check('发现更多热播进入真实排行榜', await page.getByRole('heading', { name: '热播排行榜', exact: true }).isVisible());
+await page.getByRole('button', { name: '完整榜单', exact: true }).click(); await page.waitForSelector('.chips .chip.active');
+await page.waitForSelector('.catalog-rank .series-card', { timeout: 30000 }).catch(() => {});
+check('发现更多热播进入真实排行榜', await page.getByRole('heading', { name: '系列剧排行榜', exact: true }).isVisible());
   await page.locator('.top-nav').getByRole('button', { name: '发现', exact: true }).click();
   await page.getByRole('button', { name: '更多题材', exact: true }).click(); await page.waitForSelector('.category-shelf');
   check('完整题材设定背景留在探索片库', await page.getByRole('heading', { name: '探索片库', exact: true }).isVisible() && await page.getByRole('button', { name: /全部分类|收起分类/ }).count() === 1);

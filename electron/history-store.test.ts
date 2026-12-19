@@ -22,4 +22,31 @@ describe('完整历史而非固定保留100条',()=>{
   it('删除本机记录后，同一旧云记录不会下轮同步复活，主动观看重新记录',()=>{const s=new HistoryStore(':memory:');try{const item=history(1,1700000000);s.merge('user-a',[item]);s.remove('user-a',item.series.id);s.merge('user-a',[item]);expect(s.count('user-a')).toBe(0);s.merge('user-a',[history(1)],true);expect(s.count('user-a')).toBe(1);}finally{s.close();}});
   it('搜索与看完状态按真实字段筛选，游标不能跨账号/筛选复用',()=>{const s=new HistoryStore(':memory:');try{s.merge('user-a',[history(1),history(2),{...history(3),episode:30,position:60}]);expect(s.query('user-a',{status:'finished'}).items).toHaveLength(1);expect(s.query('user-a',{search:'历史剧 1'}).items).toHaveLength(1);const cursor=s.query('user-a',{limit:1}).nextCursor!;expect(()=>s.query('other',{cursor})).toThrow('分页已失效');expect(()=>s.query('user-a',{cursor,status:'finished'})).toThrow('分页已失效');}finally{s.close();}});
   it('旧JSON完整迁入SQLite并保留固定备份，元数据为空也能保留',async()=>{await mkdir(path.join(process.cwd(),'_work'),{recursive:true});const dir=await mkdtemp(path.join(process.cwd(),'_work/history-migrate-'));let s:Store|undefined;try{const file=path.join(dir,'library.json');await writeFile(file,JSON.stringify({schema:1,settings:{},libraries:{'user-a':{history:Array.from({length:1100},(_,n)=>history(n)),favorites:[]}}}));s=new Store(file);await s.load();expect(s.library('user-a').historyTotal).toBe(1100);expect(s.library('user-a').history).toHaveLength(50);expect(s.historyPage('user-a',{search:'历史剧 1099'}).items).toHaveLength(1);}finally{s?.close();await rm(dir,{recursive:true,force:true});}});
+  it('卡片徽标按历史给出看完状态、当前集/总集与看过季数', () => {
+    const s = new HistoryStore(':memory:');
+    try {
+      const make = (id: string, title: string, episode: number, position: number, duration: number, total = 30): HistoryItem => ({
+        series: { id, title, cover: '', intro: '', totalEpisodes: total, tags: [], actors: [] },
+        episode, position, duration, watchedAt: 1700000000, uid: 'user-a',
+      });
+      s.merge('user-a', [
+        make('7100000000000000001', '我家院子有棵通天树', 30, 60, 60, 30),
+        make('7100000000000000002', '我家院子有棵通天树第二季', 5, 20, 60, 30),
+        make('7100000000000000009', '别的剧', 2, 20, 60, 30),
+      ]);
+      const out = s.watchBadges('user-a', [
+        { id: '7100000000000000001', title: '我家院子有棵通天树', totalEpisodes: 30 },
+        { id: '7100000000000000002', title: '我家院子有棵通天树第二季', totalEpisodes: 30 },
+        { id: '7100000000000000003', title: '我家院子有棵通天树第三季', totalEpisodes: 30 },
+        { id: '7100000000000000009', title: '别的剧', totalEpisodes: 30 },
+      ]);
+      expect(out['7100000000000000001']).toMatchObject({ watched: true, episode: 30, totalEpisodes: 30, finished: true, season: 1, watchedSeasons: 2 });
+      expect(out['7100000000000000002']).toMatchObject({ watched: true, episode: 5, finished: false, season: 2, watchedSeasons: 2 });
+      expect(out['7100000000000000003']).toMatchObject({ watched: false, episode: 0, totalEpisodes: 30, finished: false, season: 3, watchedSeasons: 2 });
+      expect(out['7100000000000000009']).toMatchObject({ watched: true, season: 1, watchedSeasons: 1 });
+      s.remove('user-a', '7100000000000000002');
+      const afterRemove = s.watchBadges('user-a', [{ id: '7100000000000000003', title: '我家院子有棵通天树第三季', totalEpisodes: 30 }]);
+      expect(afterRemove['7100000000000000003']).toMatchObject({ watched: false, watchedSeasons: 1 });
+    } finally { s.close(); }
+  });
 });

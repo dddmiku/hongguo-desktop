@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Settings } from '../shared/contracts';
+import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Settings, WatchBadge, WatchBadgeQuery } from '../shared/contracts';
 import { HistoryStore,epochSeconds } from './history-store';
 import { defaultDanmaku, danmakuPreferences } from '../shared/danmaku-settings';
 
@@ -93,6 +93,7 @@ export class Store {
   async saveSettings(value: Partial<Settings>) { this.data.settings = {...this.data.settings,...validateSettings(value)}; await this.persist(); return this.settings(); }
   library(uid: string): Library { const lib=this.data.libraries[uid];return {history:this.history.query(uid,{limit:50}).items,favorites:structuredClone(lib?.favorites||[]),historyTotal:this.history.count(uid)}; }
   historyPage(uid:string,query:HistoryQuery={}){return this.history.query(uid,query);}
+  historyBadges(uid:string,items:WatchBadgeQuery[]):Record<string,WatchBadge>{return this.history.watchBadges(uid,items);}
   private current(uid: string) { return this.data.libraries[uid] ||= {history:[],favorites:[]}; }
   async progress(uid: string, value: PlaybackProgress) {
     if (!/^\d+$/.test(value.series.id) || !Number.isInteger(value.episode) || value.episode < 1 || !Number.isFinite(value.position) || !Number.isFinite(value.duration)) throw new Error('无效的播放进度');

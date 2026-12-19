@@ -1,29 +1,30 @@
 import { ArrowRight, Bookmark, Check, ChevronLeft, ChevronRight, Film, Play, RefreshCw, Sparkles, TrendingUp } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { ContentGender, Genre, HistoryItem, Series } from '../../shared/contracts';
+import type { ContentGender, Genre, HistoryItem, Series, WatchBadge } from '../../shared/contracts';
 import { readCatalog, writeCatalog } from '../catalog-cache';
 import type { CatalogResult } from '../catalog-cache';
 import { catalogRankRoute, contentGenderFilter } from '../catalog-filters';
 import { discoverySections } from '../discovery-sections';
 import { continueWatchingLabel } from '../history-query';
 import { message, Poster } from './ui';
+import { CardBadges, useWatchBadges } from './WatchBadges';
 import './Discovery.css';
 
 export type DiscoveryDestination = 'browse' | 'rank' | 'recommend';
-interface Props { items: Series[]; genre: Genre; contentGender: ContentGender; history: HistoryItem[]; favorites: Set<string>; reload: number; onOpen: (series: Series, play?: boolean, progress?: HistoryItem) => void; onFavorite: (series: Series) => void; onNavigate?: (page: DiscoveryDestination, genre?: Genre) => void; }
+interface Props { items: Series[]; genre: Genre; contentGender: ContentGender; history: HistoryItem[]; favorites: Set<string>; reload: number; watchSignal?: string; onOpen: (series: Series, play?: boolean, progress?: HistoryItem) => void; onFavorite: (series: Series) => void; onNavigate?: (page: DiscoveryDestination, genre?: Genre) => void; }
 interface Board { items: Series[]; loading: boolean; error: string; }
 const keyFor = (board: 'hot' | 'new', genre: Genre, gender = '') => catalogRankRoute(board, genre, gender);
 const cachedBoard = (board: 'hot' | 'new', genre: Genre, gender = ''): Board => ({ items: readCatalog(keyFor(board, genre, gender))?.items || [], loading: true, error: '' });
 
-function PosterTile({ series, favorite, onOpen, onFavorite }: { series: Series; favorite: boolean; onOpen: () => void; onFavorite: () => void }) {
-  return <article className="series-card discovery-poster-card" data-series-id={series.id}><button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} /><span className="poster-label">{series.totalEpisodes > 0 ? `${series.totalEpisodes} 集` : '连载中'}</span><span className="poster-play"><Play size={25} fill="currentColor" /></span></button><div className="series-info"><button className="series-title" onClick={onOpen}>{series.title}</button><button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={15} /> : <Bookmark size={15} />}</button><p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '打开看看故事'}</p></div></article>;
+function PosterTile({ series, favorite, badge, onOpen, onFavorite }: { series: Series; favorite: boolean; badge?: WatchBadge; onOpen: () => void; onFavorite: () => void }) {
+  return <article className="series-card discovery-poster-card" data-series-id={series.id}><button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} />{!badge?.watched && <span className="poster-label">{series.totalEpisodes > 0 ? `${series.totalEpisodes} 集` : '连载中'}</span>}<CardBadges series={series} badge={badge} /><span className="poster-play"><Play size={25} fill="currentColor" /></span></button><div className="series-info"><button className="series-title" onClick={onOpen}>{series.title}</button><button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={15} /> : <Bookmark size={15} />}</button><p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '打开看看故事'}</p></div></article>;
 }
 
 export function DiscoverySkeleton() {
   return <div className="discovery-content" aria-label="正在准备发现片单"><div className="discovery-hero skeleton" /><section className="discovery-section"><div className="discovery-heading-skeleton skeleton" /><div className="discovery-hot-list">{Array.from({ length: 6 }, (_, i) => <div className="discovery-hot-skeleton skeleton" key={i} />)}</div></section></div>;
 }
 
-export default function Discovery({ items, genre, contentGender, history, favorites, reload, onOpen, onFavorite, onNavigate }: Props) {
+export default function Discovery({ items, genre, contentGender, history, favorites, reload, watchSignal, onOpen, onFavorite, onNavigate }: Props) {
   const gender = contentGenderFilter(contentGender), boardScope = `${genre}:${gender}`;
   const [boards, setBoards] = useState(() => ({ scope: boardScope, hot: cachedBoard('hot', genre, gender), new: cachedBoard('new', genre, gender) }));
   const current = boards.scope === boardScope ? boards : { scope: boardScope, hot: cachedBoard('hot', genre, gender), new: cachedBoard('new', genre, gender) };
@@ -47,6 +48,7 @@ export default function Discovery({ items, genre, contentGender, history, favori
     return () => { cancelled = true; clearTimeout(timer); };
   }, [genre, gender, boardScope, reload, retry]);
   const sections = discoverySections(items, current.hot.items, current.new.items);
+  const badges = useWatchBadges([...items, ...current.hot.items, ...current.new.items], watchSignal || '');
   useEffect(() => {
     const strip = latestStrip.current; if (!strip) return;
     const update = () => setStripNavigation({ left: strip.scrollLeft > 1, right: strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1 });
@@ -67,13 +69,13 @@ export default function Discovery({ items, genre, contentGender, history, favori
 
     <section className="discovery-section discovery-hot-section" aria-label="热播片单">
       <div className="discovery-section-heading"><div><h2><TrendingUp size={18} />正在热播</h2><p>从热播片单里，选一个想追的故事</p></div>{onNavigate && <button className="discovery-more" onClick={() => navigate('rank')}>完整榜单<ArrowRight size={14} /></button>}</div>
-      <div className="discovery-hot-list">{sections.hot.length ? sections.hot.map(series => <article className="discovery-hot-card" data-series-id={series.id} key={series.id}><button onClick={() => onOpen(series)} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} /><span className="discovery-hot-copy"><strong>{series.title}</strong><small>{series.tags?.slice(0, 2).join(' · ') || '打开剧集详情'}</small><em>{series.totalEpisodes > 0 ? `${series.totalEpisodes} 集` : '连载中'}</em></span></button><button className={`discovery-hot-favorite ${favorites.has(series.id) ? 'saved' : ''}`} onClick={() => onFavorite(series)} aria-label={`${favorites.has(series.id) ? '取消收藏' : '收藏'} ${series.title}`}>{favorites.has(series.id) ? <Check size={14} /> : <Bookmark size={14} />}</button></article>) : current.hot.loading ? Array.from({ length: 6 }, (_, i) => <div className="discovery-hot-skeleton skeleton" key={i} />) : <div className="discovery-section-empty">热播片单暂时没有可展示的作品<button onClick={() => setRetry(value => value + 1)}>重新读取<RefreshCw size={12} /></button></div>}</div>
+      <div className="discovery-hot-list">{sections.hot.length ? sections.hot.map(series => <article className="discovery-hot-card" data-series-id={series.id} key={series.id}><button onClick={() => onOpen(series)} aria-label={`查看 ${series.title}`}><Poster cover={series.cover} title={series.title} /><span className="discovery-hot-copy"><strong>{series.title}</strong><small>{series.tags?.slice(0, 2).join(' · ') || '打开剧集详情'}</small><em>{badges[series.id]?.watched ? (badges[series.id].finished ? '已看完' : `看到第${badges[series.id].episode}集`) : (series.totalEpisodes > 0 ? `${series.totalEpisodes} 集` : '连载中')}</em></span></button><button className={`discovery-hot-favorite ${favorites.has(series.id) ? 'saved' : ''}`} onClick={() => onFavorite(series)} aria-label={`${favorites.has(series.id) ? '取消收藏' : '收藏'} ${series.title}`}>{favorites.has(series.id) ? <Check size={14} /> : <Bookmark size={14} />}</button></article>) : current.hot.loading ? Array.from({ length: 6 }, (_, i) => <div className="discovery-hot-skeleton skeleton" key={i} />) : <div className="discovery-section-empty">热播片单暂时没有可展示的作品<button onClick={() => setRetry(value => value + 1)}>重新读取<RefreshCw size={12} /></button></div>}</div>
       {current.hot.error && <p className="discovery-board-warning">{sections.hot.length ? '已保留最近热播片单，' : ''}热播片单暂时未能更新。<button onClick={() => setRetry(value => value + 1)}>重试</button></p>}
     </section>
 
     <section className="discovery-section discovery-latest-section" aria-label="新上架片单">
       <div className="discovery-section-heading"><div><h2><Sparkles size={18} />新上架</h2><p>新故事陆续登场，看看这一批</p></div><div className="discovery-strip-actions">{onNavigate && <button className="discovery-more" onClick={() => navigate('browse')}>探索片库<ArrowRight size={14} /></button>}{(stripNavigation.left || stripNavigation.right) && <><button className="discovery-strip-arrow" aria-label="向左浏览新上架" disabled={!stripNavigation.left} onClick={() => latestStrip.current?.scrollBy({ left: -450, behavior: 'smooth' })}><ChevronLeft size={16} /></button><button className="discovery-strip-arrow" aria-label="向右浏览新上架" disabled={!stripNavigation.right} onClick={() => latestStrip.current?.scrollBy({ left: 450, behavior: 'smooth' })}><ChevronRight size={16} /></button></>}</div></div>
-      <div className="discovery-latest-strip" ref={latestStrip}>{sections.latest.length ? sections.latest.map(series => <PosterTile series={series} key={series.id} favorite={favorites.has(series.id)} onOpen={() => onOpen(series)} onFavorite={() => onFavorite(series)} />) : current.new.loading ? Array.from({ length: 6 }, (_, i) => <div className="discovery-new-skeleton" key={i}><div className="skeleton" /><span className="skeleton" /></div>) : <div className="discovery-section-empty">新上架片单暂时没有可展示的作品<button onClick={() => setRetry(value => value + 1)}>重新读取<RefreshCw size={12} /></button></div>}</div>
+      <div className="discovery-latest-strip" ref={latestStrip}>{sections.latest.length ? sections.latest.map(series => <PosterTile series={series} key={series.id} favorite={favorites.has(series.id)} badge={badges[series.id]} onOpen={() => onOpen(series)} onFavorite={() => onFavorite(series)} />) : current.new.loading ? Array.from({ length: 6 }, (_, i) => <div className="discovery-new-skeleton" key={i}><div className="skeleton" /><span className="skeleton" /></div>) : <div className="discovery-section-empty">新上架片单暂时没有可展示的作品<button onClick={() => setRetry(value => value + 1)}>重新读取<RefreshCw size={12} /></button></div>}</div>
       {current.new.error && <p className="discovery-board-warning">{sections.latest.length ? '已保留最近新剧片单，' : ''}新上架片单暂时未能更新。<button onClick={() => setRetry(value => value + 1)}>重试</button></p>}
     </section>
 

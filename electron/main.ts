@@ -13,7 +13,7 @@ import { readLegacy } from './migration';
 import { createUpdateFetch, readUpdateInfo, UpdateInstaller } from './updater';
 import {PipWindow} from './pip-window';
 import { applyProxyMode } from './proxy';
-import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Session, Settings } from '../shared/contracts';
+import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Session, Settings, WatchBadgeQuery } from '../shared/contracts';
 import { COVER_PROTOCOL, decodeCoverProxyUrl } from '../shared/cover-url';
 
 app.setName('红果桌面');
@@ -240,6 +240,7 @@ async function boot(){
     if(uid!=='local'){liveWrites.set(uid+':'+value.series.id,item.watchedAt);void pump();}
   });
   handle('history:query',(query:HistoryQuery={})=>store.historyPage(currentUid,query));
+  handle('history:badges',(items:WatchBadgeQuery[])=>store.historyBadges(currentUid,Array.isArray(items)?items:[]));
   handle('library:favorite',async(series:Series,desired?:boolean)=>{
     if(!series||typeof series.id!=='string'||!/^\d{8,24}$/.test(series.id)||desired!==undefined&&typeof desired!=='boolean')throw new Error('收藏参数不正确');
     const uid=currentUid,revision=identityRevision,key=revision+':'+series.id;
