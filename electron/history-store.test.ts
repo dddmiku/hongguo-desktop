@@ -40,13 +40,13 @@ describe('完整历史而非固定保留100条',()=>{
         { id: '7100000000000000003', title: '我家院子有棵通天树第三季', totalEpisodes: 30 },
         { id: '7100000000000000009', title: '别的剧', totalEpisodes: 30 },
       ]);
-      expect(out['7100000000000000001']).toMatchObject({ watched: true, episode: 30, totalEpisodes: 30, finished: true, season: 1, watchedSeasons: 2 });
-      expect(out['7100000000000000002']).toMatchObject({ watched: true, episode: 5, finished: false, season: 2, watchedSeasons: 2 });
-      expect(out['7100000000000000003']).toMatchObject({ watched: false, episode: 0, totalEpisodes: 30, finished: false, season: 3, watchedSeasons: 2 });
-      expect(out['7100000000000000009']).toMatchObject({ watched: true, season: 1, watchedSeasons: 1 });
+      expect(out['7100000000000000001']).toMatchObject({ watched: true, episode: 30, totalEpisodes: 30, finished: true, season: 1, watchedSeason: 2, multiSeason: true });
+      expect(out['7100000000000000002']).toMatchObject({ watched: true, episode: 5, finished: false, season: 2, watchedSeason: 2, multiSeason: true });
+      expect(out['7100000000000000003']).toMatchObject({ watched: false, episode: 0, totalEpisodes: 30, finished: false, season: 3, watchedSeason: 2, multiSeason: true });
+      expect(out['7100000000000000009']).toMatchObject({ watched: true, season: 1, watchedSeason: 1, multiSeason: false });
       s.remove('user-a', '7100000000000000002');
       const afterRemove = s.watchBadges('user-a', [{ id: '7100000000000000003', title: '我家院子有棵通天树第三季', totalEpisodes: 30 }]);
-      expect(afterRemove['7100000000000000003']).toMatchObject({ watched: false, watchedSeasons: 1 });
+      expect(afterRemove['7100000000000000003']).toMatchObject({ watched: false, watchedSeason: 1, multiSeason: true });
     } finally { s.close(); }
   });
 });

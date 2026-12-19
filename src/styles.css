@@ -144,7 +144,7 @@ button,a,input { touch-action:manipulation; }
 .card-watch-footer { position:absolute; left:8px; right:8px; bottom:8px; z-index:4; display:flex; align-items:center; justify-content:space-between; gap:5px; pointer-events:none; }
 .card-watch-state { flex-shrink:0; display:inline-flex; align-items:center; height:20px; padding:0 7px; border-radius:6px; background:rgba(10,10,14,.8); color:#fff; font-size:10px; font-weight:600; line-height:1; white-space:nowrap; backdrop-filter:blur(6px); }
 .card-watch-footer.finished .card-watch-state { background:rgba(var(--brand-rgb),.92); }
-.card-watch-progress { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#fff; font-size:10px; font-weight:500; text-shadow:0 1px 3px #000; }
+.card-watch-progress { min-width:0; margin-left:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#fff; font-size:10px; font-weight:500; text-shadow:0 1px 3px #000; }
 .card-watch-bar { position:absolute; left:0; right:0; bottom:0; height:2px; z-index:5; background:#ffffff22; pointer-events:none; }
 .card-watch-bar i { display:block; height:100%; background:var(--brand); }
 .feature-main .hero-tags>span.hero-watch-state { color:var(--brand); }

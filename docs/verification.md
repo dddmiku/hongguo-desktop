@@ -1,3 +1,16 @@
+# 1.5.38 观看徽标微调验收
+
+2026-12-19（Asia/Shanghai），Windows 10 x64。
+
+- `npm run verify`：类型检查通过，52 个测试文件、555/555 测试通过（更新卡片徽标用例：进行中不再渲染状态块、右上角为「看到第 N 季」、单季不显示该徽标）；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"` 85/85 通过。
+- 真实匿名 QA 档案实测（`_work/watch-badge-probe/result.json`、截图 `_work/watch-badge-probe/badges.png`）：
+  - 进行中的卡片只保留右下角「第3集/共70集」与进度条，页面中不再出现「看到第3集」状态块；
+  - 已看完的卡片仍显示「已看完」与「第200集/共200集」；
+  - 右上角显示「看到第3季」（同系列已看到的最新一季）、「看到第2季」，不再出现「看过 N 季」。
+- 既有回归：`qa-rank-session-race`、`qa-series-pagination` 通过（并行跑两个 Electron 回归时 `qa-series-pagination` 的刷新用例曾因时序抖动失败，单独重跑 9/9 通过）。
+- 最终安装器 `release/hongguo-1.5.38-setup.exe` 为 **267,962,989 字节**，SHA-256 **`6daa71c4007f60ff14bb431c02b8ee584fd1e962555043c272d5182c83e34a18`**；`tools/publish.py verify_installer` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 本轮未执行正式用户档案覆盖安装；徽标验证使用公开匿名 QA 档案，不含账号、Cookie、Token 或设备身份。
+
 # 1.5.37 片单观看徽标验收
 
 2026-12-19（Asia/Shanghai），Windows 10 x64。

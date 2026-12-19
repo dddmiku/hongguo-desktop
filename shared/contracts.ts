@@ -13,7 +13,7 @@ export interface SeriesDetail { series: Series; episodes: Episode[]; }
 export interface NextSeason { seriesId:string; status:'found'|'none'|'ambiguous'; season:number|null; nextSeason:number|null; next:Series|null; source:'official'|'title'|null; firstEpisode:number|null; }
 export interface SeasonOverview {seriesId:string;status:'found'|'single'|'ambiguous';source:'official'|'title'|null;currentSeason:number|null;seasons:{season:number;series:Series}[];complete?:boolean;warning?:string;}
 export interface HistoryItem { series: Series; episode: number; position: number; duration: number; watchedAt: number; uid: string; }
-export interface WatchBadge { watched: boolean; episode: number; totalEpisodes: number; finished: boolean; season: number; watchedSeasons: number; }
+export interface WatchBadge { watched: boolean; episode: number; totalEpisodes: number; finished: boolean; season: number; watchedSeason: number; multiSeason: boolean; }
 export interface WatchBadgeQuery { id: string; title: string; totalEpisodes?: number; }
 export type ProxyMode = 'direct' | 'system';
 export type ContentGender = 'all' | 'male' | 'female';

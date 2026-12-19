@@ -82,11 +82,13 @@ export class HistoryStore {
       if (row) { try { series = JSON.parse(String(row.series_json)); } catch { series = null; } }
       const info = parseSeasonTitle(series?.title || query.title);
       const familyKey = info.base.normalize('NFKC').toLowerCase();
-      const watchedSeasons = familyKey ? (families.get(familyKey)?.size || 0) : 0;
+      const known = familyKey ? families.get(familyKey) : undefined;
+      const watchedSeason = known && known.size ? Math.max(...known) : 0;
+      const multiSeason = Math.max(info.season, ...(known || [])) >= 2;
       const storedTotal = Number(series?.totalEpisodes);
       const totalEpisodes = Number.isFinite(storedTotal) && storedTotal > 0 ? Math.floor(storedTotal) : (query.totalEpisodes || 0);
       if (!row) {
-        out[id] = { watched: false, episode: 0, totalEpisodes, finished: false, season: info.season, watchedSeasons };
+        out[id] = { watched: false, episode: 0, totalEpisodes, finished: false, season: info.season, watchedSeason, multiSeason };
         continue;
       }
       out[id] = {
@@ -95,7 +97,8 @@ export class HistoryStore {
         totalEpisodes,
         finished: Number(row.finished) === 1,
         season: info.season,
-        watchedSeasons: Math.max(watchedSeasons, 1),
+        watchedSeason: Math.max(watchedSeason, info.season),
+        multiSeason: multiSeason || info.season >= 2,
       };
     }
     return out;
