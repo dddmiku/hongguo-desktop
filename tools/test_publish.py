@@ -1,4 +1,14 @@
-"""Offline release resumption tests; never read credentials or access GitHub."""
+"""离线测试发布预检、草稿续传、热更新包字段与清单写入。
+
+主题：tools/publish.py 的 GitHub 发布合同。
+
+参考来源：tools/test_publish.py 既有安全断言与 2026-12-19 热更新发布要求。
+
+流程：构造本地安装包和热更新源目录 → mock GitHub API → 验证预检/上传/
+续传/拒绝覆盖 → 断言 latest.json、SHA256SUMS.txt 与发布资产一致。
+
+参数与依赖：仅使用 Python 标准库；测试不读取凭据、不访问 GitHub。
+"""
 import copy
 import hashlib
 import importlib.util
@@ -86,6 +96,16 @@ class PublishTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.asset = self.root / "hongguo-1.1.0-setup.exe"
         self.asset.write_bytes(b"synthetic-installer")
+        (self.root / "package.json").write_text(json.dumps({
+            "version": "1.1.0", "devDependencies": {"electron": "45.4.1"}}), encoding="utf-8")
+        (self.root / "runtime-manifest.json").write_text(json.dumps({
+            "version": "1.0.0", "sha256": "a" * 64, "size": 1}), encoding="utf-8")
+        for rel, data in (("out/main.cjs", b"main bundle"), ("out/preload.cjs", b"preload bundle"),
+                          ("dist/index.html", b"<html></html>"), ("service/gateway.py", b"print('ok')"),
+                          ("assets/icon.png", b"png icon")):
+            target = self.root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
         self.source_copies = {}
         for packaged_name, source_path in P.LICENSE_RESOURCES.items():
             target = self.root / source_path
@@ -118,7 +138,8 @@ class PublishTests(unittest.TestCase):
     def local_release(self):
         (self.root / "docs").mkdir()
         (self.root / "docs/release-notes.md").write_text("红果桌面 1.1.0 · 测试\n", encoding="utf-8")
-        (self.root / "runtime-manifest.json").write_text(json.dumps({"version": "1.0.0"}), encoding="utf-8")
+        (self.root / "runtime-manifest.json").write_text(json.dumps({
+            "version": "1.0.0", "sha256": "a" * 64, "size": 1}), encoding="utf-8")
         old = self.root / "release" / self.asset.name
         old.parent.mkdir()
         old.write_bytes(b"old build")
@@ -547,7 +568,8 @@ class PublishTests(unittest.TestCase):
         current_notes = "红果桌面 1.1.0 · 2026-11-18 · 评论加载修复\n\n- 修复当前版本评论加载。\n\n下载 hongguo-1.1.0-setup.exe 覆盖安装。"
         old_notes = "红果桌面 1.0.0 · 2026-11-16 · 播放优化\n\n- 旧版本播放调整。\n\n下载 hongguo-1.0.0-setup.exe 覆盖安装。"
         (self.root / "docs/release-notes.md").write_text(current_notes + "\n\n" + old_notes, encoding="utf-8")
-        (self.root / "runtime-manifest.json").write_text(json.dumps({"version": "1.0.0"}), encoding="utf-8")
+        (self.root / "runtime-manifest.json").write_text(json.dumps({
+            "version": "1.0.0", "sha256": "a" * 64, "size": 1}), encoding="utf-8")
         tv = {"version": "1.0.9", "url": "https://github.com/fixture/tv.apk", "sha256": "a" * 64, "size": 900}
         previous = {"version": "1.9.10", "platforms": {"android-tv": tv, "windows-x86_64": {"version": "1.9.10"}}}
         old = copy.deepcopy(previous)
@@ -566,11 +588,23 @@ class PublishTests(unittest.TestCase):
         self.assertNotIn("红果桌面 1.0.0", feed["notes"])
         self.assertNotIn("hongguo-1.0.0-setup.exe", make.call_args.args[2])
         self.assertIn("/v1.1.0/hongguo-1.1.0-setup.exe", feed["platforms"]["windows-x86_64"]["url"])
+        hot_name = "hongguo-hot-1.1.0.zip"
+        hot_path = self.root / hot_name
+        hot_digest = hashlib.sha256(hot_path.read_bytes()).hexdigest()
+        platform = feed["platforms"]["windows-x86_64"]
+        self.assertEqual(platform["runtimeKey"], P.hot_runtime_key(self.root))
+        self.assertEqual(platform["hot"], {
+            "protocol": 1, "version": "1.1.0",
+            "url": "https://github.com/" + P.REPO + "/releases/download/v1.1.0/" + hot_name,
+            "sha256": hot_digest, "size": hot_path.stat().st_size,
+        })
         self.assertEqual(previous, old)
         self.assertEqual(make.call_args.args[0],P.REPO)
         self.assertEqual([asset.name for asset in make.call_args.args[1]], [
-            "hongguo-1.1.0-setup.exe", "latest.json", "SHA256SUMS.txt"
+            "hongguo-1.1.0-setup.exe", "hongguo-hot-1.1.0.zip", "latest.json", "SHA256SUMS.txt"
         ])
+        sums = (self.root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+        self.assertIn(hot_digest + "  " + hot_name, sums)
 
     def test_current_release_notes_selects_requested_version_between_other_versions(self):
         notes = self.root / "release-notes.md"

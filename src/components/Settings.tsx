@@ -1,9 +1,11 @@
-import { CheckCircle2, Download, ExternalLink, FolderCheck, HardDrive, Info, Keyboard, Monitor, Moon, Network, RefreshCw, ShieldCheck, Sparkles, Sun, Trash2, X } from 'lucide-react';
+import { CheckCircle2, ExternalLink, FolderCheck, HardDrive, Info, Keyboard, Monitor, Moon, Network, RefreshCw, ShieldCheck, Sparkles, Sun, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { CacheStatus, Health, Settings as Preferences, UpdateInfo, UpdateTask } from '../../shared/contracts';
 import { APP_VERSION, REPOSITORY } from '../../shared/meta';
 import { Switch, bytes, message } from './ui';
 import { PlayerShortcutGuide } from './PlayerShortcuts';
+import { fullUpdateRequest } from './update-copy';
+import { UpdateCard, UpdateProgress } from './UpdatePanel';
 
 const displayShortcut = (value: string) => value.replace(/CommandOrControl/g, 'Ctrl');
 function shortcut(value: string): string | null {
@@ -16,7 +18,7 @@ function shortcut(value: string): string | null {
 
 export default function Settings({ settings, onChange, notify }: { settings: Preferences; onChange: (patch: Partial<Preferences>) => Promise<void>; notify: (text: string) => void }) {
   const [cache, setCache] = useState<CacheStatus | null>(null), [health, setHealth] = useState<Health | null>(null), [cacheBusy, setCacheBusy] = useState(false), [confirmClear, setConfirmClear] = useState(false);
-  const [checking, setChecking] = useState(false), [update, setUpdate] = useState<UpdateInfo | null>(null), [checked, setChecked] = useState(false), [task, setTask] = useState<UpdateTask | null>(null), [downloadBusy, setDownloadBusy] = useState(false);
+  const [checking, setChecking] = useState(false), [update, setUpdate] = useState<UpdateInfo | null>(null), [checked, setChecked] = useState(false), [task, setTask] = useState<UpdateTask | null>(null), [downloadMode, setDownloadMode] = useState<'hot' | 'full' | null>(null);
   const [bossKey, setBossKey] = useState(displayShortcut(settings.bossKey)), [diagnostic, setDiagnostic] = useState(''), [exporting, setExporting] = useState(false), [error, setError] = useState('');
   const [proxyBusy, setProxyBusy] = useState(false);
   const proxyMode = settings.proxyMode || 'direct';
@@ -28,13 +30,13 @@ export default function Settings({ settings, onChange, notify }: { settings: Pre
   const saveShortcut = () => { const value = shortcut(bossKey); if (!value) { setError('快捷键格式不正确，例如 Ctrl+Shift+B、Alt+B。'); return; } save({ bossKey: value }); };
   const clear = async () => { setCacheBusy(true); setError(''); try { const data = await window.hongguo.request<CacheStatus>('/media/cache/clear', { method: 'POST' }); setCache(data); setConfirmClear(false); notify('闲置播放缓存已清理'); } catch (e) { setError(message(e)); } finally { setCacheBusy(false); } };
   const checkUpdate = async () => { setChecking(true); setError(''); try { setUpdate(await window.hongguo.checkUpdate()); setChecked(true); } catch (e) { setError(message(e)); } finally { setChecking(false); } };
-  const download = async () => {
-    if (!update?.available || downloadBusy) return;
-    setDownloadBusy(true);
+  const download = async (hot: boolean) => {
+    if (!update?.available || downloadMode) return;
+    setDownloadMode(hot ? 'hot' : 'full');
     setError('');
-    try { await window.hongguo.downloadUpdate(update); }
+    try { await window.hongguo.downloadUpdate(hot ? update : fullUpdateRequest(update)); }
     catch (error) { setError(message(error)); }
-    finally { setDownloadBusy(false); }
+    finally { setDownloadMode(null); }
   };
   const exportDiagnostic = async () => { setExporting(true); try { const path = await window.hongguo.exportDiagnostics(); if (path) { setDiagnostic(path); notify('诊断文件已导出'); } } catch (e) { setError(message(e)); } finally { setExporting(false); } };
   const reconnect = async () => { try { setHealth(await window.hongguo.request<Health>('/health')); notify('播放服务状态已更新'); } catch (e) { setError(message(e)); } };
@@ -51,6 +53,6 @@ export default function Settings({ settings, onChange, notify }: { settings: Pre
       <PlayerShortcutGuide/>
     </section>
     <section className="settings-section"><div className="settings-section-heading"><ShieldCheck size={21} /><div><h2>服务与诊断</h2><p>播放遇到问题时，导出诊断信息帮助排查。</p></div></div><div className="setting-row"><div><h3 className="service-state"><span className={`status-dot ${health?.ok ? 'online' : ''}`} />{health?.ok ? '播放服务已连接' : health ? '播放服务暂未连接' : '正在检查播放服务'}</h3><p>{health ? health.error || (health.signer ? '本地服务与签名服务均已就绪' : '签名服务尚未就绪，请检查连接') : '读取本机服务状态'}</p></div><button className="btn secondary" onClick={reconnect}><RefreshCw size={15} />检查连接</button></div><div className="setting-row"><div><h3>导出诊断文件</h3><p>包含版本、服务状态和运行日志。</p></div><button className="btn secondary" onClick={exportDiagnostic} disabled={exporting}><FolderCheck size={16} />{exporting ? '正在导出…' : '导出诊断'}</button></div>{diagnostic && <p className="diagnostic-path"><CheckCircle2 size={15} />已保存到：{diagnostic}</p>}</section>
-    <section className="settings-section"><div className="settings-section-heading"><Info size={21} /><div><h2>关于红果桌面</h2><p>从源码构建的全新桌面客户端。</p></div></div><div className="setting-row"><div><h3>当前版本 {health?.version || APP_VERSION}</h3><p>{checking ? '正在检查最新版本…' : checked ? update?.available ? `发现新版本 ${update.version}` : '已经是最新版本' : '更新前保留本地记录与偏好。'}</p></div><button className="btn secondary" disabled={checking} onClick={checkUpdate}><RefreshCw size={16} className={checking ? 'spin' : ''} />{checking ? '检查中…' : '检查更新'}</button></div>{update?.available && <div className="update-card"><div><h3>红果桌面 {update.version}</h3><p>{update.notes || '有新版本可供下载。'}</p></div><button className="btn primary" onClick={download} disabled={downloadBusy}><Download size={16} />{downloadBusy ? '正在下载…' : '下载新版'}</button></div>}{task && <div className="update-progress" role="status"><div><span>{task.phase === 'done' ? '下载完成' : task.phase === 'error' ? '下载失败' : '正在下载更新'}</span><span>{bytes(task.downloaded)}{task.total ? ` / ${bytes(task.total)}` : ''}</span></div><progress max={task.total || 1} value={task.downloaded} />{task.error && <p className="inline-error">{task.error}</p>}</div>}<div className="setting-row"><div><h3>项目与反馈</h3><p>查看发行说明，反馈使用中遇到的问题。</p></div><button className="btn secondary" onClick={() => void window.hongguo.openExternal(REPOSITORY).catch(e => setError(message(e)))}><ExternalLink size={16} />打开项目</button></div><div className="setting-row"><div><h3>完全退出应用</h3><p>退出主窗口和本地播放服务。</p></div><button className="btn secondary" onClick={() => void window.hongguo.window('quit')}><X size={16} />退出程序</button></div></section>
+    <section className="settings-section"><div className="settings-section-heading"><Info size={21} /><div><h2>关于红果桌面</h2><p>从源码构建的全新桌面客户端。</p></div></div><div className="setting-row"><div><h3>当前版本 {health?.version || APP_VERSION}</h3><p>{checking ? '正在检查最新版本…' : checked ? update?.available ? `发现新版本 ${update.version}` : '已经是最新版本' : '更新前保留本地记录与偏好。'}</p></div><button className="btn secondary" disabled={checking} onClick={checkUpdate}><RefreshCw size={16} className={checking ? 'spin' : ''} />{checking ? '检查中…' : '检查更新'}</button></div>{update?.available && <UpdateCard update={update} downloadMode={downloadMode} onDownload={download} />}{task && <UpdateProgress task={task} />}<div className="setting-row"><div><h3>项目与反馈</h3><p>查看发行说明，反馈使用中遇到的问题。</p></div><button className="btn secondary" onClick={() => void window.hongguo.openExternal(REPOSITORY).catch(e => setError(message(e)))}><ExternalLink size={16} />打开项目</button></div><div className="setting-row"><div><h3>完全退出应用</h3><p>退出主窗口和本地播放服务。</p></div><button className="btn secondary" onClick={() => void window.hongguo.window('quit')}><X size={16} />退出程序</button></div></section>
   </div>{error && <p className="inline-error settings-error" role="alert">{error}</p>}</div>;
 }

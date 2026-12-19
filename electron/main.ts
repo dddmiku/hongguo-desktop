@@ -15,6 +15,8 @@ import {PipWindow} from './pip-window';
 import { applyProxyMode } from './proxy';
 import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Session, Settings, WatchBadgeQuery } from '../shared/contracts';
 import { COVER_PROTOCOL, decodeCoverProxyUrl } from '../shared/cover-url';
+import { APP_VERSION } from '../shared/meta';
+import { markHotBootOkFromEnv } from './hot-state';
 
 app.setName('红果桌面');
 protocol.registerSchemesAsPrivileged([{
@@ -70,7 +72,8 @@ const ensureInitialLibrarySync=()=>{
   if(currentUid==='local'||quitting||initializedLibraryRevision===identityRevision)return;
   initializedLibraryRevision=identityRevision;void librarySync.request().catch(()=>{});
 };
-function windowIcon(){return nativeImage.createFromPath(path.join(app.getAppPath(),'assets','icon.png'));}
+const activeAppRoot=()=>process.env.HG_HOT_ROOT||app.getAppPath();
+function windowIcon(){return nativeImage.createFromPath(path.join(activeAppRoot(),'assets','icon.png'));}
 function setBossKey(settings:Settings){globalShortcut.unregisterAll();if(settings.bossKey){const ok=globalShortcut.register(settings.bossKey,()=>{if(window.isVisible()&&window.isFocused())window.hide();else{window.show();window.focus();}});if(!ok)throw new Error('老板键已被其他程序占用，请换一组快捷键');}}
 function assertSender(event:Electron.IpcMainInvokeEvent){if(event.sender!==window.webContents)throw new Error('无效请求来源');}
 const allowed=/^\/(health|catalog\/(home|search(?:\/suggestions)?|rank|browse|filters|comments|danmaku|series\/\d+(?:\/(next-season|seasons|enrichment))?)|account\/(session|send-code|login|logout|history|favorites|progress|favorite|mfa\/(send|verify)|qr(?:\/[a-f0-9]{32})?)|media\/(session(?:\/[a-zA-Z0-9_-]+)?|cache(?:\/(clear|settings))?))(\?[^\r\n#]*)?$/;
@@ -113,7 +116,8 @@ async function pump(){
   }}finally{pumping=false;}
 }
 async function boot(){
-  const root=app.isPackaged?path.join(process.resourcesPath,'service'):path.join(app.getAppPath(),'service');
+  const appRoot=activeAppRoot();
+  const root=process.env.HG_HOT_ROOT?path.join(appRoot,'service'):app.isPackaged?path.join(process.resourcesPath,'service'):path.join(appRoot,'service');
   const runtime=app.isPackaged?path.join(process.resourcesPath,'runtime'):path.join(app.getAppPath(),'runtime');
   const data=process.env.HG_TEST_DATA_DIR||app.getPath('userData');await fs.mkdir(data,{recursive:true});
   store=new Store(path.join(data,'library.json'));await store.load();
@@ -277,7 +281,7 @@ async function boot(){
   handle('external:open',async(url:string)=>{const u=new URL(url);if(u.protocol!=='https:'||!['github.com','gh-proxy.com'].includes(u.hostname))throw new Error('不支持的链接');await shell.openExternal(url);});
   handle('diagnostics:export',async()=>{const source=await supervisor.diagnostics();const choice=await dialog.showSaveDialog(window,{title:'导出诊断',defaultPath:'红果桌面-诊断.jsonl'});if(choice.canceled||!choice.filePath)return '';const events=[...(await playbackDiagnostics.read()),...(await playbackDiagnostics.readLatestFailure())];await fs.writeFile(choice.filePath,(await fs.readFile(source,'utf8'))+'\n'+events.map(event=>JSON.stringify(event)).join('\n'),'utf8');return choice.filePath;});
   const updateFetch = createUpdateFetch(net);
-  const updater = new UpdateInstaller(path.join(data, 'updates'), app.getVersion(), task => {
+  const updater = new UpdateInstaller(path.join(data, 'updates'), APP_VERSION, task => {
     if (!window.isDestroyed()) window.webContents.send('update:progress', task);
   }, async file => {
     if (window.isDestroyed()) return;
@@ -288,15 +292,29 @@ async function boot(){
       if (error) throw new Error('无法启动安装程序');
       app.quit();
     }
-  }, updateFetch);
-  handle('update:check', () => readUpdateInfo(app.getVersion(), updateFetch));
+  }, updateFetch, {
+    hotRoot: path.join(data, 'hot'),
+    confirmRestart: async version => {
+      if (window.isDestroyed()) return;
+      const confirm = await dialog.showMessageBox(window, { type: 'question', buttons: ['立即重启', '稍后重启'],
+        defaultId: 0, cancelId: 1, title: '热更新已准备好', message: `红果桌面 ${version} 的热更新包已通过校验，重启后生效。` });
+      if (confirm.response === 0 && !quitting) {
+        app.relaunch();
+        app.quit();
+      }
+    },
+  });
+  handle('update:check', () => readUpdateInfo(APP_VERSION, updateFetch));
   handle('update:download', info => updater.download(info));
+  ipcMain.on('boot:ready', event => {
+    if (window && !window.isDestroyed() && event.sender === window.webContents) markHotBootOkFromEnv();
+  });
   nativeTheme.themeSource=store.settings().theme;if(!backgroundQA)try{setBossKey(store.settings());}catch{}
-  await window.loadFile(path.join(app.getAppPath(),'dist','index.html'));
+  await window.loadFile(path.join(appRoot,'dist','index.html'));
   void supervisor.start().then(()=>initializeServiceState()).catch(()=>{});
   const timer=setInterval(()=>void pump(),5000);timer.unref();
 }
-if(!app.requestSingleInstanceLock())app.quit();else{
+function startPrimaryInstance(){
   app.on('second-instance',()=>{if(window){window.show();window.focus();}});
   app.whenReady().then(boot).catch(async(error)=>{if(!startHidden)await dialog.showMessageBox({type:'error',message:'客户端启动失败',detail:String(error.message)});else console.error('客户端启动失败：',String(error.message));app.quit();});
   app.on('before-quit',event=>{if(quitting)return;event.preventDefault();quitting=true;librarySync?.dispose();historySync?.reset();globalShortcut.unregisterAll();
@@ -307,3 +325,6 @@ if(!app.requestSingleInstanceLock())app.quit();else{
   });
   app.on('window-all-closed',()=>{if(!store?.settings().closeToTray)app.quit();});
 }
+if(process.env.HG_SINGLE_INSTANCE_OWNED==='1')startPrimaryInstance();
+else if(!app.requestSingleInstanceLock())app.quit();
+else{process.env.HG_SINGLE_INSTANCE_OWNED='1';startPrimaryInstance();}

@@ -1,4 +1,18 @@
-"""Verify a published Windows build against its original acceptance record."""
+"""Verify a published Windows build against its original acceptance record.
+
+主题：hongguo-desktop 当前公开版本的安装包、热更新 ZIP、latest.json 与
+SHA256SUMS.txt 逐字节验收。
+
+参考来源：tools/publish.py 的发布资产与清单格式、tools/build-hot.py 的热更新
+清单校验，以及 2026-12-19 热更新发布验收要求。
+
+流程：本地预检并重建期望资产 → 核对公开 release 标签、资产列表和源码标签 →
+逐项校验大小与 SHA-256 → 下载并比对安装包、热更新包、更新清单和校验清单 →
+输出 JSON 验收结果。
+
+参数与依赖：--installer、--sha256、--source-commit 必须来自同一份构建验收记录；
+依赖 Python 标准库、本地 Git 与 GitHub API。
+"""
 import argparse
 import hashlib
 import json
@@ -115,7 +129,16 @@ def verify(installer, sha256, source_commit):
         raise RuntimeError('发布资产列表无效')
     publish._reject_extra_assets(remote_assets, {path.name for path in assets} | {'latest.json', 'SHA256SUMS.txt'})
     verify_tag(tag, source_commit, secret)
-    platform = {'version': version, 'sha256': digest, 'size': size, 'url': base + local.name}
+    hot_matches = [path for path in assets if path.name == publish.hot_asset_name(version)]
+    if len(hot_matches) != 1:
+        raise RuntimeError('热更新包未包含在当前验收资产中')
+    hot_local = hot_matches[0]
+    hot_manifest = publish.verify_hot_archive(hot_local, expected_version=version)
+    platform = {'version': version, 'sha256': digest, 'size': size, 'url': base + local.name,
+                'runtimeKey': hot_manifest['runtimeKey'],
+                'hot': {'protocol': hot_manifest['protocol'], 'version': version,
+                        'url': base + hot_local.name, 'sha256': digests[hot_local.name],
+                        'size': hot_local.stat().st_size}}
     expected_feed = {'version': version, 'sha256': digest, 'notes': notes,
                      'platforms': {'windows-x86_64': platform},
                      'migration': {'repository': REPOSITORY, 'preservesLegacyData': True}}
@@ -138,6 +161,7 @@ def verify(installer, sha256, source_commit):
     return {'repository': publish.REPO, 'tag': tag, 'version': version, 'sourceCommit': source_commit,
             'bytes': size, 'sha256': digest, 'downloadAndFeedVerified': True,
             'checksumsVerified': True, 'deliveryAssetsVerified': len(assets),
+            'hotArchiveVerified': True,
             'runtimeArchiveVerified': any(path.name == 'runtime-win-x64.zip' for path in assets)}
 
 

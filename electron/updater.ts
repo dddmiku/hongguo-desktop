@@ -3,11 +3,15 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Net } from 'electron';
-import type { UpdateInfo, UpdateTask } from '../shared/contracts';
+import type { UpdateHot, UpdateInfo, UpdateTask } from '../shared/contracts';
+import { HOT_MAX_BYTES, HOT_PROTOCOL, HOT_SHA256_PATTERN, HOT_VERSION_PATTERN, newerVersion } from '../shared/hot';
+import { HOT_RUNTIME_KEY } from '../shared/hot-runtime';
 import { REPOSITORY } from '../shared/meta';
+import { installHotArchive } from './hot-install';
 
-const versionPattern = /^\d+(?:\.\d+){1,3}$/;
+const versionPattern = HOT_VERSION_PATTERN;
 const maxInstallerBytes = 300 * 1024 * 1024;
+const maxHotBytes = HOT_MAX_BYTES;
 const assetRoutes = ['https://v4.gh-proxy.org/', 'https://gh-proxy.org/', ''];
 const feedUrl = REPOSITORY + '/releases/latest/download/latest.json';
 const trustedFeedOrigins = new Set(['https://github.com', 'https://release-assets.githubusercontent.com']);
@@ -20,18 +24,74 @@ function installerUrl(version: string) {
   return REPOSITORY + '/releases/download/v' + version + '/hongguo-' + version + '-setup.exe';
 }
 
+function hotUrl(version: string) {
+  return REPOSITORY + '/releases/download/v' + version + '/hongguo-hot-' + version + '.zip';
+}
+
 function validAsset(info: UpdateInfo) {
   return typeof info?.version === 'string' && versionPattern.test(info.version) &&
     info.url === installerUrl(info.version) && typeof info.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(info.sha256);
 }
 
-function newerVersion(version: string, current: string) {
-  const next = version.split('.').map(Number), previous = current.split('.').map(Number);
-  for (let i = 0; i < Math.max(next.length, previous.length); i++) {
-    const difference = (next[i] ?? 0) - (previous[i] ?? 0);
-    if (difference) return difference > 0;
+function validHotShape(value: unknown): value is UpdateHot {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const hot = value as Partial<UpdateHot> & Record<string, unknown>;
+  return typeof hot.version === 'string' && versionPattern.test(hot.version)
+    && hot.url === hotUrl(hot.version)
+    && typeof hot.sha256 === 'string' && HOT_SHA256_PATTERN.test(hot.sha256)
+    && Number.isSafeInteger(hot.size) && Number(hot.size) > 0 && Number(hot.size) <= maxHotBytes
+    && Number.isSafeInteger(hot.protocol) && Number(hot.protocol) > 0;
+}
+
+function validHot(hot: unknown, version: string): hot is UpdateHot {
+  return validHotShape(hot) && hot.version === version && hot.protocol === HOT_PROTOCOL;
+}
+
+function parseUpdatePlatform(info: UpdateInfo, platform: Record<string, unknown> | undefined): UpdateInfo {
+  if (!platform || typeof platform !== 'object' || Array.isArray(platform)) return info;
+  const result: UpdateInfo = { ...info };
+  if (platform.size !== undefined) {
+    if (!Number.isSafeInteger(platform.size) || Number(platform.size) <= 0 || Number(platform.size) > maxInstallerBytes) {
+      throw new UntrustedUpdateFeed('Invalid update feed');
+    }
+    result.size = Number(platform.size);
   }
-  return false;
+  if (platform.runtimeKey === undefined && platform.hot === undefined) return result;
+  if (typeof platform.runtimeKey !== 'string' || !HOT_SHA256_PATTERN.test(platform.runtimeKey)) {
+    throw new UntrustedUpdateFeed('Invalid update feed');
+  }
+  const runtimeMatches = platform.runtimeKey.toLowerCase() === HOT_RUNTIME_KEY;
+  if (platform.hot !== undefined) {
+    if (!platform.hot || typeof platform.hot !== 'object' || Array.isArray(platform.hot)) {
+      throw new UntrustedUpdateFeed('Invalid update feed');
+    }
+    const protocol = (platform.hot as Record<string, unknown>).protocol;
+    if (!Number.isSafeInteger(protocol) || Number(protocol) <= 0) throw new UntrustedUpdateFeed('Invalid update feed');
+    if (Number(protocol) !== HOT_PROTOCOL) {
+      result.fullRequired = true;
+      result.fullReason = runtimeMatches
+        ? '本次更新包含启动组件变化，必须下载完整安装包进行更新。'
+        : '本次更新包含运行组件变化，必须下载完整安装包进行更新。';
+      return result;
+    }
+  }
+  if (platform.hot === undefined) {
+    result.fullRequired = true;
+    result.fullReason = runtimeMatches
+      ? '本次更新暂未提供热更新包，必须下载完整安装包进行更新。'
+      : '本次更新包含运行组件变化，必须下载完整安装包进行更新。';
+    return result;
+  }
+  if (!validHotShape(platform.hot)) throw new UntrustedUpdateFeed('Invalid update feed');
+  const hot = platform.hot;
+  if (!runtimeMatches) {
+    result.fullRequired = true;
+    result.fullReason = '本次更新包含运行组件变化，必须下载完整安装包进行更新。';
+    return result;
+  }
+  if (hot.version !== info.version) throw new UntrustedUpdateFeed('Invalid update feed');
+  result.hot = { ...hot, sha256: hot.sha256.toLowerCase() };
+  return result;
 }
 
 /** Chromium honors the desktop network configuration. Its fetch URL is not reliable,
@@ -43,7 +103,8 @@ export function createUpdateFetch(network: Pick<Net, 'request' | 'fetch'>): type
       const canonical = assetRoutes.map(prefix => prefix && source.startsWith(prefix) ? source.slice(prefix.length) : source)
         .find(value => value.startsWith(REPOSITORY + '/releases/download/v'));
       const version = canonical?.slice((REPOSITORY + '/releases/download/v').length).split('/')[0];
-      if (!canonical || !version || !versionPattern.test(version) || canonical !== installerUrl(version)) {
+      if (!canonical || !version || !versionPattern.test(version)
+          || (canonical !== installerUrl(version) && canonical !== hotUrl(version))) {
         return Promise.reject(new UntrustedUpdateFeed('无效更新下载地址'));
       }
       return network.fetch(input instanceof URL ? input.href : input, { ...init, credentials: 'omit' });
@@ -136,7 +197,8 @@ export async function readUpdateInfo(current: string, request: typeof fetch = fe
       sha256: platform?.sha256 ?? feed.sha256 ?? '',
     };
     if (!validAsset(info)) throw new UntrustedUpdateFeed('Invalid update feed');
-    return { ...info, available: newerVersion(info.version, current), sha256: info.sha256.toLowerCase() };
+    const parsed = parseUpdatePlatform(info, platform);
+    return { ...parsed, available: newerVersion(parsed.version, current), sha256: parsed.sha256.toLowerCase() };
   } catch (error) {
     // Invalid origins/hashes fail closed. Only official availability failures may
     // use GitHub API metadata; a mirror never supplies the executable digest.
@@ -165,8 +227,15 @@ export async function readUpdateInfo(current: string, request: typeof fetch = fe
   }
 }
 
+export interface UpdateInstallerOptions {
+  hotRoot?: string;
+  confirmRestart?: (version: string) => Promise<void>;
+}
+
 export class UpdateInstaller {
   private downloading = false;
+  private hotRoot: string;
+  private confirmRestart: (version: string) => Promise<void>;
 
   constructor(
     private directory: string,
@@ -174,27 +243,83 @@ export class UpdateInstaller {
     private report: (task: UpdateTask) => void,
     private confirmInstall: (file: string) => Promise<void>,
     private request: typeof fetch = fetch,
-  ) {}
+    options: UpdateInstallerOptions = {},
+  ) {
+    this.hotRoot = options.hotRoot ?? path.join(path.dirname(directory), 'hot');
+    this.confirmRestart = options.confirmRestart ?? (async () => {});
+  }
 
   async download(info: UpdateInfo) {
     if (this.downloading) throw new Error('正在下载，请稍候');
     if (!validAsset(info)) throw new Error('更新信息不完整，请重新检查更新');
+    const hotRequested = info.hot !== undefined;
+    if (hotRequested && !validHot(info.hot, info.version)) throw new Error('更新信息不完整，请重新检查更新');
     this.downloading = true;
-    const dest = path.join(this.directory, 'hongguo-update.exe');
-    const part = dest + '.part';
-    let needsCleanup = false;
+    const tag = hotRequested ? { hot: true } : {};
     try {
       const latest = await readUpdateInfo(this.currentVersion, this.request);
-      if (!latest.available || latest.url !== info.url || latest.sha256 !== info.sha256.toLowerCase()) {
+      if (!latest.available || latest.version !== info.version || latest.url !== info.url
+          || latest.sha256 !== info.sha256.toLowerCase()) {
         throw new Error('更新版本已变化，请重新检查更新');
       }
+      if (info.hot) {
+        const hot = info.hot;
+        if (!latest.hot || latest.hot.version !== hot.version || latest.hot.url !== hot.url
+            || latest.hot.sha256 !== hot.sha256.toLowerCase() || latest.hot.size !== hot.size
+            || latest.hot.protocol !== hot.protocol) {
+          throw new Error('更新版本已变化，请重新检查更新');
+        }
+        await this.downloadHot(hot);
+        this.report({ phase: 'done', downloaded: 1, total: 1, hot: true });
+        await this.confirmRestart(latest.version);
+        return;
+      }
+
+      const dest = path.join(this.directory, 'hongguo-update.exe');
+      const part = dest + '.part';
       try { await fs.mkdir(this.directory, { recursive: true }); }
       catch { throw new Error('无法写入更新目录，请检查磁盘空间后重试'); }
-      needsCleanup = true;
       let success = false;
+      try {
+        for (const prefix of assetRoutes) {
+          try {
+            await this.downloadAsset(prefix + latest.url, latest.sha256, part);
+            await fs.rename(part, dest);
+            success = true;
+            break;
+          } catch {
+            await fs.rm(part, { force: true });
+          }
+        }
+      } finally {
+        await fs.rm(part, { force: true }).catch(() => {});
+      }
+      if (!success) throw new Error('下载失败，请稍后重试');
+      this.report({ phase: 'done', downloaded: 1, total: 1 });
+      await this.confirmInstall(dest);
+    } catch (error) {
+      this.report({
+        phase: 'error', downloaded: 0, total: 0,
+        error: error instanceof Error ? error.message : hotRequested ? '热更新失败，请稍后重试' : '更新失败，请稍后重试',
+        ...tag,
+      });
+      throw error;
+    } finally {
+      this.downloading = false;
+    }
+  }
+
+  private async downloadHot(hot: UpdateHot) {
+    const expected = hot.size;
+    try { await fs.mkdir(this.directory, { recursive: true }); }
+    catch { throw new Error('无法写入更新目录，请检查磁盘空间后重试'); }
+    const dest = path.join(this.directory, 'hongguo-hot-' + hot.version + '.zip');
+    const part = dest + '.part';
+    let success = false;
+    try {
       for (const prefix of assetRoutes) {
         try {
-          await this.downloadAsset(prefix + latest.url, latest.sha256, part);
+          await this.downloadAsset(prefix + hot.url, hot.sha256.toLowerCase(), part, true, expected);
           await fs.rename(part, dest);
           success = true;
           break;
@@ -202,24 +327,31 @@ export class UpdateInstaller {
           await fs.rm(part, { force: true });
         }
       }
-      if (!success) throw new Error('下载失败，请稍后重试');
-      this.report({ phase: 'done', downloaded: 1, total: 1 });
-      await this.confirmInstall(dest);
-    } catch (error) {
-      this.report({ phase: 'error', downloaded: 0, total: 0, error: error instanceof Error ? error.message : '更新失败，请稍后重试' });
-      throw error;
     } finally {
-      if (needsCleanup) await fs.rm(part, { force: true }).catch(() => {});
-      this.downloading = false;
+      await fs.rm(part, { force: true }).catch(() => {});
+    }
+    if (!success) throw new Error('热更新包下载失败，请稍后重试');
+    try {
+      await installHotArchive(dest, this.hotRoot, {
+        version: hot.version,
+        runtimeKey: HOT_RUNTIME_KEY,
+        protocol: hot.protocol,
+        archiveSha256: hot.sha256.toLowerCase(),
+      });
+    } finally {
+      await fs.rm(dest, { force: true }).catch(() => {});
     }
   }
 
-  private async downloadAsset(url: string, digest: string, part: string) {
+  private async downloadAsset(url: string, digest: string, part: string, hot = false, expectedSize = 0) {
+    const label = hot ? '热更新包' : '安装包';
+    const maxBytes = hot ? maxHotBytes : maxInstallerBytes;
     const response = await this.request(url, { signal: AbortSignal.timeout(240000) });
-    const total = Number(response.headers.get('content-length')) || 0;
-    if (!response.ok || !response.body || total > maxInstallerBytes) {
+    const declared = Number(response.headers.get('content-length'));
+    const total = hot ? expectedSize : Number.isFinite(declared) && declared > 0 ? declared : 0;
+    if (!response.ok || !response.body || declared > maxBytes) {
       await response.body?.cancel();
-      throw new Error('安装包暂时无法下载');
+      throw new Error(label + '暂时无法下载');
     }
     let downloaded = 0;
     const hash = createHash('sha256');
@@ -230,14 +362,15 @@ export class UpdateInstaller {
     try {
       for await (const chunk of response.body) {
         downloaded += chunk.length;
-        if (downloaded > maxInstallerBytes) throw new Error('安装包大小异常');
+        if (downloaded > maxBytes) throw new Error(label + '大小异常');
         await file.writeFile(chunk);
         hash.update(chunk);
-        this.report({ phase: 'downloading', downloaded, total });
+        this.report({ phase: 'downloading', downloaded, total, ...(hot ? { hot: true } : {}) });
       }
     } finally {
       await file.close();
     }
-    if (hash.digest('hex') !== digest || (total && downloaded !== total)) throw new Error('安装包校验失败');
+    if (hash.digest('hex') !== digest || (total && downloaded !== total)
+        || (hot && downloaded !== expectedSize)) throw new Error(label + '校验失败');
   }
 }

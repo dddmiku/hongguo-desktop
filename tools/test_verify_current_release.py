@@ -1,4 +1,15 @@
-"""Offline tests for verifying the exact approved Windows installer."""
+"""离线测试已公开版本安装包、热更新包与更新清单的验收脚本。
+
+主题：tools/verify-current-release.py 的发布核对合同。
+
+参考来源：tools/test_verify_current_release.py 既有断言与 2026-12-19 热更新
+发布验收要求。
+
+流程：构造隔离验收夹具 → mock GitHub API 与 Git → 校验正常验收通过 →
+篡改版本、摘要、热更新字段、额外资产和清单并断言拒绝。
+
+参数与依赖：仅使用 Python 标准库；测试不读取凭据、不访问网络。
+"""
 import hashlib
 import importlib.util
 import io
@@ -56,31 +67,74 @@ class VerifyCurrentReleaseTests(unittest.TestCase):
         (root / 'docs').mkdir()
         notes = '红果桌面 1.1.0 · 测试\n'
         (root / 'docs/release-notes.md').write_text(notes, encoding='utf-8')
-        (root / 'runtime-manifest.json').write_text('{"version":"1.0.0"}', encoding='utf-8')
+        (root / 'package.json').write_text(json.dumps({
+            'version': self.version, 'devDependencies': {'electron': '45.4.1'}}), encoding='utf-8')
+        (root / 'runtime-manifest.json').write_text(json.dumps({
+            'version': '1.0.0', 'sha256': 'a' * 64, 'size': 1}), encoding='utf-8')
+        for rel, data in (('out/main.cjs', b'main bundle'), ('out/preload.cjs', b'preload bundle'),
+                          ('dist/index.html', b'<html></html>'), ('service/gateway.py', b"print('ok')"),
+                          ('assets/icon.png', b'png icon')):
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
         self.args = ['--installer', str(self.installer), '--sha256', self.digest.upper(),
                      '--source-commit', self.commit]
         base = self.repo + '/releases/download/v1.1.0/'
+        self.base = base
         self.download = base + name
         self.feed_url = base + 'latest.json'
         self.asset = {'name': name, 'state': 'uploaded', 'size': len(self.data),
                       'digest': 'sha256:' + self.digest, 'browser_download_url': self.download}
+        self.hot_name = 'hongguo-hot-1.1.0.zip'
+        self.hot_url = base + self.hot_name
+        self.hot_path = self.installer.parent / self.hot_name
+        self.platform = {'version': self.version, 'sha256': self.digest,
+                         'size': len(self.data), 'url': self.download}
+        self.hot_data = b''
+        self.hot_digest = ''
+        self.hot_manifest = {}
+        self.hot_asset = {}
+        self.refresh_hot()
         self.release = {'tag_name': 'v1.1.0', 'draft': False, 'prerelease': False,
-                        'assets': [self.asset, {'name': 'latest.json', 'state': 'uploaded',
+                        'assets': [self.asset, self.hot_asset,
+                                   {'name': 'latest.json', 'state': 'uploaded',
                                                 'browser_download_url': self.feed_url}]}
-        self.platform = {'version': self.version, 'sha256': self.digest, 'size': len(self.data), 'url': self.download}
         self.feed = {'version': self.version, 'sha256': self.digest, 'notes': notes,
                      'platforms': {'windows-x86_64': self.platform},
                      'migration': {'repository': self.repo, 'preservesLegacyData': True}}
         self.ref = self.api + '/git/ref/tags/v1.1.0'
         self.responses = {self.api + '/releases/latest': self.release,
                           self.ref: {'object': {'type': 'commit', 'sha': self.commit}},
-                          self.feed_url: self.feed, self.download: self.data}
+                          self.feed_url: self.feed, self.download: self.data,
+                          self.hot_url: self.hot_data}
         self.sums_url = base + 'SHA256SUMS.txt'
         self.sync_metadata()
 
+    def refresh_hot(self):
+        result = publish.build_hot_archive(publish.ROOT, self.hot_path, self.version)
+        self.hot_data = self.hot_path.read_bytes()
+        self.hot_digest = hashlib.sha256(self.hot_data).hexdigest()
+        self.hot_manifest = publish.verify_hot_archive(self.hot_path, expected_version=self.version)
+        if self.hot_digest != result['sha256']:
+            raise AssertionError('hot fixture digest changed while reading')
+        self.hot_asset = {'name': self.hot_name, 'state': 'uploaded', 'size': len(self.hot_data),
+                          'digest': 'sha256:' + self.hot_digest, 'browser_download_url': self.hot_url}
+        self.platform.update({
+            'runtimeKey': self.hot_manifest['runtimeKey'],
+            'hot': {'protocol': self.hot_manifest['protocol'], 'version': self.version,
+                    'url': self.hot_url, 'sha256': self.hot_digest, 'size': len(self.hot_data)},
+        })
+        if hasattr(self, 'responses'):
+            self.responses[self.hot_url] = self.hot_data
+        if hasattr(self, 'release'):
+            self.release['assets'] = [
+                self.hot_asset if item.get('name') == self.hot_name else item
+                for item in self.release['assets']
+            ]
+
     def sync_metadata(self, runtime=None, newline='\n'):
         feed_bytes = json.dumps(self.feed, ensure_ascii=False, indent=2).replace('\n', newline).encode('utf-8')
-        sums = self.digest + '  ' + self.installer.name
+        sums = self.digest + '  ' + self.installer.name + '\n' + self.hot_digest + '  ' + self.hot_name
         if runtime is not None:
             sums += '\n' + hashlib.sha256(runtime).hexdigest() + '  runtime-win-x64.zip'
         self.sums = sums.replace('\n', newline).encode('utf-8')
@@ -100,6 +154,7 @@ class VerifyCurrentReleaseTests(unittest.TestCase):
         archive.write_bytes(data)
         (publish.ROOT / 'runtime-manifest.json').write_text(json.dumps({
             'version': self.version, 'sha256': digest, 'size': len(data)}), encoding='utf-8')
+        self.refresh_hot()
         url = self.repo + '/releases/download/v1.1.0/' + archive.name
         remote = {'name': archive.name, 'state': 'uploaded', 'size': len(data),
                   'digest': 'sha256:' + digest, 'browser_download_url': url}
@@ -155,11 +210,21 @@ class VerifyCurrentReleaseTests(unittest.TestCase):
                                (self.asset, {'digest': 'sha256:' + '0' * 64}),
                                (self.asset, {'browser_download_url': 'https://example.invalid/old.exe'}),
                                (self.release, {'assets': self.release['assets'] + [self.asset]}),
+                               (self.hot_asset, {'digest': 'sha256:' + '0' * 64}),
+                               (self.hot_asset, {'size': 1}),
+                               (self.hot_asset, {'browser_download_url': 'https://example.invalid/hot.zip'}),
                                (self.feed, {'version': '1.0.0'}), (self.feed, {'sha256': '0' * 64}),
                                (self.platform, {'size': 2}), (self.platform, {'url': 'wrong'}),
                                (self.platform, {'sha256': '0' * 64}), (self.platform, {'version': '1.0.0'}),
+                               (self.platform, {'runtimeKey': '0' * 64}),
+                               (self.platform['hot'], {'protocol': 2}),
+                               (self.platform['hot'], {'sha256': '0' * 64}),
+                               (self.platform['hot'], {'size': 1}),
+                               (self.platform['hot'], {'version': '1.0.0'}),
+                               (self.platform['hot'], {'url': 'wrong'}),
                                (self.feed['migration'], {'repository': 'wrong'}),
-                               (self.responses, {self.download: self.old.read_bytes()})):
+                               (self.responses, {self.download: self.old.read_bytes()}),
+                               (self.responses, {self.hot_url: b'x' * len(self.hot_data)})):
             self.git.side_effect = [b'', 'main', self.commit]
             with self.subTest(field=list(changes)), patch.dict(field, changes), self.assertRaises(RuntimeError):
                 self.verifier.verify(self.installer, self.digest, self.commit)
@@ -168,7 +233,7 @@ class VerifyCurrentReleaseTests(unittest.TestCase):
         self.release['assets'].append({'name': 'old-setup.exe'})
         with self.assertRaisesRegex(RuntimeError, '额外'):
             self.verifier.verify(self.installer, self.digest, self.commit)
-        self.assertFalse(any(call.args[1] in (self.download, self.feed_url, self.sums_url)
+        self.assertFalse(any(call.args[1] in (self.download, self.hot_url, self.feed_url, self.sums_url)
                              for call in self.http.call_args_list))
 
     def test_unrelated_documentation_is_allowed(self):
@@ -203,6 +268,19 @@ class VerifyCurrentReleaseTests(unittest.TestCase):
         self.git.side_effect = [b'', 'main', self.commit]
         self.release['assets'].remove(remote)
         with self.assertRaisesRegex(RuntimeError, '缺失'):
+            self.verifier.verify(self.installer, self.digest, self.commit)
+
+    def test_hot_asset_and_download_are_required_and_verified(self):
+        result = self.verifier.verify(self.installer, self.digest, self.commit)
+        self.assertTrue(result['hotArchiveVerified'])
+        original = list(self.release['assets'])
+        self.release['assets'] = [item for item in self.release['assets'] if item['name'] != self.hot_name]
+        self.git.side_effect = [b'', 'main', self.commit]
+        with self.assertRaisesRegex(RuntimeError, '缺失'):
+            self.verifier.verify(self.installer, self.digest, self.commit)
+        self.release['assets'] = original + [dict(self.hot_asset)]
+        self.git.side_effect = [b'', 'main', self.commit]
+        with self.assertRaisesRegex(RuntimeError, '额外|缺失|重复'):
             self.verifier.verify(self.installer, self.digest, self.commit)
 
     def test_windows_publisher_crlf_metadata_is_verified_exactly(self):

@@ -6,6 +6,7 @@ ipcRenderer.on('app:flush', () => {
     .then(() => ipcRenderer.send('app:flushed'));
 });
 const bridge:NativeBridge={
+  bootReady:()=>ipcRenderer.send('boot:ready'),
   request:(path,options)=>ipcRenderer.invoke('api:request',path,options),
   mediaRequestResult:(path,options)=>ipcRenderer.invoke('media:request',path,options),
   getSettings:()=>ipcRenderer.invoke('settings:get'),saveSettings:value=>ipcRenderer.invoke('settings:save',value),

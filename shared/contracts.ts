@@ -31,9 +31,14 @@ export interface MediaSession { id: string; url: string; phase: 'preparing' | 'r
 export interface CacheStatus { bytes: number; limit: number; entries: number; active: number; }
 export interface Health { ok: boolean; version: string; signer: boolean; error?: string; }
 export interface PlaybackProgress { series: Series; episode: number; position: number; duration: number; expectedUid?: string; }
-export interface UpdateInfo { available: boolean; version: string; notes: string; url: string; sha256: string; }
-export interface UpdateTask { phase: string; downloaded: number; total: number; error?: string; }
+export interface UpdateHot { protocol: number; version: string; url: string; sha256: string; size: number; }
+export interface UpdateInfo {
+  available: boolean; version: string; notes: string; url: string; sha256: string;
+  size?: number; hot?: UpdateHot; fullRequired?: boolean; fullReason?: string;
+}
+export interface UpdateTask { phase: string; downloaded: number; total: number; error?: string; hot?: boolean; }
 export interface NativeBridge {
+  bootReady?(): void;
   mediaRequestResult<T>(path:string,options?:{method?:string;body?:unknown;timeout?:number}):Promise<MediaRequestResult<T>>;
   request<T>(path: string, options?: { method?: string; body?: unknown; timeout?: number }): Promise<T>;
   getSettings(): Promise<Settings>; saveSettings(value: Partial<Settings>): Promise<Settings>;

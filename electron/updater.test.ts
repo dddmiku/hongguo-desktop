@@ -7,6 +7,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Net } from 'electron';
 import { createUpdateFetch, readUpdateInfo, UpdateInstaller } from './updater';
 import { REPOSITORY } from '../shared/meta';
+import { HOT_PROTOCOL } from '../shared/hot';
+import { HOT_RUNTIME_KEY } from '../shared/hot-runtime';
+import { makeZip } from './test-zip';
 
 const version = '2.0.0';
 const url = REPOSITORY + '/releases/download/v' + version + '/hongguo-' + version + '-setup.exe';
@@ -15,6 +18,39 @@ const apiUrl = 'https://api.github.com/repos' + new URL(REPOSITORY).pathname + '
 const installer = Buffer.from('fixture installer body');
 const sha256 = createHash('sha256').update(installer).digest('hex');
 const info = { version, url, sha256, available: true, notes: '新版本' };
+const hotUrl = REPOSITORY + '/releases/download/v' + version + '/hongguo-hot-' + version + '.zip';
+
+function hotFixture() {
+  const files = {
+    'out/main.cjs': 'console.log("hot main")',
+    'out/preload.cjs': 'preload',
+    'dist/index.html': '<div id="root"></div>',
+    'service/gateway.py': 'print("gateway")',
+    'assets/icon.png': Buffer.from('icon'),
+  };
+  const manifest = {
+    schema: 1, protocol: HOT_PROTOCOL, version, runtimeKey: HOT_RUNTIME_KEY,
+    files: Object.fromEntries(Object.entries(files)
+      .map(([name, value]) => [name, createHash('sha256').update(value).digest('hex')])),
+  };
+  const body = makeZip({ 'manifest.json': JSON.stringify(manifest), ...files });
+  return { body, sha256: createHash('sha256').update(body).digest('hex') };
+}
+
+function hotFeed(hot = hotFixture(), overrides: { runtimeKey?: string; protocol?: number; url?: string; size?: number } = {}) {
+  const response = Response.json({
+    notes: info.notes,
+    platforms: { 'windows-x86_64': {
+      ...info, size: installer.length, runtimeKey: overrides.runtimeKey ?? HOT_RUNTIME_KEY,
+      hot: {
+        protocol: overrides.protocol ?? HOT_PROTOCOL, version, url: overrides.url ?? hotUrl,
+        sha256: hot.sha256, size: overrides.size ?? hot.body.length,
+      },
+    } },
+  });
+  Object.defineProperty(response, 'url', { value: 'https://release-assets.githubusercontent.com/feed' });
+  return response;
+}
 
 function feed(origin = 'https://release-assets.githubusercontent.com/feed') {
   const response = Response.json({ notes: info.notes, platforms: { 'windows-x86_64': info } });
@@ -284,5 +320,145 @@ describe('Chromium update network boundary', () => {
     await expect(readUpdateInfo('1.4.8', createUpdateFetch(native.network))).rejects.toThrow('暂时无法读取 GitHub 更新');
     expect(native.requests[1].followed).toBe(0);
     expect(native.requests[1].aborted).toBe(true);
+  });
+});
+
+describe('热更新投递', () => {
+  it('运行组件与启动协议匹配时提供小体积热更新包', async () => {
+    const hot = hotFixture();
+    const request = vi.fn(async () => hotFeed(hot));
+    const result = await readUpdateInfo('1.4.8', request);
+    expect(result).toEqual({
+      ...info, available: true, size: installer.length,
+      hot: { protocol: HOT_PROTOCOL, version, url: hotUrl, sha256: hot.sha256, size: hot.body.length },
+    });
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it('运行组件变化时标记必须下载完整安装包', async () => {
+    const hot = hotFixture();
+    const result = await readUpdateInfo('1.4.8', vi.fn(async () => hotFeed(hot, { runtimeKey: 'b'.repeat(64) })));
+    expect(result.available).toBe(true);
+    expect(result.hot).toBeUndefined();
+    expect(result.fullRequired).toBe(true);
+    expect(result.fullReason).toContain('运行组件变化');
+    expect(result.size).toBe(installer.length);
+  });
+
+  it('启动加载协议变化时同样要求完整安装', async () => {
+    const hot = hotFixture();
+    const result = await readUpdateInfo('1.4.8', vi.fn(async () => hotFeed(hot, { protocol: HOT_PROTOCOL + 1 })));
+    expect(result.hot).toBeUndefined();
+    expect(result.fullRequired).toBe(true);
+    expect(result.fullReason).toContain('启动组件变化');
+  });
+
+  it('拒绝地址、摘要或大小异常的热更新包且不回退到 API 元数据', async () => {
+    const hot = hotFixture();
+    for (const response of [
+      hotFeed(hot, { url: 'https://example.test/hot.zip' }),
+      hotFeed(hot, { size: 65 * 1024 * 1024 }),
+    ]) {
+      const request = vi.fn(async () => response);
+      await expect(readUpdateInfo('1.4.8', request)).rejects.toThrow('暂时无法读取 GitHub 更新');
+      expect(request).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('只允许官方热更新 URL 及其固定镜像前缀', async () => {
+    const native = nativeNetwork(() => { throw new Error('unexpected JSON request'); });
+    const response = new Response(Buffer.from('hot archive'));
+    native.network.fetch.mockResolvedValueOnce(response);
+    expect(await createUpdateFetch(native.network)('https://gh-proxy.org/' + hotUrl)).toBe(response);
+    expect(native.network.fetch).toHaveBeenCalledExactlyOnceWith('https://gh-proxy.org/' + hotUrl,
+      { credentials: 'omit' });
+    await expect(createUpdateFetch(native.network)('https://gh-proxy.org/' + REPOSITORY + '/releases/download/v2.0.0/latest.json'))
+      .rejects.toThrow('无效更新');
+  });
+
+  it('下载并校验热包、切换启动指针，同时保持下载锁直到重启确认完成', () => inWorkspace(async directory => {
+    const hot = hotFixture(), updates = path.join(directory, 'updates'), hotRoot = path.join(directory, 'hot');
+    const request = vi.fn<typeof fetch>();
+    request.mockResolvedValueOnce(hotFeed(hot))
+      .mockResolvedValueOnce(new Response(hot.body, { headers: { 'content-length': String(hot.body.length) } }));
+    const confirmInstall = vi.fn(async () => {});
+    let release!: () => void;
+    const confirmRestart = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+    const report = vi.fn();
+    const update = new UpdateInstaller(updates, '1.4.8', report, confirmInstall, request, { hotRoot, confirmRestart });
+    const payload = { ...info, size: installer.length,
+      hot: { protocol: HOT_PROTOCOL, version, url: hotUrl, sha256: hot.sha256, size: hot.body.length } };
+    const task = update.download(payload);
+    await vi.waitFor(() => expect(confirmRestart).toHaveBeenCalledWith(version));
+    await expect(update.download(payload)).rejects.toThrow('正在下载');
+    release();
+    await task;
+    expect(confirmInstall).not.toHaveBeenCalled();
+    expect(report).toHaveBeenCalledWith({ phase: 'downloading', downloaded: hot.body.length, total: hot.body.length, hot: true });
+    expect(report).toHaveBeenCalledWith({ phase: 'done', downloaded: 1, total: 1, hot: true });
+    expect(existsSync(path.join(updates, 'hongguo-hot-' + version + '.zip'))).toBe(false);
+    const pointer = JSON.parse(await fs.readFile(path.join(hotRoot, 'current.json'), 'utf8'));
+    expect(pointer.version).toBe(version);
+    expect(await fs.readFile(path.join(hotRoot, 'versions', pointer.directory, 'out', 'main.cjs'), 'utf8'))
+      .toContain('hot main');
+  }));
+
+  it('热更新下载镜像失败后自动尝试下一个允许路由', () => inWorkspace(async directory => {
+    const hot = hotFixture(), updates = path.join(directory, 'updates'), hotRoot = path.join(directory, 'hot');
+    const request = vi.fn<typeof fetch>();
+    request.mockResolvedValueOnce(hotFeed(hot))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(hot.body, { headers: { 'content-length': String(hot.body.length) } }));
+    const payload = { ...info, size: installer.length,
+      hot: { protocol: HOT_PROTOCOL, version, url: hotUrl, sha256: hot.sha256, size: hot.body.length } };
+    await new UpdateInstaller(updates, '1.4.8', vi.fn(), vi.fn(async () => {}), request, { hotRoot }).download(payload);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      feedUrl, 'https://v4.gh-proxy.org/' + hotUrl, 'https://gh-proxy.org/' + hotUrl,
+    ]);
+    expect(existsSync(path.join(hotRoot, 'current.json'))).toBe(true);
+  }));
+
+  it('选择完整安装包时即使官方提供热更新也走原安装流程', () => inWorkspace(async directory => {
+    const hot = hotFixture();
+    const request = vi.fn<typeof fetch>();
+    request.mockResolvedValueOnce(hotFeed(hot))
+      .mockResolvedValueOnce(new Response(installer, { headers: { 'content-length': String(installer.length) } }));
+    const confirmInstall = vi.fn(async () => {});
+    await new UpdateInstaller(directory, '1.4.8', vi.fn(), confirmInstall, request,
+      { hotRoot: path.join(directory, 'hot'), confirmRestart: vi.fn(async () => {}) }).download(info);
+    expect(confirmInstall).toHaveBeenCalledWith(path.join(directory, 'hongguo-update.exe'));
+    expect(existsSync(path.join(directory, 'hot', 'current.json'))).toBe(false);
+  }));
+
+  it('检查更新后热包摘要变化会拒绝继续安装', () => inWorkspace(async directory => {
+    const first = hotFixture(), second = hotFixture();
+    const files = { 'out/main.cjs': 'console.log("changed")', 'out/preload.cjs': 'preload',
+      'dist/index.html': '<div id="root"></div>', 'service/gateway.py': 'print("gateway")' };
+    const changedManifest = {
+      schema: 1, protocol: HOT_PROTOCOL, version, runtimeKey: HOT_RUNTIME_KEY,
+      files: Object.fromEntries(Object.entries(files)
+        .map(([name, value]) => [name, createHash('sha256').update(value).digest('hex')])),
+    };
+    second.body = makeZip({ 'manifest.json': JSON.stringify(changedManifest), ...files });
+    second.sha256 = createHash('sha256').update(second.body).digest('hex');
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(hotFeed(second));
+    const payload = { ...info, size: installer.length,
+      hot: { protocol: HOT_PROTOCOL, version, url: hotUrl, sha256: first.sha256, size: first.body.length } };
+    await expect(new UpdateInstaller(path.join(directory, 'updates'), '1.4.8', vi.fn(), vi.fn(async () => {}),
+      request, { hotRoot: path.join(directory, 'hot') }).download(payload)).rejects.toThrow('更新版本已变化');
+    expect(request).toHaveBeenCalledTimes(1);
+  }));
+
+  it('拒绝被篡改或不受支持的热更新信息且不访问网络', async () => {
+    const request = vi.fn<typeof fetch>();
+    for (const hot of [
+      { protocol: HOT_PROTOCOL, version, url: 'https://example.test/hot.zip', sha256: 'a'.repeat(64), size: 100 },
+      { protocol: HOT_PROTOCOL, version, url: hotUrl, sha256: 'not-a-digest', size: 100 },
+      { protocol: HOT_PROTOCOL + 1, version, url: hotUrl, sha256: 'a'.repeat(64), size: 100 },
+    ]) {
+      await expect(new UpdateInstaller('_work/unused', '1.4.8', vi.fn(), vi.fn(async () => {}), request)
+        .download({ ...info, hot })).rejects.toThrow('更新信息不完整');
+    }
+    expect(request).not.toHaveBeenCalled();
   });
 });

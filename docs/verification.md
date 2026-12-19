@@ -435,3 +435,15 @@ HLS 故障组使用本机受控回复，不表示所有公网中断均已覆盖�
 证据：`_work/playback-transitions-qa/result.json`、`_work/playback-transitions-qa/waiting-fullscreen-controls.png`、`_work/playback-startup/before-tail-fix.json`、`_work/playback-startup/current/result.json`、`_work/playback-startup/cold-current/result.json`。这些性能数字为本机本轮样本，不是所有线路的保证。
 
 1.5.5 最终构建已直接覆盖到既有 Program Files 安装目录，仅更新程序文件，保留用户档案目录；原程序与 app.asar 保留单槽回滚副本。安装 EXE 产品版本为 1.5.5.0，app.asar 与最终构建摘要一致，23 个服务文件逐个摘要一致。`HG_QA_EXECUTABLE` 指向实际安装 EXE 后执行 `qa-playback-startup.mjs --installed`，17 项实播/连续呈现检查通过；异常尾部同集帧间隔本轮约 634ms，正常自然结束帧间隔约 134ms。直覆不改 Windows 卸载项的显示版本，运行版本以实际 EXE 与应用版本为准。安装版证据为 `_work/playback-startup/installed/result.json`。
+
+# 1.5.39 小体积热更新
+
+2026-12-19，Windows 10 x64。范围为 PC 客户端更新链路与随包发布工具；未改动账号协议、播放取源和 TV 端。
+
+- 新增 `electron/loader.ts` 入口与 `hot-state`/`hot-boot`/`hot-install`/`zip` 模块：按 `runtimeKey`、加载协议和基础版本选择热版本，严格解析 ZIP 中央目录与逐文件 SHA-256 清单，拒绝路径穿越、重复条目、加密包、ZIP64、异常压缩比和清单外文件；解压到用户数据目录独立版本文件夹并原子切换当前指针，保留单槽回滚版本。
+- 启动确认改为渲染器首次提交后经 `boot:ready` 回报，仅在主进程单实例锁内执行热状态读写；第二实例由加载器直接退出，不覆盖已运行实例的确认状态。同步加载失败或上次启动未确认时，先回退上一热版本，再回退安装包内置基础版本。
+- 更新清单新增 `runtimeKey` 与 `hot`（协议、版本、固定资产地址、SHA-256、大小）；运行组件摘要不匹配、加载协议变化或缺少热包时，设置页显示原因并只提供完整安装包。`runtimeKey` 与 Python 发布脚本一致：`9e692d9623a42db3ca0a4ae3477086294c57cd1eeffa947dc8b96045bf56c8d8`。
+- `npm run verify`：58 个测试文件、589 项通过（含 ZIP 安全解析、热状态回滚、热包安装、清单兼容与 UI 文案测试）。`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：93 项通过。`python -X utf8 -B tools/run-service-tests.py`：654 项通过，7 项跳过。
+- `node tools/qa-hot-update.mjs`：在隔离 `HG_TEST_DATA_DIR` 下基于 `release/win-unpacked/红果桌面.exe` 完成 5 组端到端检查并通过，包括基础版本启动、模拟下一热版本加载（界面元数据、健康检查版本与热目录服务标记一致）、主进程同步加载失败回滚、界面未就绪的下次启动回滚、运行中第二实例隔离。模拟版本仅存放在 `_work/hot-update-qa/`，未触碰正式用户数据。
+- 构建与安装包校验：`release/hongguo-1.5.39-setup.exe` 为 267981035 字节，SHA-256 `fd3faea3c0765cf4845241cd9706492356edfcc5fff4e1851a4e6c55e19d73f6`；`tools/publish.py` 的 `verify_installer` 通过，包内 `resources/app.asar` 的 `package.json` `main` 为 `out/loader.cjs` 且包含该文件。`release/hongguo-hot-1.5.39.zip` 为 2375479 字节、103 个文件，SHA-256 `ed0ff17bf334c5b994cf3ad6cc8bd337980be134e3ada52d198b9e7217ea219d`，未包含 `out/loader.cjs` 与源码映射。
+- 1.5.38 及更早版本不含加载器，本次仍需完整安装一次；完整安装后同一运行组件的后续版本可走热更新。

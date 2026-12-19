@@ -1,10 +1,25 @@
-"""发布独立 PC 客户端。旧混合仓库已停止维护；凭据只在内存和 Git 子进程环境中。"""
+"""发布独立 PC 客户端及热更新包。
+
+主题：hongguo-desktop Windows 安装包、热更新 ZIP、latest.json 与 SHA256SUMS.txt
+的离线预检、草稿续传、上传和公开。
+
+参考来源：tools/build-hot.py 的热更新构建约定、tools/verify-current-release.py
+的发布验收流程，以及 2026-12-19 新增的小体积热更新发布要求。
+
+流程：校验安装包与运行时包 → 检查更新说明、Git 状态、分支与提交 →
+生成并校验热更新包 → 写入更新清单与校验清单 → 上传草稿资产 → 核对摘要后公开。
+旧混合仓库已停止维护；凭据只在内存和 Git 子进程环境中使用，不写入磁盘或日志。
+
+参数与依赖：check/push/release 均需 --installer、--sha256、--source-commit；
+依赖 Python 标准库、本地 7-Zip 与 Git。
+"""
 import argparse
 import base64
 import copy
 import ctypes
 from ctypes import wintypes
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -26,6 +41,36 @@ LEGACY = OWNER + "/hongguo-desktop-releases"
 VERSION = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
 # 仅供旧 1.9.x 更新器比较与固定文件名使用，不是新客户端版本。
 LEGACY_BRIDGE_VERSION = "1.9.15"
+
+
+def _load_hot_tools():
+    spec = importlib.util.spec_from_file_location("hongguo_build_hot", Path(__file__).with_name("build-hot.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_HOT_TOOLS = _load_hot_tools()
+
+
+def hot_runtime_key(root=None):
+    return _HOT_TOOLS.hot_runtime_key(ROOT if root is None else root)
+
+
+def build_hot_archive(root=None, output=None, version=None):
+    return _HOT_TOOLS.build_hot_archive(ROOT if root is None else root, output, version)
+
+
+def verify_hot_archive(path, expected_version=None, expected_runtime_key=None):
+    return _HOT_TOOLS.verify_hot_archive(path, expected_version, expected_runtime_key)
+
+
+def hot_asset_name(version):
+    return "hongguo-hot-%s.zip" % version
+
+
+def hot_asset_url(version):
+    return "https://github.com/%s/releases/download/v%s/%s" % (REPO, version, hot_asset_name(version))
 
 # Paths inside the electron-builder NSIS payload, independent of win-unpacked.
 NSIS_PAYLOAD = r"$PLUGINSDIR\app-64.7z"
@@ -541,6 +586,13 @@ def preflight(installer, sha256, source_commit):
         raise RuntimeError("当前分支不是 main，停止发布")
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != source_commit:
         raise RuntimeError("构建提交与当前 HEAD 不符")
+    hot_output = installer.parent / hot_asset_name(VERSION)
+    hot = build_hot_archive(ROOT, hot_output, VERSION)
+    verify_hot_archive(hot_output, expected_version=VERSION, expected_runtime_key=hot["runtimeKey"])
+    if _sha256(hot_output) != hot["sha256"]:
+        raise RuntimeError("热更新包在构建后发生变化")
+    assets.insert(1, hot_output)
+    digests[hot_output.name] = hot["sha256"]
     return assets, digests, notes
 
 
@@ -551,9 +603,17 @@ def publish(secret=None, legacy=False, *, installer=None, sha256=None, source_co
     installer = assets[0]
     out = installer.parent
     digest = digests[installer.name]
+    hot_asset = next((asset for asset in assets if asset.name == hot_asset_name(VERSION)), None)
+    if hot_asset is None:
+        raise RuntimeError("热更新包未加入发布资产")
+    hot_manifest = verify_hot_archive(hot_asset, expected_version=VERSION)
     platforms = {}
     platforms["windows-x86_64"] = {"version": VERSION, "sha256": digest, "size": installer.stat().st_size,
-        "url": "https://github.com/%s/releases/download/v%s/%s" % (REPO, VERSION, installer.name)}
+        "url": "https://github.com/%s/releases/download/v%s/%s" % (REPO, VERSION, installer.name),
+        "runtimeKey": hot_manifest["runtimeKey"],
+        "hot": {"protocol": hot_manifest["protocol"], "version": VERSION,
+                "url": hot_asset_url(VERSION), "sha256": digests[hot_asset.name],
+                "size": hot_asset.stat().st_size}}
     feed = {"version": VERSION, "sha256": digest, "notes": notes, "platforms": platforms,
             "migration": {"repository": "https://github.com/" + REPO, "preservesLegacyData": True}}
     latest = out / "latest.json"
