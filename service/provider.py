@@ -52,6 +52,9 @@ CODECS = {"bytevc1", "hevc", "h265", "hvc1", "avc1", "h264"}
 # reading pauses without holding ranking state forever.
 PAGINATION_TTL_SECONDS = 3600
 DETAIL_ENRICH_TIMEOUT = 8.0
+RECOMMEND_BATCH = 30
+RECOMMEND_FEED_BATCH = 18
+RECOMMEND_STATE_TTL = 7 * 86400
 
 
 # Fixed protocol salt for the official playback URL envelope; no account material.
@@ -613,36 +616,188 @@ class Provider:
         if mode not in {"discover", "recommend"}:
             raise ProviderError("INPUT_INVALID", "推荐页面不正确", 400)
         gender = self._gender(gender)
-        if mode == "discover" or genre != "short_play":
+        if mode == "discover":
             key = "discover:" + genre + (":" + gender if gender else "")
             options = {"gender": gender} if gender else {}
             page = self.catalog_cache.get(key,
                 lambda: self._read("读取片单", lambda: self._list(self.sdk.browse(genre, sort="hot_score", max_items=30, **options))),
                 refresh=refresh)
             return {**page, "hasMore": False, "cursor": ""}
+        if not isinstance(cursor, str) or len(cursor) > 1024:
+            raise ProviderError("INPUT_INVALID", "推荐游标已失效，请刷新", 400)
         if gender:
             return self._gender_recommend(genre, gender, cursor, refresh)
-        session, offset = "", 0
+        if genre == "short_play":
+            return self._recommend_feed(genre, cursor, refresh)
+        return self._recommend_browse(genre, gender, cursor, refresh)
+
+    @staticmethod
+    def _feed_cursor(session, offset):
+        return base64.urlsafe_b64encode(json.dumps({"session": session, "offset": offset},
+                    separators=(",", ":")).encode()).decode().rstrip("=")
+
+    def _recommend_feed(self, genre, cursor, refresh):
         if cursor:
             try:
-                if len(cursor) > 1024:
-                    raise ValueError()
                 state = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
                 session, offset = str(state["session"]), int(state["offset"])
-                if not 0 <= offset <= 10000 or len(session) > 512:
+                if not 0 <= offset <= 100000 or len(session) > 512:
                     raise ValueError()
             except Exception:
                 raise ProviderError("INPUT_INVALID", "推荐游标已失效，请刷新", 400) from None
-        if refresh and not cursor:
-            self.cache.invalidate(("home", mode, cursor))
-        response = self.cache.get(("home", mode, cursor), 30,
-            lambda: self._read("读取推荐", lambda: self.sdk.feed(session=session, offset=offset, limit=18)))
-        items = self._list(response.get("items"))
-        next_offset = number(response.get("offset"))
-        next_cursor = base64.urlsafe_b64encode(json.dumps({"session": response.get("session") or session,
-                    "offset": next_offset}, separators=(",", ":")).encode()).decode().rstrip("=")
-        return {"items": items, "hasMore": bool(items) and next_offset > offset,
-                "cursor": next_cursor if next_offset > offset else ""}
+            def read_more():
+                response = self._read("读取推荐", lambda: self.sdk.feed(session=session, offset=offset, limit=RECOMMEND_FEED_BATCH))
+                items = self._list(response.get("items") or [])
+                next_offset = number(response.get("offset"))
+                next_session = str(response.get("session") or session)[:512]
+                # 滚动续页也推进换一批的游标，避免之后的换一批重复已展示作品。
+                state_key = ("recommend-feed", genre, "")
+                saved = self.catalog_state.get(state_key)
+                seen = list(saved.get("seen") or []) if isinstance(saved, dict) else []
+                for item in items:
+                    if item["id"] not in seen:
+                        seen.append(item["id"])
+                self.catalog_state.set(state_key, {"session": next_session, "offset": next_offset,
+                                                   "seen": seen[-400:], "exhausted": response.get("has_more") is False},
+                                       RECOMMEND_STATE_TTL)
+                next_cursor = self._feed_cursor(next_session, next_offset)
+                return {"items": items, "hasMore": bool(items) and next_offset > offset,
+                        "cursor": next_cursor if next_offset > offset else ""}
+            return self.cache.get(("home", "recommend", cursor), 30, read_more)
+        key = ("recommend-feed-page", genre, "")
+        if refresh:
+            self.cache.invalidate(key)
+        return self.cache.get(key, 30, lambda: self._recommend_feed_batch(genre))
+
+    def _recommend_feed_batch(self, genre):
+        state_key = ("recommend-feed", genre, "")
+        state = self.catalog_state.get(state_key)
+        session, offset, seen, exhausted = "", 0, [], False
+        if isinstance(state, dict):
+            session = str(state.get("session") or "")[:512]
+            offset = max(0, number(state.get("offset")))
+            seen = [str(value) for value in (state.get("seen") or []) if isinstance(value, (str, int))][-400:]
+            exhausted = bool(state.get("exhausted"))
+        if exhausted:
+            # 推荐流已经翻到底：换一批从头再来，允许重新出现早先的作品。
+            session, offset, seen, exhausted = "", 0, [], False
+        want = RECOMMEND_FEED_BATCH
+        items, ids, restarted, has_more = [], set(), False, True
+        for _ in range(4):
+            response = self._read("读取推荐", lambda: self.sdk.feed(session=session, offset=offset, limit=want))
+            rows = self._list(response.get("items") or [])
+            next_session = str(response.get("session") or session)[:512]
+            next_offset = number(response.get("offset"))
+            progressed = bool(rows) and (next_offset > offset or next_session != session)
+            duplicates = 0
+            for item in rows:
+                if item["id"] in ids or item["id"] in seen:
+                    duplicates += 1
+                    continue
+                seen.append(item["id"])
+                ids.add(item["id"])
+                items.append(item)
+                if len(items) >= want:
+                    break
+            if progressed:
+                session, offset = next_session, next_offset
+            has_more = response.get("has_more") is not False
+            if len(items) >= want:
+                break
+            if not progressed or not rows:
+                if restarted:
+                    break
+                session, offset, seen, restarted = "", 0, [], True
+                continue
+            if duplicates == 0:
+                # 这一批上游返回的都是新作品，无需额外翻页。
+                break
+            if restarted:
+                break
+            # 与之前批次有重叠时，继续沿新游标取下一段补足。
+            if not has_more:
+                if restarted:
+                    break
+                session, offset, seen, restarted = "", 0, [], True
+        exhausted = not has_more and len(items) < want
+        self.catalog_state.set(state_key, {"session": session, "offset": offset,
+                                          "seen": seen[-400:], "exhausted": exhausted}, RECOMMEND_STATE_TTL)
+        next_cursor = self._feed_cursor(session, offset) if items else ""
+        return {"items": items, "hasMore": bool(items) and not exhausted,
+                "cursor": next_cursor if bool(items) and not exhausted else ""}
+
+    def _recommend_browse(self, genre, gender, cursor, refresh):
+        if cursor:
+            raise ProviderError("INPUT_INVALID", "推荐游标已失效，请刷新", 400)
+        key = ("recommend-browse-page", genre, gender or "")
+        if refresh:
+            self.cache.invalidate(key)
+        page_reader = getattr(self.sdk, "browse_page", None)
+        if not callable(page_reader):
+            def legacy():
+                options = {"gender": gender} if gender else {}
+                return {"items": self._list(self._read("读取推荐", lambda: self.sdk.browse(
+                            genre, sort="hot_score", max_items=RECOMMEND_BATCH, **options))),
+                        "hasMore": False, "cursor": ""}
+            return self.cache.get(key, 30, legacy)
+        return self.cache.get(key, 30, lambda: self._recommend_browse_batch(genre, gender, page_reader))
+
+    def _recommend_browse_batch(self, genre, gender, page_reader):
+        """按热榜游标连续切批：每次换一批取下一段未展示过的分类页作品。"""
+        state_key = ("recommend-browse", genre, gender or "")
+        state = self.catalog_state.get(state_key)
+        offset, shown, seen, buffer, exhausted = 0, [], [], [], False
+        if isinstance(state, dict):
+            offset = max(0, number(state.get("offset")))
+            shown = [str(value) for value in (state.get("shown") or []) if isinstance(value, (str, int))][-500:]
+            seen = [str(value) for value in (state.get("seen") or []) if isinstance(value, (str, int))][-500:]
+            buffer = [row for row in (state.get("buffer") or []) if isinstance(row, dict) and row.get("id")]
+            exhausted = bool(state.get("exhausted"))
+        if exhausted:
+            offset, shown, seen, exhausted = 0, [], [], False
+        items, ids, restarted = [], set(), False
+        for _ in range(12):
+            while buffer and len(items) < RECOMMEND_BATCH:
+                row = buffer.pop(0)
+                sid = str(row.get("id") or "")
+                if not sid or sid in ids:
+                    continue
+                ids.add(sid)
+                seen.append(sid)
+                items.append(row)
+            if len(items) >= RECOMMEND_BATCH:
+                break
+            if exhausted:
+                if restarted:
+                    break
+                offset, shown, seen, exhausted, restarted = 0, [], [], False, True
+            data = self._read("读取推荐", lambda: page_reader(
+                genre, sort="hot_score", offset=offset, shown=shown,
+                **({"gender": gender} if gender else {})))
+            rows = self._list(data.get("items") or [])
+            next_offset = number(data.get("offset"))
+            next_shown = [str(value) for value in (data.get("shown") or shown)][-500:]
+            progressed = bool(rows) and (next_offset > offset or next_shown != shown)
+            if not progressed:
+                if restarted:
+                    break
+                offset, shown, seen, exhausted, restarted = 0, [], [], False, True
+                continue
+            offset, shown = next_offset, next_shown
+            exhausted = data.get("hasMore") is False
+            added = 0
+            for item in rows:
+                if item["id"] in ids or item["id"] in seen:
+                    continue
+                buffer.append(item)
+                added += 1
+            if restarted and added == 0:
+                break
+        self.catalog_state.set(state_key, {
+            "offset": offset, "shown": shown, "seen": seen[-500:],
+            "buffer": buffer[:RECOMMEND_BATCH], "exhausted": exhausted,
+        }, RECOMMEND_STATE_TTL)
+        return {"items": items[:RECOMMEND_BATCH], "hasMore": False, "cursor": ""}
 
     def _gender_recommend(self, genre, gender, cursor, refresh):
         if not isinstance(cursor, str) or len(cursor) > 1024:
@@ -674,9 +829,27 @@ class Provider:
                     raise ProviderError("CURSOR_EXPIRED", "推荐片单已更新，请刷新后继续", 400) from None
                 if offset < 0 or offset > 10000 or len(shown) > 500 or any(not isinstance(item, str) for item in shown):
                     raise ProviderError("CURSOR_EXPIRED", "推荐片单已更新，请刷新后继续", 400)
+            else:
+                rotation_key = ("recommend-gender-page", genre, gender)
+                rotation = self.catalog_state.get(rotation_key)
+                if isinstance(rotation, dict) and not rotation.get("exhausted"):
+                    offset = max(0, number(rotation.get("offset")))
+                    shown = [str(item) for item in (rotation.get("shown") or []) if isinstance(item, (str, int))][-500:]
             data = self._read("读取推荐", lambda: page_reader(
                 genre, sort="hot_score", offset=offset, shown=shown, gender=gender))
             items = self._list(data.get("items") or [])
+            if not cursor and not items and (offset or shown):
+                # 分类页已翻到末尾：下一次换一批回到开头。
+                offset, shown = 0, []
+                data = self._read("读取推荐", lambda: page_reader(
+                    genre, sort="hot_score", offset=0, shown=[], gender=gender))
+                items = self._list(data.get("items") or [])
+            if not cursor:
+                self.catalog_state.set(("recommend-gender-page", genre, gender), {
+                    "offset": number(data.get("offset")),
+                    "shown": [str(item) for item in (data.get("shown") or shown)][-500:],
+                    "exhausted": data.get("hasMore") is False,
+                }, RECOMMEND_STATE_TTL)
             has_more = bool(data.get("hasMore")) and bool(items)
             next_cursor = ""
             if has_more:

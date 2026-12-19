@@ -1,3 +1,14 @@
+# 1.5.36 为你推荐换一批修复验收
+
+2026-12-19（Asia/Shanghai），Windows 10 x64。
+
+- 问题复现（修复前，真实匿名 QA 实测）：点击「为你推荐」的换一批后再拉取 `/catalog/home`，漫剧 30→30、真人短剧 18→18、AI 剧 30→30，ID 顺序完全一致（重合 100%）。原因是漫剧/AI 剧的推荐分支直接走了发现页的静态热榜 `browse(sort=hot_score, max_items=30)` 并与发现页共用同一份缓存，真人短剧推荐则每次不带游标重新请求推荐流第一屏。
+- 修复方式：真人短剧推荐沿推荐流游标向后取下一批；漫剧与 AI 剧推荐改走分类页游标（每批 30 部，含剩余缓冲，不丢失中间作品）；带男频/女频偏好的推荐同样按分类页游标换批；翻到末尾后自动从头开始新一轮；换批位置按类型/偏好写入 `catalog-state` 持久状态，重启后继续；推荐流滚动加载更多时同步推进换批位置。
+- `npm run verify`：类型检查通过，50 个测试文件、547/547 测试通过；`python -X utf8 -B tools/run-service-tests.py` 654 项通过（skipped=7，新增 5 项推荐轮换、跨重启持久化与到期回卷测试）；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"` 85/85 通过。
+- 真实匿名 QA 回归 `node tools/qa-recommend-refresh-live.mjs` 14/14 通过：漫剧连续两次换一批均为 30→30、相邻两批重合 0；真人短剧 18→18、重合 0；AI 剧 30→30、重合 0；三次请求均为 `refresh=true` 且返回 200，无页面渲染异常（`_work/recommend-refresh-live/result.json`）。
+- 最终安装器 `release/hongguo-1.5.36-setup.exe` 为 **267,943,993 字节**，SHA-256 **`88faeb4ab7cd9e88ec1d95cf1357d1401cb4e0d352a89193271328aeb4ebce2b`**；`tools/publish.py verify_installer` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 本轮未执行正式用户档案覆盖安装；换一批验证使用公开匿名 QA 档案，不含账号、Cookie、Token 或设备身份。
+
 # 1.5.35 剧集详情提速、榜单刷新修复与回到顶部验收
 
 2026-12-18（Asia/Shanghai），Windows 10 x64。

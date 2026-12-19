@@ -394,6 +394,92 @@ class ProviderTests(unittest.TestCase):
         self.sdk.feed.assert_not_called()
         self.sdk.browse.assert_called_once_with("short_play", sort="hot_score", gender="1", max_items=30)
 
+    def test_recommend_feed_refresh_rotates_to_next_batch(self):
+        self.sdk.feed = Mock(side_effect=[
+            {"items": [{"seriesId": "11111111", "title": "第一批"}], "session": "s1", "offset": 1, "has_more": True},
+            {"items": [{"seriesId": "22222222", "title": "第二批"}], "session": "s2", "offset": 2, "has_more": True},
+        ])
+        first = self.provider.home("short_play", mode="recommend")
+        self.assertEqual([item["id"] for item in first["items"]], ["11111111"])
+        same = self.provider.home("short_play", mode="recommend")
+        self.assertEqual([item["id"] for item in same["items"]], ["11111111"])
+        self.assertEqual(self.sdk.feed.call_count, 1)
+        second = self.provider.home("short_play", mode="recommend", refresh=True)
+        self.assertEqual([item["id"] for item in second["items"]], ["22222222"])
+        self.assertEqual(self.sdk.feed.call_count, 2)
+        self.assertEqual(self.sdk.feed.call_args.kwargs, {"session": "s1", "offset": 1, "limit": 18})
+
+    def test_recommend_feed_restarts_after_stream_end(self):
+        self.sdk.feed = Mock(side_effect=[
+            {"items": [{"seriesId": "11111111", "title": "第一批"}], "session": "s1", "offset": 1, "has_more": False},
+            {"items": [{"seriesId": "11111111", "title": "第一批"}], "session": "s1", "offset": 1, "has_more": False},
+        ])
+        self.provider.home("short_play", mode="recommend")
+        again = self.provider.home("short_play", mode="recommend", refresh=True)
+        self.assertEqual(again["items"][0]["id"], "11111111")
+        self.assertEqual(self.sdk.feed.call_args.kwargs["session"], "")
+        self.assertEqual(self.sdk.feed.call_args.kwargs["offset"], 0)
+
+    def test_recommend_browse_refresh_rotates_comic_batches_without_overlap(self):
+        def page(start):
+            ids = [str(51000000 + start + index) for index in range(18)]
+            return {"items": [{"series_id": sid, "title": f"漫剧 {sid}"} for sid in ids],
+                    "offset": start + 18, "shown": ids, "hasMore": start < 60}
+        self.sdk.browse_page = Mock(side_effect=[page(0), page(18), page(36), page(54)])
+        first = self.provider.home("comic_series", mode="recommend")
+        first_ids = [item["id"] for item in first["items"]]
+        self.assertEqual(len(first_ids), 30)
+        self.assertEqual(first_ids[0], "51000000")
+        self.assertEqual(first_ids[-1], "51000029")
+        self.assertFalse(first["hasMore"])
+        self.assertEqual(self.sdk.browse_page.call_count, 2)
+        same = self.provider.home("comic_series", mode="recommend")
+        self.assertEqual([item["id"] for item in same["items"]], first_ids)
+        self.assertEqual(self.sdk.browse_page.call_count, 2)
+        second = self.provider.home("comic_series", mode="recommend", refresh=True)
+        second_ids = [item["id"] for item in second["items"]]
+        self.assertEqual(len(second_ids), 30)
+        self.assertTrue(set(second_ids).isdisjoint(first_ids))
+        self.assertEqual(second_ids[0], "51000030")
+        self.assertEqual(second_ids[-1], "51000059")
+        self.sdk.browse.assert_not_called()
+
+    def test_gendered_recommend_refresh_advances_category_page(self):
+        self.sdk.browse_page = Mock(side_effect=[
+            {"items": [{"series_id": "12345678", "title": "女频第一页"}],
+             "offset": 18, "shown": ["12345678"], "hasMore": True},
+            {"items": [{"series_id": "23456789", "title": "女频第二页"}],
+             "offset": 36, "shown": ["12345678", "23456789"], "hasMore": True},
+        ])
+        first = self.provider.home("short_play", mode="recommend", gender="0")
+        self.assertEqual(first["items"][0]["id"], "12345678")
+        same = self.provider.home("short_play", mode="recommend", gender="0")
+        self.assertEqual(same["items"][0]["id"], "12345678")
+        self.assertEqual(self.sdk.browse_page.call_count, 1)
+        second = self.provider.home("short_play", mode="recommend", gender="0", refresh=True)
+        self.assertEqual(second["items"][0]["id"], "23456789")
+        self.assertEqual(self.sdk.browse_page.call_args.kwargs["offset"], 18)
+        self.assertEqual(self.sdk.browse_page.call_args.kwargs["shown"], ["12345678"])
+
+    def test_recommend_rotation_survives_provider_restart(self):
+        self.sdk.browse_page = Mock(side_effect=[
+            {"items": [{"series_id": "61000000", "title": "批次一"}],
+             "offset": 18, "shown": ["61000000"], "hasMore": True},
+            {"items": [{"series_id": "62000000", "title": "批次二"}],
+             "offset": 36, "shown": ["61000000", "62000000"], "hasMore": True},
+            {"items": [{"series_id": "63000000", "title": "批次三"}],
+             "offset": 54, "shown": ["61000000", "62000000", "63000000"], "hasMore": True},
+        ])
+        first = self.provider.home("short_play", mode="recommend", gender="0")
+        self.assertEqual(first["items"][0]["id"], "61000000")
+        self.provider.close()
+        restarted = Provider(self.work, self.sdk, self.account)
+        self.addCleanup(restarted.close)
+        second = restarted.home("short_play", mode="recommend", gender="0", refresh=True)
+        self.assertEqual(second["items"][0]["id"], "62000000")
+        third = restarted.home("short_play", mode="recommend", gender="0", refresh=True)
+        self.assertEqual(third["items"][0]["id"], "63000000")
+
     def test_series_ranking_is_a_rank_only_official_category(self):
         self.sdk.api = Mock(return_value={"code": 0, "data": {"cell_view": {
             "cell_data": [{"video_data": [{"series_id": "12345678", "title": "测试系列",
