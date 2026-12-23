@@ -1,7 +1,13 @@
+/**
+ * 桌面进程通信类型。参考片单元数据、SeasonOverview 及 preload。
+ * 片单可携带明确总数、更新文案或多季信号；可见作品按 ID 补充，不暴露原始详情。
+ * 依赖 TypeScript；旧片单与无批量查询能力的旧桥接仍可使用。
+ */
 import type {MediaRequestResult} from './media-request';
 export type Genre = 'short_play' | 'comic_series' | 'ai_series';
 export interface SeriesCast { name: string; role?: string; kind?: string; avatar?: string; }
-export interface Series {
+export interface SeasonSummary { seasonCount?: number; seasonLabel?: string; multiSeason?: boolean; }
+export interface Series extends SeasonSummary {
   id: string; title: string; cover: string; intro: string; totalEpisodes: number; tags: string[]; actors: string[]; score?: string;
   recommendText?: string; heatText?: string; likeText?: string; favoriteText?: string;
   expectText?: string; reserveText?: string;
@@ -45,6 +51,7 @@ export interface NativeBridge {
   getLibrary(): Promise<Library>; saveProgress(value: PlaybackProgress): Promise<void>;
   getHistory(query?: HistoryQuery): Promise<HistoryPage>;
   historyBadges(items: WatchBadgeQuery[]): Promise<Record<string, WatchBadge>>;
+  seasonSummaries?(ids: string[]): Promise<Record<string, SeasonSummary>>;
   toggleFavorite(series: Series, desired?: boolean): Promise<Library>; removeHistory(id: string): Promise<Library>;
   syncLibrary(options?:{background?:boolean}): Promise<{ library: Library; warnings: string[] }>;
   setOnline(online:boolean):Promise<void>;

@@ -1,8 +1,14 @@
-"""Normalize optional public catalog metadata without inventing missing values."""
+"""红果桌面片单元数据：统计、题材和系列季数。
+
+参考：1.5.40 系列剧推荐榜、新季榜、剧集详情的公开字段。
+流程：独立提取总季数或上新文案 → 保留题材顺序 → 归一统计与演职员。
+参数：metadata(raw) / season_summary(raw) 接收字典，缺少证据就省略字段；仅用标准库。
+"""
 from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 
@@ -57,6 +63,40 @@ def _premiere(raw):
         if stamp and 946684800 <= stamp <= 4102444800:
             return datetime.fromtimestamp(stamp, timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
     return ""
+
+
+_SEASON_TOKEN = r"(?:[1-9][0-9]{0,2}|[一二两三四五六七八九十]{1,3})"
+_SEASON_LABEL = re.compile(
+    rf"(?:(?:共|全|总计){_SEASON_TOKEN}季|(?:已)?更新[至到]第?{_SEASON_TOKEN}季|第{_SEASON_TOKEN}季上新)")
+
+
+def season_summary(raw):
+    """Only explicit totals and released-season labels are totals, never a title or an index."""
+    if not isinstance(raw, dict):
+        return {}
+    for key in ("seasonCount", "season_count", "season_cnt", "total_seasons", "total_season", "season_total"):
+        count = _integer(raw.get(key))
+        if count and count <= 999:
+            return {"seasonCount": count}
+    for key in ("seasonLabel", "sub_title_list", "series_sub_title_list", "secondary_infos",
+                "secondary_info_list", "sub_title", "tags", "cover_tags", "tag_info"):
+        rows = raw.get(key)
+        for row in (rows[:40] if isinstance(rows, list) else [rows]):
+            if not row:
+                continue
+            label = re.sub(r"\s+", "", unicodedata.normalize("NFKC", _item_text(row)))
+            if _SEASON_LABEL.fullmatch(label):
+                return {"seasonLabel": label}
+    # A series marker is useful for a deferred overview but not a season count.
+    flag = raw.get("is_multi_season")
+    index = _integer(raw.get("season_index")) or 0
+    if raw.get("multiSeason") is True or flag in (True, 1, "1", "true") or index > 1:
+        return {"multiSeason": True}
+    if flag in (False, 0, "0", "false") and not raw.get("related_album_id"):
+        return {"seasonCount": 1}
+    if re.fullmatch(r"[0-9]{8,24}", str(raw.get("related_album_id") or "")) and index:
+        return {"multiSeason": True}
+    return {}
 
 
 def tags(raw):
@@ -188,7 +228,7 @@ def metadata(raw):
     """Return only populated normalized metadata fields from an API row."""
     if not isinstance(raw, dict):
         return {}
-    result = {}
+    result = season_summary(raw)
 
     score = _text(_first(raw, ("score", "series_score", "seriesScore")), 20)
 

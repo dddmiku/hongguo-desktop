@@ -1,5 +1,8 @@
 """Content and account boundary for the new desktop client.
 
+片单季数：沿用 SeasonResolver；校验可见作品 ID → 批量取公开摘要 → 返回按 ID 映射的可选字段。
+由 gateway 调用，依赖现有 SDK，不创建额外账号或落盘观看记录。
+
 The vendor directory contains protocol leaves only. This module owns models,
 cache policy, request budgets, cancellation and the explicit cloud write policy.
 """
@@ -1346,6 +1349,11 @@ class Provider:
 
     def season_overview(self, series_id, refresh=False):
         return self.seasons.overview(identifier(series_id), refresh=refresh)
+
+    def season_summaries(self, ids):
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 20:
+            raise ProviderError("INPUT_INVALID", "单批季数查询限 1 至 20 部", 400)
+        return self.seasons.summaries([identifier(value) for value in ids])
 
     def comments(self, series_id, episode, cursor=0):
         sid = identifier(series_id)

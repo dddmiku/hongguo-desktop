@@ -1,4 +1,7 @@
-"""Conservative, read-only season discovery with bounded successful-result caching.
+"""红果桌面季信息。参考既有全部季及公开详情字段，使用现有 SDK、标准库。
+
+summaries(ids) 只读一批公开详情并投影季数，不把首集预览写入完整剧集缓存；
+overview(series_id) 继续独立验证系列成员和选集，resolve 只定位相邻季。
 
 The mobile detail response has ``is_multi_season``, ``related_album_id`` and
 ``season_index``. Search results are discovery candidates, never season links.
@@ -15,6 +18,7 @@ import re
 import threading
 import time
 import unicodedata
+from rank_metadata import season_summary
 
 
 _ID = re.compile(r"[0-9]{8,24}\Z")
@@ -191,6 +195,7 @@ def _metadata(sid, raw, *, from_batch=False):
             **({"is_multi_season": raw["is_multi_season"]} if "is_multi_season" in raw else {}),
             "related_album_id": str(raw.get("related_album_id") or ""),
             "season_index": _integer(raw.get("season_index")),
+            "season_summary": season_summary(raw),
             "celebrities": [{"nickname": name} for name in _actors(raw)], "series": series,
             "first_episode": min(playable) if playable else None,
             # A batch may return only preview episode rows. Count them only after
@@ -229,6 +234,36 @@ class SeasonResolver:
 
     def overview(self, series_id, refresh=False):
         return self._lookup(series_id, "overview", "读取全部季", self._overview, refresh)
+
+    def summaries(self, ids):
+        """A viewport needs at most one detail batch; never search for every card."""
+        if not 1 <= len(ids) <= 20 or any(not isinstance(sid, str) or not _ID.fullmatch(sid) for sid in ids):
+            raise ValueError("剧集列表不正确")
+        ids = list(dict.fromkeys(ids))
+        result = {}
+        with self.condition:
+            for sid in ids:
+                entry = self.values.get(sid)
+                if not entry or entry[0] <= self.clock():
+                    continue
+                bundle = entry[1]
+                if bundle["ambiguous"] or not bundle["safe"]:
+                    continue
+                indexes = sorted(number for number, _ in bundle["members"])
+                if (bundle["complete"] and len(indexes) > 1
+                        and indexes == list(range(1, len(indexes) + 1))):
+                    result[sid] = {"seasonCount": len(indexes)}
+                elif bundle["current"]["season_summary"]:
+                    result[sid] = dict(bundle["current"]["season_summary"])
+        missing = [sid for sid in ids if sid not in result]
+        if missing:
+            # Do not use get_episodes_batch: it can cache the one-episode previews.
+            rows = self.read("读取季数", lambda: self._details(missing, errors={}))
+            for sid, meta in rows.items():
+                summary = meta["season_summary"]
+                if summary:
+                    result[sid] = summary
+        return result
 
     def _lookup(self, series_id, operation, label, build, refresh):
         sid = str(series_id or "")

@@ -1,4 +1,4 @@
-.category-shelf { margin:0 0 18px; padding:9px 12px 11px; background:var(--panel); border:1px solid var(--border); border-radius:10px; }
+.category-shelf { margin:0 0 14px; padding:8px 12px 9px; background:var(--panel); border:1px solid var(--border); border-radius:10px; }
 .category-shelf-heading { display:flex; align-items:flex-start; gap:10px; min-height:27px; padding-bottom:7px; border-bottom:1px solid var(--border); }
 .category-shelf-title { display:flex; align-items:center; flex:none; gap:6px; min-height:26px; font-size:12px; font-weight:500; }
 .category-shelf-title svg { color:var(--brand); }
@@ -24,13 +24,13 @@
 .category-error>span { min-width:0; overflow-wrap:anywhere; }
 .category-error button { background:none; color:var(--brand); flex:none; padding:3px; }
 .catalog-sorts { flex-wrap:wrap; }
-.catalog-browse .catalog-filter { gap:10px; margin-bottom:14px; }
+.catalog-browse .catalog-filter { gap:10px; margin-bottom:12px; }
 .app-topnav .catalog-browse .genre-tabs { gap:6px; }
 .app-topnav .catalog-browse .genre-tabs button { min-width:72px; padding:7px 12px; font-size:11px; }
 .catalog-browse .catalog-sorts { gap:6px; }
 .catalog-browse .catalog-sorts .chip { padding:6px 10px; font-size:11px; }
 .catalog-page .category-shelf+.hero-skeleton { margin-top:0; }
-.catalog-page .feature-layout { margin-bottom:27px; }
+.catalog-page .feature-layout { margin-bottom:18px; }
 .catalog-page .load-more { min-height:45px; padding:25px 0 0; color:var(--muted); font-size:12px; }
 .catalog-page .load-more>span { display:inline-flex; align-items:center; gap:7px; }
 .catalog-page .load-more.loading { color:var(--brand); }

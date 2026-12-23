@@ -1,4 +1,4 @@
-.account-login-tabs { display:flex; width:100%; gap:6px; padding:5px; margin-top:23px; border:1px solid var(--border); border-radius:10px; background:var(--bg); }
+.account-login-tabs { display:flex; width:100%; gap:6px; padding:4px; margin-top:14px; border:1px solid var(--border); border-radius:10px; background:var(--bg); }
 .account-login-tabs>button { display:flex; justify-content:center; align-items:center; gap:8px; flex:1; min-height:39px; padding:8px 10px; background:transparent; color:var(--muted); border:1px solid transparent; border-radius:7px; font-size:12px; transition:background .15s,color .15s; }
 .account-login-tabs>button:hover { background:var(--surface); color:var(--text); }
 .account-login-tabs>button[aria-selected="true"] { color:var(--brand); background:rgba(var(--brand-rgb),.11); border-color:rgba(var(--brand-rgb),.22); }

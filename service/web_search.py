@@ -1,4 +1,8 @@
-"""Anonymous official website search; titles are candidates, never season links."""
+"""Anonymous official website search; titles are candidates, never season links.
+
+参考桌面搜索建议：筛选真实作品 ID → 投影标签与显式季数 → 返回公开条目。
+_rows(value, key) 接收现有搜索结果，沿用 requests 和 rank_metadata，不触发附加请求。
+"""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -9,6 +13,7 @@ import time
 import requests
 from urllib.parse import urlsplit
 import network
+from rank_metadata import season_summary
 
 ORIGIN='https://hongguoduanju.com'
 
@@ -80,7 +85,7 @@ class OfficialWebSearch:
             # Without a real series ID it must not appear as a playable result.
             if not re.fullmatch(r'\d{8,24}',sid) or not title.strip() or sid in seen:continue
             seen.add(sid)
-            result.append({'series_id':sid,'title':title[:200],
+            result.append({**season_summary(video), 'series_id':sid,'title':title[:200],
                            'cover':str(video.get('series_cover') or '')[:3000],
                            'episode_cnt':video.get('episode_cnt',0),
                            'intro':str(video.get('series_intro') or '')[:2000],

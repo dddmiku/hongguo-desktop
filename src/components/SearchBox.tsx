@@ -1,3 +1,10 @@
+/**
+ * 红果桌面搜索建议。参考 原有搜索建议与季数摘要。
+ * 按关键词防抖取建议 → 同行显示季数和集数 → 支持键盘选剧。
+ * 传入 inputRef / onSelect / onSearch，依赖 React 和 NativeBridge。
+ */
+import { SeasonCount } from './SeasonCount';
+import { genreTags } from '../season-info';
 import {useCallback,useEffect,useId,useRef,useState} from 'react';
 import type {KeyboardEvent,Ref} from 'react';
 import {ArrowRight,ChevronRight,LoaderCircle,RefreshCw,Search,X} from 'lucide-react';
@@ -86,7 +93,7 @@ export default function SearchBox({inputRef,onSearch,onSelect}:Props){
     {expanded&&<div className="search-suggestions" data-query={query}>
       <div className="search-suggestions-heading"><span>搜索结果</span><small>{loading?'正在搜索':items.length?`${items.length} 部作品`:''}</small></div>
       {loading?<div className="search-suggestions-status" role="status"><LoaderCircle size={18} className="spin"/><span>正在找相关故事…</span></div>:current?.phase==='error'?<div className="search-suggestions-status search-suggestions-error" role="status"><span>{current.error}</span><button type="button" className="btn subtle" onPointerDown={event=>event.preventDefault()} onClick={()=>setRetry(number=>number+1)}><RefreshCw size={14}/>重试</button></div>:!items.length?<div className="search-suggestions-status" role="status"><span>暂时没有匹配的作品，试试其他关键词。</span></div>:<div className="search-suggestions-list" id={listId} role="listbox" aria-label="搜索建议">
-        {items.map((series,index)=><button type="button" role="option" id={`${listId}-${index}`} key={series.id} data-series-id={series.id} aria-selected={selected===index} aria-label={`查看 ${series.title}`} tabIndex={-1} className={`search-suggestion ${selected===index?'active':''}`} onPointerDown={event=>event.preventDefault()} onMouseMove={()=>setSelected(index)} onClick={()=>choose(series)}><Poster cover={series.cover} title={series.title}/><span className="search-suggestion-copy"><strong><Match title={series.title} query={query}/></strong><span><small>{series.totalEpisodes>0?`全 ${series.totalEpisodes} 集`:'剧集'}</small>{series.tags?.slice(0,2).map(tag=><small key={tag}>{tag}</small>)}</span></span><ChevronRight size={15}/></button>)}
+        {items.map((series,index)=><button type="button" role="option" id={`${listId}-${index}`} key={series.id} data-series-id={series.id} aria-selected={selected===index} aria-label={`查看 ${series.title}`} tabIndex={-1} className={`search-suggestion ${selected===index?'active':''}`} onPointerDown={event=>event.preventDefault()} onMouseMove={()=>setSelected(index)} onClick={()=>choose(series)}><Poster cover={series.cover} title={series.title}/><span className="search-suggestion-copy"><strong><Match title={series.title} query={query}/></strong><span><SeasonCount series={series}/><small>{series.totalEpisodes>0?`全 ${series.totalEpisodes} 集`:'剧集'}</small>{genreTags(series).slice(0,2).map(tag=><small key={tag}>{tag}</small>)}</span></span><ChevronRight size={15}/></button>)}
       </div>}
       <button type="button" className="search-suggestions-all" onPointerDown={event=>event.preventDefault()} onClick={submit}><span>查看全部搜索结果</span><ArrowRight size={15}/></button>
     </div>}

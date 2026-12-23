@@ -1,6 +1,15 @@
-import {describe,expect,it,vi} from 'vitest';
+/**
+ * 红果桌面全部季概览读取与共享回写单元测试。
+ * 参考 src/components/SeasonOverview.tsx 与 src/season-store.ts（1.5.40）。
+ * 流程：
+ * 1) 校验 requestSeasonOverview 对错作品响应、不完整结果与多季顺序的边界处理 →
+ * 2) 校验通过 seasonStore.overview 首次加载与刷新回写共享缓存及触发订阅通知。
+ * 参数与依赖：依赖 Vitest、SeasonOverview 与 seasonStore，使用 stub window.hongguo 无外部网络依赖。
+ */
+import {afterEach,describe,expect,it,vi} from 'vitest';
 import type {NativeBridge,SeasonOverview} from '../../shared/contracts';
 import {requestSeasonOverview} from './SeasonOverview';
+import {seasonStore} from '../season-store';
 
 const source='12345678';
 const overview:SeasonOverview={seriesId:source,status:'single',source:null,currentSeason:1,seasons:[]};
@@ -51,5 +60,49 @@ describe('全部季读取边界',()=>{
     expect(initial.seasons[18].series.totalEpisodes).toBe(119);
     expect(updated.seasons[18].series.totalEpisodes).toBe(120);
     expect(request.mock.calls).toEqual([[`/catalog/series/${source}/seasons`,{timeout:90000}],[`/catalog/series/${source}/seasons?refresh=true`,{timeout:90000}]]);
+  });
+});
+
+describe('seasonStore.overview 共享与刷新回写',()=>{
+  afterEach(()=>{
+    seasonStore.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it('首次读取与刷新都会把核实结果回写共享缓存并同步同系列官方季',async()=>{
+    const s1={id:source,title:'第一季',cover:'',intro:'',totalEpisodes:60,tags:[],actors:[]};
+    const s2={...s1,id:'87654321',title:'第二季'};
+    const s3={...s1,id:'87654322',title:'第三季'};
+    const partial:SeasonOverview={
+      seriesId:source,status:'found',source:'official',currentSeason:1,complete:false,
+      warning:'部分季暂未补齐，可刷新重试。',
+      seasons:[{season:1,series:s1},{season:2,series:s2}],
+    };
+    const complete:SeasonOverview={
+      seriesId:source,status:'found',source:'official',currentSeason:1,complete:true,
+      seasons:[{season:1,series:s1},{season:2,series:s2},{season:3,series:s3}],
+    };
+    const request=vi.fn(async(route:string)=>route.includes('refresh=true')?complete:partial);
+    vi.stubGlobal('window',{hongguo:bridge(request)});
+
+    const onSource=vi.fn();
+    const onSecond=vi.fn();
+    const unsub1=seasonStore.subscribe(source,onSource);
+    const unsub2=seasonStore.subscribe(s2.id,onSecond);
+
+    await expect(seasonStore.overview(source)).resolves.toEqual(partial);
+    expect(seasonStore.get(source)).toEqual({count:2,text:'已找到2季',kind:'partial'});
+    expect(seasonStore.get(s2.id)).toEqual({count:2,text:'已找到2季',kind:'partial'});
+    expect(onSource).toHaveBeenCalledTimes(1);
+    expect(onSecond).toHaveBeenCalledTimes(1);
+
+    await expect(seasonStore.overview(source,true)).resolves.toEqual(complete);
+    expect(seasonStore.get(source)).toEqual({count:3,text:'共3季',kind:'total'});
+    expect(seasonStore.get(s2.id)).toEqual({count:3,text:'共3季',kind:'total'});
+    expect(seasonStore.get(s3.id)).toEqual({count:3,text:'共3季',kind:'total'});
+    expect(onSource).toHaveBeenCalledTimes(2);
+    expect(onSecond).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls).toEqual([[`/catalog/series/${source}/seasons`,{timeout:90000}],[`/catalog/series/${source}/seasons?refresh=true`,{timeout:90000}]]);
+    unsub1();unsub2();
   });
 });

@@ -1,3 +1,9 @@
+/**
+ * 红果桌面片单快照。参考 1.5.40 公开片单缓存及季数合同。
+ * 校验字段 → 独立保留有效季数或上新提示 → 按现有容量和隐私规则存取。
+ * 依赖 localStorage 与 season-info，旧快照可读。
+ */
+import { listedSeasons } from './season-info';
 import type { Series } from '../shared/contracts';
 import { uniqueCatalogItems } from './catalog-pagination';
 
@@ -36,9 +42,12 @@ function series(value: Series): Series | null {
     const role = text(item.role, 80).trim(), kind = text(item.kind, 30).trim(), avatar = /^https?:\/\//.test(item.avatar || '') ? text(item.avatar, 3000) : '';
     return [{ name, ...(role ? { role } : {}), ...(kind ? { kind } : {}), ...(avatar ? { avatar } : {}) }];
   }) : [];
+  const season = listedSeasons(value);
   const scoreCount = positive(value.scoreCount), playCount = positive(value.playCount), followCount = positive(value.followCount),
     diggCount = positive(value.diggCount), hotScore = positive(value.hotScore), commentCount = positive(value.commentCount);
   return { id: String(value.id), title: text(value.title), cover: /^https?:\/\//.test(value.cover || '') ? text(value.cover, 3000) : '', intro: text(value.intro, 3000), totalEpisodes: Number.isFinite(value.totalEpisodes) ? Math.max(0, value.totalEpisodes) : 0, tags: names(value.tags), actors: names(value.actors),
+    ...(season ? season.kind === 'total' ? { seasonCount: season.count } : { seasonLabel: season.text }
+      : value.multiSeason === true ? { multiSeason: true } : {}),
     ...optionalText('score', 30), ...optionalText('recommendText', 40), ...optionalText('heatText', 40), ...optionalText('likeText', 40), ...optionalText('favoriteText', 40),
     ...optionalText('expectText', 40), ...optionalText('reserveText', 40),
     ...(scoreCount ? { scoreCount } : {}), ...(playCount ? { playCount } : {}), ...(followCount ? { followCount } : {}),

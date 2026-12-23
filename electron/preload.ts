@@ -1,3 +1,8 @@
+/**
+ * 红果桌面预加载桥。参考 shared/contracts.ts 的 NativeBridge。
+ * 将前端可见作品 ID 交给主进程校验，返回公开季数；其余 IPC 的参数和生命周期不变。
+ * 在 Electron 隔离上下文中加载，依赖 contextBridge / ipcRenderer。
+ */
 import { contextBridge, ipcRenderer } from 'electron';
 import type { NativeBridge, UpdateTask } from '../shared/contracts';
 const shutdownCallbacks = new Set<() => Promise<void>>();
@@ -13,6 +18,7 @@ const bridge:NativeBridge={
   getLibrary:()=>ipcRenderer.invoke('library:get'),saveProgress:value=>ipcRenderer.invoke('library:progress',value),
   getHistory:query=>ipcRenderer.invoke('history:query',query),
   historyBadges:items=>ipcRenderer.invoke('history:badges',items),
+  seasonSummaries:ids=>ipcRenderer.invoke('catalog:season-summaries',ids),
   toggleFavorite:(series,desired)=>ipcRenderer.invoke('library:favorite',series,desired),removeHistory:id=>ipcRenderer.invoke('library:remove',id),syncLibrary:options=>ipcRenderer.invoke('library:sync',options),
   setOnline:online=>ipcRenderer.invoke('library:online',online),
   recordPlaybackDiagnostics:snapshot=>ipcRenderer.invoke('playback:diagnostics',snapshot),

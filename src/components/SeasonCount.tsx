@@ -1,0 +1,46 @@
+/**
+ * 红果桌面作品季数展示。参考片单标签与全部季概览。
+ * 先显示已知季数 → 共用可见性观察器补齐缺项 → 同步详情和播放器返回的结果。
+ * 传入 Series；passive 用于已有完整概览请求的入口。依赖 React 和可选的桌面季数桥。
+ */
+import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
+import type { Series } from '../../shared/contracts';
+import { displaySeasonText, genreTags, listedSeasons, validSeriesId } from '../season-info';
+import { seasonStore } from '../season-store';
+
+const watchers = new WeakMap<Element, (visible: boolean) => void>();
+let observer: IntersectionObserver | undefined;
+function observe(target: Element, id: string) {
+  if (typeof IntersectionObserver === 'undefined') return seasonStore.enter(id);
+  observer ??= new IntersectionObserver(entries => {
+    for (const entry of entries) watchers.get(entry.target)?.(entry.isIntersecting);
+  }, { rootMargin: '60px 0px' });
+  let release: (() => void) | undefined;
+  watchers.set(target, visible => {
+    if (visible) release ??= seasonStore.enter(id);
+    else { release?.(); release = undefined; }
+  });
+  observer.observe(target);
+  return () => { observer?.unobserve(target); watchers.delete(target); release?.(); };
+}
+
+export function SeasonCount({ series, passive = false }: { series: Series; passive?: boolean }) {
+  const id = series.id, listed = listedSeasons(series);
+  const subscribe = useCallback((notify: () => void) => seasonStore.subscribe(id, notify), [id]);
+  const cached = useSyncExternalStore(subscribe, () => seasonStore.get(id), () => undefined);
+  const text = displaySeasonText(listed, cached);
+  const node = useRef<HTMLSpanElement>(null);
+  const lookup = !passive && !listed && validSeriesId(id) && typeof window !== 'undefined' && !!window.hongguo?.seasonSummaries;
+  useEffect(() => {
+    if (lookup && node.current) return observe(node.current, id);
+  }, [lookup, id]);
+  if (!text && !lookup) return null;
+  return <span ref={node} className={text ? 'season-count' : 'season-probe'} aria-hidden={!text || undefined}>{text}</span>;
+}
+
+/** The title and bookmark share only their own row; season and genre get the full card width. */
+export function SeriesMeta({ series, fallback = '红果短剧' }: { series: Series; fallback?: string }) {
+  const tags = genreTags(series).slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || fallback;
+  return <p className="series-meta"><SeasonCount series={series}/><span className="series-genre" title={tags}>{tags}</span></p>;
+}
+

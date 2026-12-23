@@ -1,4 +1,10 @@
-"""Season continuity contracts; public metadata only, no account or media RPCs."""
+"""红果桌面季信息与批量季数摘要单测。
+
+参考：service/seasons.py 的 SeasonResolver（overview/resolve/summaries）与 _metadata 契约。
+流程：
+1) 校验系列发现、官方合集链接、回退补全、并发去重与缓存失效策略；
+2) 校验 summaries(ids) 缓存命中复用、未命中批量投影、20 项限额与去重校验、缓存隔离及不完整缓存回退。
+"""
 from copy import deepcopy
 from pathlib import Path
 import sys
@@ -1604,6 +1610,198 @@ class SeasonTests(unittest.TestCase):
         second.join(timeout=5)
         self.assertEqual(len(results), 2)
         self.assertEqual(sdk.api.call_count, 3)
+
+    def test_summaries_reuses_complete_cached_overview_without_extra_requests(self):
+        rows = [
+            metadata(CURRENT, "家里家外", season=1, album=ALBUM, total_episode=79,
+                     video_list=[{"vid_index": 1, "vid": "11111111"}]),
+            metadata(NEXT, "家里家外2", season=2, album=ALBUM, total_episode=111,
+                     video_list=[{"vid_index": 1, "vid": "22222222"}]),
+            metadata(THIRD, "家里家外3", season=3, album=ALBUM, total_episode=90,
+                     video_list=[{"vid_index": 1, "vid": "33333333"}]),
+        ]
+        resolver, sdk, detail = self.resolver(rows)
+        overview = resolver.overview(CURRENT)
+        self.assertTrue(overview["complete"])
+        calls_before = sdk.api.call_count
+
+        summary = resolver.summaries([CURRENT, NEXT, THIRD])
+
+        self.assertEqual(summary, {
+            CURRENT: {"seasonCount": 3},
+            NEXT: {"seasonCount": 3},
+            THIRD: {"seasonCount": 3},
+        })
+        self.assertEqual(sdk.api.call_count, calls_before)
+        detail.assert_not_called()
+        summary[CURRENT]["seasonCount"] = 99
+        self.assertEqual(resolver.summaries([CURRENT]), {CURRENT: {"seasonCount": 3}})
+
+    def test_summaries_fetches_missed_ids_via_single_batch_detail_and_projects_variants(self):
+        fifth = "56789012"
+        plain = metadata(fifth, "普通无信号作品", total_episode=60)
+        plain.pop("is_multi_season")
+        rows = [
+            metadata(CURRENT, "系列甲", sub_title_list=[{"content": "共4季", "data_type": 0}], total_episode=80),
+            metadata(NEXT, "系列乙", season=1, album=ALBUM, total_episode=70),
+            metadata(THIRD, "单季丙", total_episode=50),
+            metadata(OTHER, "上新丁", sub_title_list=[{"content": "第11季上新"}], total_episode=40),
+            plain,
+        ]
+        resolver, sdk, detail = self.resolver(rows)
+
+        summary = resolver.summaries([CURRENT, NEXT, THIRD, OTHER, fifth])
+
+        self.assertEqual(summary, {
+            CURRENT: {"seasonLabel": "共4季"},
+            NEXT: {"multiSeason": True},
+            THIRD: {"seasonCount": 1},
+            OTHER: {"seasonLabel": "第11季上新"},
+        })
+        self.assertNotIn(fifth, summary)
+        self.assertEqual(sdk.api.call_count, 1)
+        call = sdk.api.call_args_list[0]
+        self.assertEqual(call.args[:2], ("POST", "/novel/player/multi_video_detail/v1/"))
+        self.assertEqual(call.kwargs["body"]["series_id"], ",".join([CURRENT, NEXT, THIRD, OTHER, fifth]))
+        detail.assert_not_called()
+
+    def test_summaries_enforces_batch_limit_deduplicates_and_rejects_invalid_ids(self):
+        ids = [str(61000000 + index) for index in range(21)]
+        rows = [metadata(sid, f"作品{index}", season=1, album=ALBUM, total_episode=20)
+                for index, sid in enumerate(ids)]
+        resolver, sdk, detail = self.resolver(rows)
+
+        # Exactly 20 IDs succeed in a single batch call.
+        twenty = resolver.summaries(ids[:20])
+        self.assertEqual(len(twenty), 20)
+        self.assertEqual(sdk.api.call_count, 1)
+        self.assertEqual(sdk.api.call_args_list[0].kwargs["body"]["series_id"], ",".join(ids[:20]))
+
+        # Duplicate IDs are deduplicated in order before requesting upstream.
+        sdk.api.reset_mock()
+        deduped = resolver.summaries([ids[0], ids[1], ids[0], ids[1]])
+        self.assertEqual(deduped, {ids[0]: {"multiSeason": True}, ids[1]: {"multiSeason": True}})
+        self.assertEqual(sdk.api.call_count, 1)
+        self.assertEqual(sdk.api.call_args_list[0].kwargs["body"]["series_id"], f"{ids[0]},{ids[1]}")
+
+        # Empty, over-limit (even with duplicates), and invalid IDs raise without calling SDK.
+        sdk.api.reset_mock()
+        invalid_batches = (
+            [],
+            ids,
+            [ids[0]] * 21,
+            ["1234567"],
+            ["1" * 25],
+            ["1234567a"],
+            [""],
+            [12345678],
+            [ids[0], "bad-id"],
+        )
+        for bad in invalid_batches:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    resolver.summaries(bad)
+        sdk.api.assert_not_called()
+        detail.assert_not_called()
+
+    def test_summaries_does_not_pollute_full_series_cache_with_preview_batch(self):
+        rows = [
+            metadata(CURRENT, "家里家外", season=1, album=ALBUM, total_episode=79,
+                     video_list=[{"vid_index": 1, "vid": "11111111"}]),
+            metadata(NEXT, "家里家外2", season=2, album=ALBUM, total_episode=111,
+                     video_list=[{"vid_index": 1, "vid": "22222222"}]),
+        ]
+        resolver, sdk, detail = self.resolver(rows)
+        sdk.get_episodes_batch = Mock(side_effect=AssertionError("must not call get_episodes_batch"))
+        def preview_only(method, path, **kwargs):
+            result = sdk._api(method, path, **kwargs)
+            if method == "POST" and "," in kwargs["body"]["series_id"]:
+                for entry in result["data"].values():
+                    entry["video_data"].pop("total_episode", None)
+                    entry["video_data"]["video_list"] = [{"vid_index": 1, "vid": "99999999"}]
+            return result
+        sdk.api.side_effect = preview_only
+
+        summary = resolver.summaries([CURRENT, NEXT])
+
+        self.assertEqual(summary, {CURRENT: {"multiSeason": True}, NEXT: {"multiSeason": True}})
+        self.assertEqual(len(resolver.values), 0)
+        sdk.get_episodes_batch.assert_not_called()
+        detail.assert_not_called()
+
+        # Subsequent overview still reads full totals rather than preview rows.
+        overview = resolver.overview(CURRENT)
+        self.assertEqual([row["series"]["totalEpisodes"] for row in overview["seasons"]], [79, 111])
+
+    def test_summaries_handles_incomplete_ambiguous_expired_and_partial_error_cases(self):
+        now = [100.0]
+        # 1) Incomplete overview cache must not fabricate seasonCount from partial members;
+        #    it falls back to cached current season_summary when present.
+        resolver, sdk, _, fallback, rows, ids = self.web_family()
+        sdk.search_rows = rows[:1]
+        overview = resolver.overview(ids[0])
+        self.assertFalse(overview["complete"])
+        calls_before = sdk.api.call_count
+        self.assertEqual(resolver.summaries([ids[0]]), {ids[0]: {"multiSeason": True}})
+        self.assertEqual(sdk.api.call_count, calls_before)
+
+        # 2) Complete cache with a gap (seasons 1 and 3 only) must not report seasonCount=2.
+        gapped_rows = [
+            metadata(CURRENT, "断档剧", season=1, album=ALBUM, total_episode=40,
+                     sub_title_list=[{"content": "更新至第3季"}]),
+            metadata(THIRD, "断档剧3", season=3, album=ALBUM, total_episode=50),
+        ]
+        gap_resolver, gap_sdk, _ = self.resolver(gapped_rows, clock=lambda: now[0])
+        gap_overview = gap_resolver.overview(CURRENT)
+        self.assertTrue(gap_overview["complete"])
+        calls_before = gap_sdk.api.call_count
+        self.assertEqual(gap_resolver.summaries([CURRENT]), {CURRENT: {"seasonLabel": "更新至第3季"}})
+        self.assertEqual(gap_sdk.api.call_count, calls_before)
+
+        # 3) Expired cache entry falls back to batch detail fetch.
+        now[0] += 1000
+        self.assertEqual(gap_resolver.summaries([CURRENT]), {CURRENT: {"seasonLabel": "更新至第3季"}})
+        self.assertEqual(gap_sdk.api.call_count, calls_before + 1)
+
+        # 4) Incomplete cache whose current has no season_summary falls back to batch fetch.
+        plain_one = metadata(CURRENT, "无标记剧", total_episode=20)
+        plain_one.pop("is_multi_season")
+        plain_two = metadata(NEXT, "无标记剧2", total_episode=30)
+        plain_two.pop("is_multi_season")
+        no_signal_resolver, no_signal_sdk, _ = self.resolver([plain_one, plain_two])
+        no_signal_resolver.overview(CURRENT)
+        # Force cached bundle incomplete with empty current season_summary.
+        expires, bundle = no_signal_resolver.values[CURRENT]
+        bundle["complete"] = False
+        bundle["current"]["season_summary"] = {}
+        no_signal_resolver.values[CURRENT] = (expires, bundle)
+        calls_before = no_signal_sdk.api.call_count
+        self.assertEqual(no_signal_resolver.summaries([CURRENT]), {})
+        self.assertEqual(no_signal_sdk.api.call_count, calls_before + 1)
+
+        # 5) Ambiguous cache is skipped and falls back to batch detail fetch.
+        amb_rows = [
+            metadata(CURRENT, "春风", season=1, album=ALBUM, total_episode=20),
+            metadata(NEXT, "夏雨", season=2, album=ALBUM, total_episode=20),
+            metadata(OTHER, "秋露", season=2, album=ALBUM, total_episode=20),
+        ]
+        amb_resolver, amb_sdk, _ = self.resolver(amb_rows)
+        self.assertEqual(amb_resolver.overview(CURRENT)["status"], "ambiguous")
+        calls_before = amb_sdk.api.call_count
+        self.assertEqual(amb_resolver.summaries([CURRENT]), {CURRENT: {"multiSeason": True}})
+        self.assertEqual(amb_sdk.api.call_count, calls_before + 1)
+
+        # 6) Partial upstream row failure in a batch preserves successful rows.
+        partial_resolver, partial_sdk, _ = self.resolver([
+            metadata(CURRENT, "正常剧", sub_title_list=[{"content": "全3季"}], total_episode=20),
+            metadata(NEXT, "缺损剧", total_episode=20),
+        ])
+        def missing_one(method, path, **kwargs):
+            result = partial_sdk._api(method, path, **kwargs)
+            result["data"][NEXT] = {"video_data": None}
+            return result
+        partial_sdk.api.side_effect = missing_one
+        self.assertEqual(partial_resolver.summaries([CURRENT, NEXT]), {CURRENT: {"seasonLabel": "全3季"}})
 
 
 if __name__ == "__main__":

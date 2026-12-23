@@ -1,5 +1,8 @@
 """Private loopback gateway, supervised by Electron's stdin pipe.
 
+剧集季数查询：与已有片单路由共用本机访问校验，接收逗号分隔的 1 至 20 个作品 ID，
+调用 Provider.season_summaries，只返回季数摘要；由 Electron 监督启动，依赖 FastAPI。
+
 No original desktop server is imported. Each launch owns a random API port,
 its signer process and the new media manager; all are closed on parent EOF.
 """
@@ -149,6 +152,10 @@ def create_app(provider, token, media_manager=None, signer_ok=lambda: True, cove
     @app.get("/catalog/filters")
     def filters(genre: str = Query("short_play", max_length=32)):
         return provider.filters(genre)
+
+    @app.get("/catalog/season-summaries")
+    def season_summaries(ids: str = Query(..., min_length=8, max_length=499)):
+        return provider.season_summaries(ids.split(","))
 
     @app.get("/catalog/series/{series_id}")
     def detail(series_id: str):

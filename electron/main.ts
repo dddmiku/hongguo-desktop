@@ -1,3 +1,8 @@
+/**
+ * 红果桌面 Electron 入口。参考既有 catalog / history IPC。
+ * 启动本机服务并注册 IPC；季数仅接收 1–20 个数字 ID，去重后交给公开摘要路由。
+ * 由 loader 加载，依赖 Electron、Supervisor 和现有应用配置。
+ */
 import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, nativeTheme, dialog, screen, net, protocol, session } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -245,6 +250,11 @@ async function boot(){
   });
   handle('history:query',(query:HistoryQuery={})=>store.historyPage(currentUid,query));
   handle('history:badges',(items:WatchBadgeQuery[])=>store.historyBadges(currentUid,Array.isArray(items)?items:[]));
+  handle('catalog:season-summaries', (ids: unknown) => {
+    if (!Array.isArray(ids) || !ids.length || ids.length > 20 ||
+        !ids.every(id => typeof id === 'string' && /^[0-9]{8,24}$/.test(id))) throw new Error('季数查询参数不正确');
+    return supervisor.request('/catalog/season-summaries?ids=' + [...new Set(ids)].join(','), { timeout: 20000 });
+  });
   handle('library:favorite',async(series:Series,desired?:boolean)=>{
     if(!series||typeof series.id!=='string'||!/^\d{8,24}$/.test(series.id)||desired!==undefined&&typeof desired!=='boolean')throw new Error('收藏参数不正确');
     const uid=currentUid,revision=identityRevision,key=revision+':'+series.id;

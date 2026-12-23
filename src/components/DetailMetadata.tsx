@@ -1,3 +1,9 @@
+/**
+ * 红果桌面剧集资料。参考 详情统计和公共季数解析。
+ * 从 series 提取评分、演职员和题材 → 排除已放入详情标题区的季数标签。
+ * 依赖 React 和 detail-metadata，episodeCount 可选。
+ */
+import { genreTags } from '../season-info';
 import { Bookmark, Flame, MessageSquare, Star, ThumbsUp } from 'lucide-react';
 import { useState } from 'react';
 import type { Series } from '../../shared/contracts';
@@ -36,7 +42,7 @@ export default function DetailMetadata({ series, episodeCount = 0 }: Props) {
     { label: '状态', value: text(series.status, 30) },
     { label: '上线时间', value: text(series.premiere, 40) },
   ].filter(item => !!item.value);
-  const tags = Array.from(new Set((Array.isArray(series.tags) ? series.tags : []).map(value => text(value, 80)).filter(Boolean)))
+  const tags = Array.from(new Set(genreTags(series).map(value => text(value, 80)).filter(Boolean)))
     .filter(tag => !/^全\s*\d+\s*集$/u.test(tag) && !/^红果热度值/u.test(tag)).slice(0, 14);
   const cast = (Array.isArray(series.cast) ? series.cast : []).flatMap(person => {
     if (!person || typeof person.name !== 'string') return [];

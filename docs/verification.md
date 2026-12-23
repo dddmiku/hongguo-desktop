@@ -457,3 +457,14 @@ HLS 故障组使用本机受控回复，不表示所有公网中断均已覆盖�
 - 打包后实际渲染检查：使用 1.5.40 打包程序加载真实 `styles.css`，多季已看卡片只渲染 1 个「看到第 5 季」徽标，距海报右边缘与上边缘均为 9 像素，未渲染当前季标签；截图见 `_work/card-badge-qa/card-badges.png`。
 - `node tools/qa-hot-update.mjs`：5 组热更新端到端检查通过（1.5.40 基础启动、模拟下一热版本加载、同步加载失败回滚、界面未就绪回滚、第二实例隔离）。
 - 构建与安装包校验：`release/hongguo-1.5.40-setup.exe` 为 267981217 字节，SHA-256 `e90dc58f6171f5c9168960f2a2e88c74d6614e82befde257bfade27a79e1fd85`；`tools/publish.py` 的 `verify_installer` 通过。`release/hongguo-hot-1.5.40.zip` 为 2375424 字节、103 个文件，SHA-256 `00e86e05e8d8f4ffbe0305c82d8c6579338d062bd577408348667b8ce65e40f5`，运行键与 1.5.39 相同，可走热更新。
+
+# 1.5.41 全站季数展示与多页布局优化
+
+2026-12-24，Windows 10 x64。范围为 PC 全站季数展示、批量季数摘要接口与多页布局优化。
+
+- 全站内容入口（发现、为你推荐、排行榜、探索片库、搜索建议、搜索结果、我的收藏、观看历史、剧集详情、播放页标题与全屏工具条、返回播放悬浮条）补齐可核实季数或官方上新季数，与海报右上角「看到第 N 季」分别呈现且题材标签去重；发现页、推荐页与抽屉的「接着看」区域保持仅显示剧名与播放进度。
+- `npm run verify`：类型检查通过，60 个测试文件、610/610 项通过（新增 `src/season-info.test.ts`、`src/season-store.test.ts`，更新卡片、缓存、详情元数据与全部季测试）。
+- `python -X utf8 -B tools/run-service-tests.py`：666 项通过（skipped=7，新增 12 项季数摘要、批量缓存与 `/catalog/season-summaries` 路由校验用例）；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"` 93/93 通过。
+- `node tools/qa-page-layout.mjs`：离线隔离 Electron 全页 24 视图（1393×792 / 1440×960 / 1920×1080 / 940×640，深色与浅色）14/14 断言通过：横向溢出 0、控件碰撞 0、文本裁切 0；1393px 榜单首卡统计由 3 行降至 2 行，卡片高度 329px→307px，榜单首排 304px→249px，推荐首排 804px→668px；三处「接着看」确认 0 个季数标签；其余 12 个内容入口均展示季数且批量查询单批 ≤ 20 去重生效。
+- `node tools/qa-hot-update.mjs`：基于 `release/win-unpacked/红果桌面.exe` 完成 5 组热更新端到端检查并通过（1.5.41 基础启动、模拟下一热版本加载、同步加载失败回滚、界面未就绪回滚、第二实例隔离）。
+- 构建与安装包校验：`release/hongguo-1.5.41-setup.exe` 为 267994665 字节，SHA-256 `4edac3de59cd95cc18ae35a27053f3b3a75429c330490f2c917b730b263e952d`；`tools/publish.py` 的 `verify_installer` 通过（本机 `signExecutable=false`，按 SHA-256 与内容核验）。`release/hongguo-hot-1.5.41.zip` 为 2381457 字节、103 个文件，SHA-256 `7ecd41c494b5c273945e6567bfb3b8058d832cf01930bee8f2fa96079146a099`，运行键 `9e692d9623a42db3ca0a4ae3477086294c57cd1eeffa947dc8b96045bf56c8d8`（与 1.5.39/1.5.40 相同，可走热更新）。

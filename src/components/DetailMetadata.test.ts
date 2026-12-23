@@ -1,3 +1,11 @@
+/**
+ * 红果桌面剧集详情元数据与统计组件单元测试。
+ * 参考 src/detail-metadata.ts、src/components/DetailMetadata.tsx 与 src/season-info.ts（1.5.40）。
+ * 流程：
+ * 1) 校验评分/热度等数值格式化与统计渲染 → 2) 校验列表与详情合并回填（含季数保留）→
+ * 3) 校验 DetailMetadata 标签列表过滤剧集进度伪标签与季数文案。
+ * 参数与依赖：依赖 Vitest、react-dom/server、DetailMetadata 与 mergeSeriesDetail，无外部网络依赖。
+ */
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -89,5 +97,43 @@ describe('详情统计数据', () => {
     expect(html).toContain('青春');
     expect(html).toContain('src="https://example.com/fang.jpg"');
     expect(html.indexOf('主演')).toBeLessThan(html.indexOf('出品方'));
+  });
+
+  it('合并详情时保留列表季数信息，详情自身带有季数时以详情为准', () => {
+    const listedWithCount: Series = { ...base, seasonCount: 3, tags: ['共3季', '青春'] };
+    const fetchedWithoutSeason: Series = { ...base, tags: ['校园生活', '反转'] };
+    const mergedCount = mergeSeriesDetail(listedWithCount, { series: fetchedWithoutSeason, episodes: [] }).series;
+    expect(mergedCount.seasonCount).toBe(3);
+    expect(mergedCount.seasonLabel).toBeUndefined();
+
+    const listedWithTagSeason: Series = { ...base, tags: ['更新至第4季', '青春'] };
+    const mergedLabel = mergeSeriesDetail(listedWithTagSeason, { series: fetchedWithoutSeason, episodes: [] }).series;
+    expect(mergedLabel.seasonLabel).toBe('更新至第4季');
+    expect(mergedLabel.seasonCount).toBeUndefined();
+
+    const fetchedAuthoritative: Series = { ...base, seasonCount: 5, tags: ['校园生活'] };
+    const mergedOverride = mergeSeriesDetail(
+      { ...base, seasonLabel: '更新至第4季' },
+      { series: fetchedAuthoritative, episodes: [] },
+    ).series;
+    expect(mergedOverride.seasonCount).toBe(5);
+    expect(mergedOverride.seasonLabel).toBeUndefined();
+  });
+
+  it('详情标签区过滤季数文案但保留普通题材和含年份标签', () => {
+    const html = renderToStaticMarkup(createElement(DetailMetadata, {
+      series: {
+        ...base,
+        seasonCount: 3,
+        tags: ['共3季', '更新至第3季', '第2季上新', '第2季', '青春', '回到1998'],
+      },
+      episodeCount: 112,
+    }));
+    expect(html).toContain('青春');
+    expect(html).toContain('回到1998');
+    expect(html).not.toContain('共3季');
+    expect(html).not.toContain('更新至第3季');
+    expect(html).not.toContain('第2季上新');
+    expect(html).not.toContain('第2季');
   });
 });

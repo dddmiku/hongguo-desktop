@@ -1,3 +1,9 @@
+/**
+ * 发现页分组。参考 原有片单分组约定。
+ * 按去重顺序分配作品 → 只用题材参与主题聚合，排除季数文案。
+ * 输入 home、hot、latest 三组 Series，依赖 season-info。
+ */
+import { genreTags } from './season-info';
 import type { Series } from '../shared/contracts';
 
 export interface DiscoveryTopic { name: string; items: Series[]; }
@@ -18,7 +24,7 @@ export function discoverySections(home: Series[], hot: Series[], latest: Series[
     for (const row of home) {
       if (used.has(row.id) || seen.has(row.id)) continue;
       seen.add(row.id);
-      for (const tag of new Set(row.tags?.slice(0, 2).filter(tag => tag.trim() && !['短剧', '红果短剧', '漫剧', 'AI 剧'].includes(tag)) || [])) {
+      for (const tag of new Set(genreTags(row).slice(0, 2).filter(tag => tag.trim() && !['短剧', '红果短剧', '漫剧', 'AI 剧'].includes(tag)) || [])) {
         if (topicNames.has(tag)) continue;
         const rows = candidates.get(tag) || []; rows.push(row); candidates.set(tag, rows);
       }

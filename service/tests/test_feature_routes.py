@@ -1,4 +1,11 @@
-"""PC gateway feature routes and atomic QR account commit, with synthetic local fixtures."""
+"""红果桌面网关特性路由与原子扫码提交单测（本地合成夹具）。
+
+参考：service/gateway.py、service/provider.py 的季数汇总、剧集详情与扫码路由。
+流程：
+1) 校验扫码会话原子落盘与账号切换防护；
+2) 校验季数、详情、扫码接口的 Bearer 鉴权与错误返回契约；
+3) 校验 /catalog/season-summaries 正常批量查询、去重及空参/超限/非法 ID 的 4xx 校验。
+"""
 import hashlib
 from pathlib import Path
 import sys
@@ -77,5 +84,63 @@ class FeatureRoutesTests(unittest.TestCase):
         result=client.get('/account/qr/'+identifier,headers=self.headers)
         self.assertEqual(result.status_code,410);self.assertEqual(result.json()['error']['code'],'QR_EXPIRED')
         self.assertEqual(client.delete('/account/qr/'+identifier,headers=self.headers).json()['status'],'cancelled')
+
+    def test_season_summaries_route_batches_deduplicates_and_authenticates(self):
+        batch_rows = {
+            '12345678': {'video_data': {'series_id': '12345678', 'series_title': '测试系列A',
+                                        'sub_title_list': [{'content': '共4季', 'data_type': 0}]}},
+            '23456789': {'video_data': {'series_id': '23456789', 'series_title': '测试系列B',
+                                        'is_multi_season': True}},
+            '34567890': {'video_data': {'series_id': '34567890', 'series_title': '测试单季C',
+                                        'is_multi_season': False}},
+        }
+        sdk = types.SimpleNamespace(
+            _episodes_body=staticmethod(lambda ids: {'series_id': ids}),
+            api=Mock(side_effect=lambda method, path, **kwargs: {
+                'data': {sid: batch_rows[sid] for sid in kwargs['body']['series_id'].split(',') if sid in batch_rows}
+            }),
+        )
+        self.provider.sdk = sdk
+        self.provider.seasons.sdk = sdk
+        client = TestClient(create_app(self.provider, 'a' * 64))
+
+        self.assertEqual(client.get('/catalog/season-summaries?ids=12345678').status_code, 401)
+
+        response = client.get('/catalog/season-summaries?ids=12345678,23456789,12345678,34567890', headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            '12345678': {'seasonLabel': '共4季'},
+            '23456789': {'multiSeason': True},
+            '34567890': {'seasonCount': 1},
+        })
+        sdk.api.assert_called_once_with(
+            'POST',
+            '/novel/player/multi_video_detail/v1/',
+            body={'series_id': '12345678,23456789,34567890'},
+        )
+
+    def test_season_summaries_route_rejects_empty_over_limit_and_invalid_ids_with_4xx(self):
+        self.provider.seasons.summaries = Mock(side_effect=AssertionError('should reject before resolver'))
+        client = TestClient(create_app(self.provider, 'a' * 64))
+        over_limit = ','.join(str(71000000 + index) for index in range(21))
+        too_long_query = ','.join('9' * 24 for _ in range(21))
+        invalid_cases = (
+            ('/catalog/season-summaries', 422),
+            ('/catalog/season-summaries?ids=', 422),
+            ('/catalog/season-summaries?ids=1234567', 422),
+            ('/catalog/season-summaries?ids=' + too_long_query, 422),
+            ('/catalog/season-summaries?ids=' + over_limit, 400),
+            ('/catalog/season-summaries?ids=1234567a', 400),
+            ('/catalog/season-summaries?ids=12345678,', 400),
+            ('/catalog/season-summaries?ids=12345678,,23456789', 400),
+            ('/catalog/season-summaries?ids=12345678,1234567', 400),
+            ('/catalog/season-summaries?ids=' + ('1' * 25), 400),
+        )
+        for route, expected_status in invalid_cases:
+            with self.subTest(route=route):
+                result = client.get(route, headers=self.headers)
+                self.assertEqual(result.status_code, expected_status)
+                self.assertEqual(result.json()['error']['code'], 'INPUT_INVALID')
+        self.provider.seasons.summaries.assert_not_called()
 
 if __name__=='__main__':unittest.main()

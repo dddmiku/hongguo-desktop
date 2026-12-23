@@ -1,3 +1,11 @@
+/**
+ * 红果桌面公开片单缓存单元测试。
+ * 参考 src/catalog-cache.ts 与 1.5.40 公开片单/季数字段持久化合同。
+ * 流程：
+ * 1) 模拟 localStorage 并重置模块 → 2) 校验首屏去重、空搜索、私密隔离与容量上限 →
+ * 3) 校验 seasonCount / seasonLabel / multiSeason 规范化写入与跨重启恢复。
+ * 参数与依赖：依赖 Vitest 与 src/catalog-cache，无真实文件系统或网络依赖。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CatalogResult } from './catalog-cache';
 const data: CatalogResult = { items: [{ id: '12345678', title: '测试剧', cover: 'https://example.com/poster.jpg', intro: '', totalEpisodes: 8, tags: [], actors: [] }], hasMore: false };
@@ -164,6 +172,37 @@ describe('公开片单缓存', () => {
     storage.set('hongguo:public-catalog-v2', JSON.stringify([{ key, at: Date.now(), data: { items: Array.from({ length: 200 }, (_, index) => ({ ...data.items[0], id: String(42345678 + index) })), hasMore: true, cursor: 'after-200' } }]));
     const cache = await import('./catalog-cache');
     expect(cache.readCatalog(key)).toBeNull();
+  });
+  it('持久化并跨重启恢复 seasonCount、seasonLabel 与 multiSeason，规范化旧版季数标签', async () => {
+    let cache = await import('./catalog-cache');
+    const key = '/catalog/rank?board=recommend&genre=series';
+    const items = [
+      { ...data.items[0], id: '52345671', title: '总数作品', seasonCount: 3, multiSeason: true },
+      { ...data.items[0], id: '52345672', title: '上新作品', seasonLabel: '第2季上新', multiSeason: true },
+      { ...data.items[0], id: '52345673', title: '仅多季标记', multiSeason: true },
+      { ...data.items[0], id: '52345674', title: '旧版标签作品', seasonCount: 0, tags: ['更新至第5季', '悬疑'] },
+      { ...data.items[0], id: '52345675', title: '普通单季', seasonCount: -1, multiSeason: false, tags: ['回到1998'] },
+    ];
+    cache.writeCatalog(key, { items, hasMore: false });
+    vi.resetModules();
+    cache = await import('./catalog-cache');
+    const restored = cache.readCatalog(key)!.items;
+
+    expect(restored[0]).toMatchObject({ id: '52345671', seasonCount: 3 });
+    expect(restored[0].seasonLabel).toBeUndefined();
+    expect(restored[0].multiSeason).toBeUndefined();
+
+    expect(restored[1]).toMatchObject({ id: '52345672', seasonLabel: '第2季上新' });
+    expect(restored[1].seasonCount).toBeUndefined();
+
+    expect(restored[2]).toMatchObject({ id: '52345673', multiSeason: true });
+    expect(restored[2].seasonCount).toBeUndefined();
+    expect(restored[2].seasonLabel).toBeUndefined();
+
+    expect(restored[3]).toMatchObject({ id: '52345674', seasonLabel: '更新至第5季', tags: ['更新至第5季', '悬疑'] });
+    expect(restored[4].seasonCount).toBeUndefined();
+    expect(restored[4].seasonLabel).toBeUndefined();
+    expect(restored[4].multiSeason).toBeUndefined();
   });
 });
 import {readCatalog,writeCatalog} from './catalog-cache';

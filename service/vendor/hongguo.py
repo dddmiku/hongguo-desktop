@@ -1,5 +1,10 @@
 # Adapted protocol leaf SDK; provenance: service/vendor/README.md.
-"""Content protocol leaf SDK for the managed desktop gateway. Signing is supplied only by its owned loopback signer; no emulator or captured user session fallback."""
+"""Content protocol leaf SDK for the managed desktop gateway.
+
+Signing is supplied only by its owned loopback signer; no emulator or captured user session fallback.
+红果桌面片单：参考 1.5.40 公开片单、搜索和详情，读取条目 → 投影季数摘要 → 交给 Provider；
+沿用原函数参数，季数由 rank_metadata 提取，不因字段缺失额外查询。
+"""
 import sys, os, json, time, hashlib, re, subprocess, threading, gzip, base64
 from urllib.parse import unquote, urlsplit
 import urllib3
@@ -641,7 +646,9 @@ def _parse_search_cell(cell):
         return None
     hl = cell.get('search_high_light', {}).get('title', {}).get('text')
     title = re.sub('<[^>]+>', '', hl or vd.get('series_title') or vdata.get('title') or inner.get('series_title') or '')
-    return {'series_id': sid, 'title': title, 'episode_cnt': ep, 'score': vdata.get('score') or inner.get('score') or '', 'play_cnt': vdata.get('play_cnt') or inner.get('series_play_cnt') or 0, 'hot': vdata.get('rec_text') or '', 'copyright': vdata.get('copyright') or '', 'cover': vdata.get('cover') or inner.get('series_cover') or '', 'intro': (inner.get('series_intro') or vd.get('series_intro') or '')[:60], 'vid': vdata.get('vid') or '', 'duration': vdata.get('duration') or 0, 'horiz_cover': vdata.get('horiz_cover') or '', 'cover_tags': _cover_tags(vdata)}
+    from rank_metadata import season_summary
+    summary = season_summary(vd) or season_summary(inner) or season_summary(vdata) or season_summary(cell)
+    return {**summary, 'series_id': sid, 'title': title, 'episode_cnt': ep, 'score': vdata.get('score') or inner.get('score') or '', 'play_cnt': vdata.get('play_cnt') or inner.get('series_play_cnt') or 0, 'hot': vdata.get('rec_text') or '', 'copyright': vdata.get('copyright') or '', 'cover': vdata.get('cover') or inner.get('series_cover') or '', 'intro': (inner.get('series_intro') or vd.get('series_intro') or '')[:60], 'vid': vdata.get('vid') or '', 'duration': vdata.get('duration') or 0, 'horiz_cover': vdata.get('horiz_cover') or '', 'cover_tags': _cover_tags(vdata)}
 
 def search_page(query, *, offset=0, passback='', search_id=''):
     """One official mobile drama page; only parsed public rows and native cursors survive."""
@@ -753,6 +760,7 @@ def _episodes_body(series_id):
     return {'biz_param': {'detail_page_version': 0, 'disable_digg_stat': False, 'disable_video_relate_book': False, 'image_shrink_datas_str': IMAGE_SHRINK, 'need_all_video_definition': False, 'need_mp4_align': False, 'screen_width_px': '900', 'source': 7, 'use_os_player': False, 'use_server_dns': False}, 'series_id': series_id}
 
 def _parse_episode_detail(sid, vd):
+    from rank_metadata import season_summary
     vd = vd or {}
     eps = []
     for e in vd.get('video_list', []):
@@ -767,6 +775,7 @@ def _parse_episode_detail(sid, vd):
         'sub_title': c.get('sub_title'),
     } for c in (vd.get('celebrities') or []) if isinstance(c, dict)]
     meta = {
+        **season_summary(vd),
         'series_id': sid, 'title': vd.get('series_title', sid),
         'intro': vd.get('series_intro', ''), 'episode_cnt': vd.get('episode_cnt', len(eps)),
         'status': '完结' if vd.get('series_status') == 1 else '连载中',
@@ -1305,6 +1314,7 @@ FEED_MAX_PAGES = 12
 
 def _feed_page(session, offset):
     """拉一页（6 条），返回 (session, next_offset, has_more, items)。"""
+    from rank_metadata import season_summary
     q = {'tab_type': FEED_TAB_TYPE, 'tab_index': '0', 'offset': str(max(0, int(offset or 0))), 'stream_count': str(FEED_STREAM), 'client_req_type': '2', 'client_template': '2', 'screen_width_px': '1350'}
     if session:
         q['session_id'] = str(session)
@@ -1319,7 +1329,7 @@ def _feed_page(session, offset):
             sid = v.get('series_id') or v.get('book_id')
             if not sid:
                 continue
-            out.append({'seriesId': str(sid), 'title': str(v.get('title') or v.get('book_name') or ''), 'cover': v.get('cover') or v.get('thumb_url') or '', 'intro': str(v.get('video_desc') or v.get('intro') or '')[:80], 'actors': v.get('actors') if isinstance(v.get('actors'), list) else [], 'tags': v.get('tags') if isinstance(v.get('tags'), list) else [], 'episodeCount': int(v.get('episode_cnt') or 0), 'webAccessibleEpisodes': int(v.get('accessible_episode_cnt') or 0), 'hotText': str(v.get('rec_text') or '')})
+            out.append({**season_summary(v), 'seriesId': str(sid), 'title': str(v.get('title') or v.get('book_name') or ''), 'cover': v.get('cover') or v.get('thumb_url') or '', 'intro': str(v.get('video_desc') or v.get('intro') or '')[:80], 'actors': v.get('actors') if isinstance(v.get('actors'), list) else [], 'tags': v.get('tags') if isinstance(v.get('tags'), list) else [], 'episodeCount': int(v.get('episode_cnt') or 0), 'webAccessibleEpisodes': int(v.get('accessible_episode_cnt') or 0), 'hotText': str(v.get('rec_text') or '')})
     nxt = tab.get('next_offset')
     nxt = int(nxt) if nxt is not None else int(offset or 0) + 1
     return (str(tab.get('session_id') or session or ''), nxt, bool(tab.get('has_more')), out)
@@ -1483,6 +1493,7 @@ def browse(genre='short_play', theme=None, setting=None, background=None, sort='
     - status  状态(仅漫剧): 已完结/连载中
     - style   画风(仅漫剧): filters 返回的原始选项 ID
     全部可选项见 filters(genre)。返回 [{series_id,title,episode_cnt,score,play_cnt,cover,category,intro}]。"""
+    from rank_metadata import season_summary
     if genre not in GENRES:
         raise ValueError(f'genre 必须是 {list(GENRES)}')
     scene, g = GENRES[genre]
@@ -1503,7 +1514,7 @@ def browse(genre='short_play', theme=None, setting=None, background=None, sort='
             for nm in re.findall('"name":"([^"]+)"', it.get('category_schema', '')):
                 if nm and nm not in cats:
                     cats.append(nm)
-            out.append({'series_id': sid, 'title': it.get('title', ''), 'episode_cnt': it.get('episode_cnt', 0), 'score': it.get('score', ''), 'play_cnt': it.get('play_cnt', 0), 'cover': it.get('cover', ''), 'copyright': it.get('copyright', ''), 'category': ' / '.join(cats), 'intro': (it.get('video_desc') or '')[:50], 'vid': it.get('vid') or '', 'comment_count': it.get('comment_count', 0), 'duration': it.get('duration') or 0, 'horiz_cover': it.get('horiz_cover') or '', 'cover_tags': _cover_tags(it), 'sub_title_list': it.get('sub_title_list') or [], 'secondary_info_list': it.get('secondary_info_list') or [], 'rec_text_item': it.get('rec_text_item') or {}})
+            out.append({'series_id': sid, 'title': it.get('title', ''), 'episode_cnt': it.get('episode_cnt', 0), 'score': it.get('score', ''), 'play_cnt': it.get('play_cnt', 0), 'cover': it.get('cover', ''), 'copyright': it.get('copyright', ''), 'category': ' / '.join(cats), 'intro': (it.get('video_desc') or '')[:50], 'vid': it.get('vid') or '', 'comment_count': it.get('comment_count', 0), 'duration': it.get('duration') or 0, 'horiz_cover': it.get('horiz_cover') or '', **season_summary(it), 'cover_tags': _cover_tags(it), 'sub_title_list': it.get('sub_title_list') or [], 'secondary_info_list': it.get('secondary_info_list') or [], 'rec_text_item': it.get('rec_text_item') or {}})
             if len(out) >= max_items:
                 break
         pages += 1
@@ -1526,6 +1537,7 @@ def browse_page(genre='short_play', theme=None, setting=None, background=None,
                 'online_time': _ids(days, FILTER_DAYS) if days else []}
     if style:
         selected['category_dim_art_style'] = _ids(style, FILTER_CATE)
+    from rank_metadata import season_summary
     seen = list(shown or [])
     body = {'filter_ids': ','.join(seen), 'req_scene': scene, 'offset': offset,
             'need_selector_panel': False, 'limit': 18, 'select_items': selected,
@@ -1537,7 +1549,7 @@ def browse_page(genre='short_play', theme=None, setting=None, background=None,
     for video in videos:
         categories = list(dict.fromkeys(re.findall(r'"name"\s*:\s*"([^"]+)"',
                                                     video.get('category_schema') or '')))
-        items.append({'series_id': str(video.get('series_id') or ''),
+        items.append({**season_summary(video), 'series_id': str(video.get('series_id') or ''),
                       'title': video.get('title') or '', 'episode_cnt': video.get('episode_cnt') or 0,
                       'score': video.get('score') or '', 'cover': video.get('cover') or '',
                       'category': categories, 'intro': (video.get('video_desc') or '')[:2000],

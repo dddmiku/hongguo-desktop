@@ -1,3 +1,8 @@
+/**
+ * 红果桌面片库与推荐、榜单、搜索。参考 1.5.40 卡片及季数摘要。
+ * 首批与续页合并 → 展示作品季数和标签 → 保留收藏、进度与明细动作。
+ * 依赖 React 与桌面桥，page、genre、query 来自 App。
+ */
 import { ArrowRight, Bookmark, CalendarHeart, Check, ChevronDown, Film, Flame, Grid2X2, LoaderCircle, Play, RefreshCw, Search, SlidersHorizontal, ThumbsUp, TrendingUp } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ContentGender, Genre, HistoryItem, Series, WatchBadge } from '../../shared/contracts';
@@ -13,6 +18,8 @@ import Discovery, { DiscoverySkeleton } from './Discovery';
 import type { DiscoveryDestination } from './Discovery';
 import CatalogCategories from './CatalogCategories';
 import { CardBadges, useWatchBadges } from './WatchBadges';
+import { SeasonCount, SeriesMeta } from './SeasonCount';
+import { genreTags } from '../season-info';
 import './Catalog.css';
 
 export type { CatalogPage } from '../catalog-filters';
@@ -38,7 +45,7 @@ export function SeriesCard({ series, index, favorite, onOpen, onFavorite, onPref
   const cancelPrefetch = () => clearTimeout(hoverTimer.current);
   const statText = (value: unknown) => typeof value === 'string' ? value.trim().slice(0, 80) : '';
   const stats = [
-    { kind: 'recommend', text: statText(series.recommendText), icon: <Flame size={11} /> },
+    { kind: 'recommend', text: statText(series.recommendText), icon: <TrendingUp size={12} /> },
     { kind: 'heat', text: statText(series.heatText), icon: <Flame size={11} /> },
     { kind: 'like', text: statText(series.likeText), icon: <ThumbsUp size={11} /> },
     { kind: 'favorite', text: statText(series.favoriteText), icon: <Bookmark size={11} /> },
@@ -55,10 +62,10 @@ export function SeriesCard({ series, index, favorite, onOpen, onFavorite, onPref
       <span className="poster-play"><Play size={27} fill="currentColor" /></span>
     </button>
     <div className="series-info">
-      <button className="series-title" onClick={onOpen}>{series.title}</button>
+      <button className="series-title" title={series.title} onClick={onOpen}>{series.title}</button>
       <button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={16} /> : <Bookmark size={16} />}</button>
-      <p>{series.tags?.slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || '红果短剧'}</p>
-      {stats.length > 0 && <div className="series-stats" aria-label="作品数据">{stats.map(item => <span className={`series-stat ${item.kind}`} key={item.kind}>{item.icon}{item.text}</span>)}</div>}
+      <SeriesMeta series={series}/>
+      {stats.length > 0 && <div className="series-stats" aria-label="作品数据">{stats.map(item => <span className={`series-stat ${item.kind}`} key={item.kind} title={item.text}>{item.icon}<span className="series-stat-value">{item.text}</span></span>)}</div>}
     </div>
   </article>;
 }
@@ -333,13 +340,13 @@ export default function Catalog({ page, query, genre, contentGender, accountKey,
     {loading && !visibleItems.length ? page === 'discover' ? <DiscoverySkeleton /> : <>{page === 'recommend' && <div className="hero-skeleton skeleton" />}<div className="series-grid">{Array.from({ length: 12 }, (_, i) => <div className="card-skeleton" key={i}><div className="skeleton" /><span className="skeleton" /><small className="skeleton" /></div>)}</div></> : error && !visibleItems.length ? <Failure text={error} retry={refresh} /> : !visibleItems.length ? <Empty title={page === 'search' ? '没有找到相关作品' : '暂时没有片单'} text={page === 'search' ? '试试完整剧名，或换一个关键词。' : '稍后刷新，看看有没有新故事。'} /> : <>
       {page === 'discover' ? <Discovery items={visibleItems} genre={genre} contentGender={contentGender} history={history} favorites={ids} reload={reload} watchSignal={watchSignal} onOpen={onOpen} onFavorite={onFavorite} onNavigate={onNavigate} /> : <>
       {page === 'recommend' && !filtered && hero && <>
-        <div className="feature-layout"><section className="hero feature-main"><div className="feature-backdrop"><Poster cover={hero.cover} title={hero.title} priority /><div /></div><div className="hero-copy"><span className="hero-kicker"><Film size={15} />{page === 'recommend' ? '为你挑选' : '现在值得看'}</span><h2>{hero.title}</h2><p>{hero.intro || '打开剧集详情，选择想看的那一集。'}</p><div className="hero-tags">{hero.tags?.slice(0, 3).map(tag => <span key={tag}>{tag}</span>)}{hero.totalEpisodes > 0 && <span>{hero.totalEpisodes} 集</span>}{badges[hero.id]?.watched && <span className={`hero-watch-state${badges[hero.id].finished ? ' finished' : ''}`}>{badges[hero.id].finished ? '已看完' : `看到第${badges[hero.id].episode}集`}</span>}</div><div className="hero-actions"><button className="btn primary" onClick={() => onOpen(hero, true)}><Play size={18} fill="currentColor" />立即播放</button><button className="feature-detail" onClick={() => onOpen(hero)}>剧集详情<ArrowRight size={16} /></button></div></div></section>
-          {visibleItems.length > 1 && <aside className="feature-picks"><div className="feature-picks-label">也值得一看</div>{visibleItems.slice(1, 3).map(s => <button className="feature-secondary" key={s.id} onClick={() => onOpen(s)} aria-label={`查看 ${s.title}`}><Poster cover={s.cover} title={s.title} /><span className="feature-secondary-shade" /><span className="feature-secondary-info"><strong>{s.title}</strong><small>{s.tags?.slice(0, 2).join(' · ') || `${s.totalEpisodes} 集`}</small></span><span className="feature-secondary-play"><Play size={18} fill="currentColor" /></span></button>)}</aside>}
+        <div className="feature-layout"><section className="hero feature-main"><div className="feature-backdrop"><Poster cover={hero.cover} title={hero.title} priority /><div /></div><div className="hero-copy"><span className="hero-kicker"><Film size={15} />{page === 'recommend' ? '为你挑选' : '现在值得看'}</span><h2>{hero.title}</h2><p>{hero.intro || '打开剧集详情，选择想看的那一集。'}</p><div className="hero-tags"><SeasonCount series={hero}/>{genreTags(hero).slice(0, 3).map(tag => <span key={tag}>{tag}</span>)}{hero.totalEpisodes > 0 && <span>{hero.totalEpisodes} 集</span>}{badges[hero.id]?.watched && <span className={`hero-watch-state${badges[hero.id].finished ? ' finished' : ''}`}>{badges[hero.id].finished ? '已看完' : `看到第${badges[hero.id].episode}集`}</span>}</div><div className="hero-actions"><button className="btn primary" onClick={() => onOpen(hero, true)}><Play size={18} fill="currentColor" />立即播放</button><button className="feature-detail" onClick={() => onOpen(hero)}>剧集详情<ArrowRight size={16} /></button></div></div></section>
+          {visibleItems.length > 1 && <aside className="feature-picks"><div className="feature-picks-label">也值得一看</div>{visibleItems.slice(1, 3).map(s => <button className="feature-secondary" key={s.id} onClick={() => onOpen(s)} aria-label={`查看 ${s.title}`}><Poster cover={s.cover} title={s.title} /><span className="feature-secondary-shade" /><span className="feature-secondary-info"><strong>{s.title}</strong><small className="compact-meta"><SeasonCount series={s}/><span>{genreTags(s).slice(0, 2).join(' · ') || `${s.totalEpisodes} 集`}</span></small></span><span className="feature-secondary-play"><Play size={18} fill="currentColor" /></span></button>)}</aside>}
         </div>
         {history.length > 0 && <section className="continue-section"><div className="continue-title"><h3>接着看</h3><span>从上次停下的地方继续</span></div><div className="continue-strip">{history.map(item => <button key={item.series.id} className="continue-card" onClick={() => onOpen(item.series, true, item)} aria-label={`继续观看 ${item.series.title}`}><Poster cover={item.series.cover} title={item.series.title} /><span><strong>{item.series.title}</strong><small>{continueWatchingLabel(item)}</small></span><Play size={16} fill="currentColor" /></button>)}</div></section>}
       </>}
 
-      <div className="section-heading"><h2>{page === 'rank' ? <><TrendingUp size={21} />{`${rankTitles[activeGenre]} · ${activeBoardTitle}`}</> : page === 'search' ? <><Search size={21} />相关作品</> : <><Grid2X2 size={20} />{filtered ? activeFilters.map(option => option.name).join(' · ') || '分类作品' : page === 'browse' ? '全部作品' : '值得追的故事'}</>}</h2><span>{visibleItems.length} 部作品{hasMore ? ' · 可继续浏览' : ''}</span></div>
+      <div className="section-heading catalog-results"><h2>{page === 'rank' ? <><TrendingUp size={21} />{`${rankTitles[activeGenre]} · ${activeBoardTitle}`}</> : page === 'search' ? <><Search size={21} />相关作品</> : <><Grid2X2 size={20} />{filtered ? activeFilters.map(option => option.name).join(' · ') || '分类作品' : page === 'browse' ? '全部作品' : '值得追的故事'}</>}</h2><span>{visibleItems.length} 部作品{hasMore ? ' · 可继续浏览' : ''}</span></div>
 <div className="series-grid">{visibleItems.map((s, i) => <SeriesCard key={s.id} series={s} index={page === 'rank' ? i : undefined} favorite={ids.has(s.id)} onOpen={() => onOpen(s)} onFavorite={() => onFavorite(s)} onPrefetch={onPrefetch ? () => onPrefetch(s) : undefined} badge={badges[s.id]} />)}</div>
       </>}
       {moreRecovered && !error && <p className="catalog-recovered" role="status">{page === 'search' ? '搜索结果已更新' : page === 'browse' ? '片单已更新' : '榜单已更新'}，已自动继续加载</p>}

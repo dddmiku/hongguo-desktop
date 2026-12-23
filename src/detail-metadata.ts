@@ -1,3 +1,9 @@
+/**
+ * 剧集详情合并与统计展示。参考 现有首屏详情和补充数据合同。
+ * 合并同作品列表与详情 → 当分类替换旧榜单标签时保留显式季数 → 格式化统计。
+ * 输入公开 Series，依赖 season-info。
+ */
+import { listedSeasons } from './season-info';
 import type { Series, SeriesDetail } from '../shared/contracts';
 
 const fallbackFields = [
@@ -14,6 +20,12 @@ const present = (value: unknown) => typeof value === 'number' ? Number.isFinite(
 export function mergeDetailSeries(listed: Series, fetched: Series): Series {
   if (String(listed.id) !== String(fetched.id)) return fetched;
   const merged: Series = { ...listed, ...fetched };
+  const season = listedSeasons(fetched) ?? listedSeasons(listed);
+  if (season) {
+    delete merged.seasonCount; delete merged.seasonLabel;
+    if (season.kind === 'total') merged.seasonCount = season.count;
+    else merged.seasonLabel = season.text;
+  }
   if (!fetched.title || fetched.title === '未命名短剧') merged.title = listed.title;
   for (const key of fallbackFields) if (!present(fetched[key]) && present(listed[key])) (merged as unknown as Record<string, unknown>)[key] = listed[key];
   if (!fetched.tags?.length && listed.tags?.length) merged.tags = listed.tags;
