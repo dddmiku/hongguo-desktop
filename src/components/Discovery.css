@@ -62,7 +62,7 @@
 .discovery-strip-arrow:hover { color:var(--text); background:var(--surface); }
 .discovery-latest-strip { display:flex; align-items:flex-start; gap:19px; overflow-x:auto; overscroll-behavior-x:contain; padding-bottom:7px; min-height:270px; scrollbar-width:thin; }
 .discovery-latest-strip>.discovery-poster-card,.discovery-new-skeleton { flex:0 0 calc((100% - 95px)/6); min-width:130px; }
-.discovery-poster-card .series-poster-button { width:100%; aspect-ratio:2/2.8; border-radius:8px; }
+.discovery-poster-card .series-poster-button { width:100%; aspect-ratio:2/2.8; border-radius:0; }
 .discovery-poster-card .series-title { font-size:12px; }
 .discovery-poster-card .series-info p { font-size:10px; }
 .discovery-poster-card .poster-label { font-size:9px; }

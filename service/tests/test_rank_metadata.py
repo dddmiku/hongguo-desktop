@@ -193,18 +193,19 @@ class RankMetadataTests(unittest.TestCase):
         )
 
     def test_season_summary_multi_season_and_single_season_signals(self):
-        for payload in (
-            {"multiSeason": True},
-            {"is_multi_season": True},
-            {"is_multi_season": 1},
-            {"is_multi_season": "1"},
-            {"is_multi_season": "true"},
-            {"season_index": 2},
-            {"season_index": 3, "is_multi_season": False},
-            {"related_album_id": "987654321", "season_index": 1},
+        for payload, expected in (
+            ({"multiSeason": True}, {"multiSeason": True}),
+            ({"is_multi_season": True}, {"multiSeason": True}),
+            ({"is_multi_season": 1}, {"multiSeason": True}),
+            ({"is_multi_season": "1"}, {"multiSeason": True}),
+            ({"is_multi_season": "true"}, {"multiSeason": True}),
+            ({"season_index": 2}, {"multiSeason": True, "seasonIndex": 2}),
+            ({"season_index": 3, "is_multi_season": False}, {"multiSeason": True, "seasonIndex": 3}),
+            ({"is_multi_season": True, "season_index": 17}, {"multiSeason": True, "seasonIndex": 17}),
+            ({"related_album_id": "987654321", "season_index": 1}, {"multiSeason": True}),
         ):
             with self.subTest(multi=payload):
-                self.assertEqual(rank_metadata.season_summary(payload), {"multiSeason": True})
+                self.assertEqual(rank_metadata.season_summary(payload), expected)
 
         for flag in (False, 0, "0", "false"):
             with self.subTest(single_flag=flag):

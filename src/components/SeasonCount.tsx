@@ -5,42 +5,52 @@
  */
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import type { Series } from '../../shared/contracts';
-import { displaySeasonText, genreTags, listedSeasons, validSeriesId } from '../season-info';
+import { compactSeasonText, displaySeasonInfo, genreTags, listedSeasons, summarySeasons, validSeriesId } from '../season-info';
 import { seasonStore } from '../season-store';
 
 const watchers = new WeakMap<Element, (visible: boolean) => void>();
 let observer: IntersectionObserver | undefined;
+function inViewport(target: Element) {
+  const rect = target.getBoundingClientRect();
+  return (rect.width > 0 || rect.height > 0)
+    && rect.bottom >= -60 && rect.top <= (window.innerHeight || 900) + 60
+    && rect.right >= -60 && rect.left <= (window.innerWidth || 1440) + 60;
+}
 function observe(target: Element, id: string) {
   if (typeof IntersectionObserver === 'undefined') return seasonStore.enter(id);
   observer ??= new IntersectionObserver(entries => {
-    for (const entry of entries) watchers.get(entry.target)?.(entry.isIntersecting);
+    for (const entry of entries) watchers.get(entry.target)?.(entry.isIntersecting || inViewport(entry.target));
   }, { rootMargin: '60px 0px' });
   let release: (() => void) | undefined;
-  watchers.set(target, visible => {
+  const update = (visible: boolean) => {
     if (visible) release ??= seasonStore.enter(id);
     else { release?.(); release = undefined; }
-  });
+  };
+  watchers.set(target, update);
   observer.observe(target);
+  if (inViewport(target)) update(true);
   return () => { observer?.unobserve(target); watchers.delete(target); release?.(); };
 }
 
-export function SeasonCount({ series, passive = false }: { series: Series; passive?: boolean }) {
-  const id = series.id, listed = listedSeasons(series);
+export function SeasonCount({ series, passive = false, compact = false }: { series: Series; passive?: boolean; compact?: boolean }) {
+  const id = series.id, direct = listedSeasons(series), listed = summarySeasons(series);
   const subscribe = useCallback((notify: () => void) => seasonStore.subscribe(id, notify), [id]);
   const cached = useSyncExternalStore(subscribe, () => seasonStore.get(id), () => undefined);
-  const text = displaySeasonText(listed, cached);
+  const info = displaySeasonInfo(listed, cached);
+  const text = compact ? compactSeasonText(info) : (info?.text || '');
   const node = useRef<HTMLSpanElement>(null);
-  const lookup = !passive && !listed && validSeriesId(id) && typeof window !== 'undefined' && !!window.hongguo?.seasonSummaries;
+  const lookup = !passive && !direct && validSeriesId(id) && typeof window !== 'undefined' && !!window.hongguo?.seasonSummaries;
   useEffect(() => {
     if (lookup && node.current) return observe(node.current, id);
   }, [lookup, id]);
   if (!text && !lookup) return null;
-  return <span ref={node} className={text ? 'season-count' : 'season-probe'} aria-hidden={!text || undefined}>{text}</span>;
+  const tip = info && text && text !== info.text ? info.text : undefined;
+  return <span ref={node} className={text ? 'season-count' : 'season-probe'} title={tip} aria-hidden={!text || undefined}>{text}</span>;
 }
 
-/** The title and bookmark share only their own row; season and genre get the full card width. */
+/** Genre stays left-aligned while the compact season chip sits flush right. */
 export function SeriesMeta({ series, fallback = '红果短剧' }: { series: Series; fallback?: string }) {
   const tags = genreTags(series).slice(0, 2).join(' · ') || series.actors?.slice(0, 2).join(' · ') || fallback;
-  return <p className="series-meta"><SeasonCount series={series}/><span className="series-genre" title={tags}>{tags}</span></p>;
+  return <p className="series-meta"><span className="series-genre" title={tags}>{tags}</span><SeasonCount series={series} compact/></p>;
 }
 

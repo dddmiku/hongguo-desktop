@@ -5,11 +5,11 @@
  * 输入 NativeBridge，依赖浏览器定时器；不保存播放进度、原始响应或搜索记录。
  */
 import type { NativeBridge, SeasonOverview } from '../shared/contracts';
-import { listedSeasons, overviewSeasons, validSeriesId, type SeasonInfo } from './season-info';
+import { displaySeasonInfo, listedSeasons, overviewSeasons, summarySeasons, validSeriesId, type SeasonInfo } from './season-info';
 
 type Bridge = Pick<NativeBridge, 'seasonSummaries' | 'request'>;
 type Entry = { info?: SeasonInfo; expires: number; version: number };
-const LIMIT = 20, CAPACITY = 512;
+const LIMIT = 20, CAPACITY = 512, BATCH_CONCURRENCY = 2, OVERVIEW_CONCURRENCY = 1, OVERVIEW_DELAY = 600;
 
 export async function requestSeasonOverview(bridge: Pick<NativeBridge, 'request'>, seriesId: string, refresh = false) {
   const result = await bridge.request<SeasonOverview>('/catalog/series/' + seriesId + '/seasons' + (refresh ? '?refresh=true' : ''), { timeout: 90000 });
@@ -26,8 +26,8 @@ export class SeasonStore {
   private reads = new Map<string, Promise<SeasonOverview>>();
   private batchTimer?: ReturnType<typeof setTimeout>;
   private multiTimer?: ReturnType<typeof setTimeout>;
-  private batching = false;
-  private resolving = false;
+  private activeBatches = 0;
+  private activeOverviews = 0;
   private generation = 0;
   private sequence = 0;
 
@@ -64,48 +64,63 @@ export class SeasonStore {
   }
 
   private scheduleBatch() {
-    if (this.batchTimer || this.batching || !this.batch.size) return;
+    if (this.batchTimer || this.activeBatches >= BATCH_CONCURRENCY || !this.batch.size) return;
     this.batchTimer = setTimeout(() => { this.batchTimer = undefined; void this.flush(); }, 100);
   }
 
   private async flush() {
-    const ids = [...this.batch].slice(0, LIMIT);
-    if (!ids.length) return;
-    const epoch = this.generation, version = ++this.sequence;
-    ids.forEach(id => this.batch.delete(id)); this.batching = true;
-    try {
-      const result = await this.bridge().seasonSummaries!(ids);
-      if (epoch !== this.generation) return;
-      for (const id of ids) {
-        if (this.reads.has(id) || (this.cache.get(id)?.version ?? 0) > version) continue;
-        const hint = result?.[id], info = listedSeasons(hint);
-        if (info) this.put(id, info, version, 600000);
-        else if (hint?.multiSeason === true) {
-          if (this.visible.has(id)) this.multi.add(id);
-        } else if (!this.get(id)) this.put(id, undefined, version, 60000);
-      }
-      this.scheduleOverview();
-    } catch { /* Missing optional metadata must never block the catalog. */ }
-    finally {
-      if (epoch === this.generation) { this.batching = false; this.scheduleBatch(); }
+    while (this.activeBatches < BATCH_CONCURRENCY && this.batch.size) {
+      const ids = [...this.batch].slice(0, LIMIT);
+      ids.forEach(id => this.batch.delete(id));
+      const epoch = this.generation, version = ++this.sequence;
+      this.activeBatches++;
+      void (async () => {
+        try {
+          const result = await this.bridge().seasonSummaries!(ids);
+          if (epoch !== this.generation) return;
+          for (const id of ids) {
+            if (this.reads.has(id) || (this.cache.get(id)?.version ?? 0) > version) continue;
+            const hint = result?.[id], info = listedSeasons(hint);
+            if (info) this.put(id, info, version, 600000);
+            else if (hint?.multiSeason === true) {
+              const provisional = summarySeasons(hint);
+              if (provisional) this.put(id, displaySeasonInfo(this.get(id), provisional), version, 120000);
+              // Already have an official seasonIndex floor (e.g. 17季+): don't flood upstream search from list scrolling.
+              // Only queue background overview when the item is multi-season with no season number yet.
+              if (this.visible.has(id) && (!provisional || provisional.kind === 'multi')) this.multi.add(id);
+            } else if (!this.get(id)) this.put(id, undefined, version, 60000);
+          }
+          this.scheduleOverview();
+        } catch { /* Missing optional metadata must never block the catalog. */ }
+        finally {
+          if (epoch === this.generation) {
+            this.activeBatches--;
+            this.scheduleBatch();
+            if (!this.activeBatches && !this.batch.size) this.scheduleOverview();
+          }
+        }
+      })();
     }
   }
 
   private scheduleOverview() {
-    if (this.multiTimer || this.resolving || !this.multi.size) return;
-    this.multiTimer = setTimeout(async () => {
+    if (this.multiTimer || this.activeBatches > 0 || this.batch.size > 0 || this.activeOverviews >= OVERVIEW_CONCURRENCY || !this.multi.size) return;
+    this.multiTimer = setTimeout(() => {
       this.multiTimer = undefined;
-      const id = this.multi.values().next().value;
-      if (!id) return;
-      this.multi.delete(id);
-      this.resolving = true;
-      const epoch = this.generation;
-      try { await this.overview(id); }
-      catch { /* The user-initiated overview can retry independently. */ }
-      finally {
-        if (epoch === this.generation) { this.resolving = false; this.scheduleOverview(); }
+      if (this.activeBatches > 0 || this.batch.size > 0) return;
+      while (this.activeOverviews < OVERVIEW_CONCURRENCY && this.multi.size) {
+        const id = this.multi.values().next().value;
+        if (!id) break;
+        this.multi.delete(id);
+        this.activeOverviews++;
+        const epoch = this.generation;
+        void this.overview(id)
+          .catch(() => { /* The user-initiated overview can retry independently. */ })
+          .finally(() => {
+            if (epoch === this.generation) { this.activeOverviews--; this.scheduleOverview(); }
+          });
       }
-    }, 1300);
+    }, OVERVIEW_DELAY);
   }
 
   overview(id: string, refresh = false) {
@@ -117,12 +132,14 @@ export class SeasonStore {
       if (epoch !== this.generation || this.reads.get(id) !== read) return result;
       const info = overviewSeasons(result);
       if (info) {
-        const ttl = info.kind === 'total' && info.count > 1 ? 600000 : 120000;
-        this.put(id, info, version, ttl);
+        const merged = displaySeasonInfo(this.get(id), info) ?? info;
+        const ttl = merged.kind === 'total' && merged.count > 1 ? 600000 : 120000;
+        this.put(id, merged, version, ttl);
         if (result.source === 'official') for (const row of result.seasons) {
-          if (row.series.id !== id) this.put(row.series.id, info, version, ttl);
+          if (row.series.id !== id) this.put(row.series.id, displaySeasonInfo(this.get(row.series.id), merged) ?? merged, version, ttl);
         }
-      } else if (result.status === 'ambiguous' || !this.get(id)) this.put(id, undefined, version, 120000);
+      } else if (result.status === 'ambiguous') this.put(id, undefined, version, 120000);
+      else if (!this.get(id)) this.put(id, undefined, version, 120000);
       return result;
     }).finally(() => { if (this.reads.get(id) === read) this.reads.delete(id); });
     this.reads.set(id, read);
@@ -133,7 +150,7 @@ export class SeasonStore {
     this.generation++;
     clearTimeout(this.multiTimer); clearTimeout(this.batchTimer);
     this.multiTimer = this.batchTimer = undefined;
-    this.batching = this.resolving = false;
+    this.activeBatches = 0; this.activeOverviews = 0;
     this.cache.clear(); this.reads.clear(); this.multi.clear(); this.batch.clear();
     this.listeners.forEach(rows => rows.forEach(notify => notify()));
     this.visible.forEach((_, id) => this.batch.add(id)); this.scheduleBatch();

@@ -73,14 +73,11 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     for (const id of ids.slice(1)) store.enter(id);
 
     await vi.advanceTimersByTimeAsync(100);
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
     expect(calls[0]).toHaveLength(20);
     expect(new Set(calls[0]).size).toBe(20);
     expect(calls[0]).toContain(ids[0]);
     expect(calls[0]).not.toContain('29999999');
-
-    await vi.advanceTimersByTimeAsync(100);
-    expect(calls).toHaveLength(2);
     expect(calls[1]).toHaveLength(5);
     expect([...calls[0], ...calls[1]]).toEqual(ids);
     expect(store.get(ids[0])).toEqual({ count: 2, text: '共2季', kind: 'total' });
@@ -93,27 +90,29 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     expect(seasonSummaries).toHaveBeenCalledTimes(2);
   });
 
-  it('仅对 multiSeason:true 且缺少数量者延迟 1300ms 串行补查概览，离屏项不发请求', async () => {
+  it('对带 seasonIndex 的多季项立现下界且不滥发概览，仅对缺季数的 multiSeason 项在批查空闲 600ms 后串行补查', async () => {
     const idCount = '10000001';
     const idLabel = '10000002';
     const idSingle = '10000003';
     const idMultiA = '10000004';
     const idMultiB = '10000005';
     const idMultiLeft = '10000006';
+    const idMultiC = '10000007';
 
-    const pendingA = deferred<SeasonOverview>();
     const pendingB = deferred<SeasonOverview>();
+    const pendingC = deferred<SeasonOverview>();
     const seasonSummaries = vi.fn(async () => ({
       [idCount]: { seasonCount: 3 },
       [idLabel]: { seasonLabel: '第2季上新', multiSeason: true },
       [idSingle]: { multiSeason: false },
-      [idMultiA]: { multiSeason: true },
+      [idMultiA]: { multiSeason: true, seasonIndex: 17 },
       [idMultiB]: { multiSeason: true },
       [idMultiLeft]: { multiSeason: true },
+      [idMultiC]: { multiSeason: true },
     }));
     const request = vi.fn((route: string) => {
-      if (route.includes(idMultiA)) return pendingA.promise;
       if (route.includes(idMultiB)) return pendingB.promise;
+      if (route.includes(idMultiC)) return pendingC.promise;
       throw new Error('unexpected route: ' + route);
     });
     const store = new SeasonStore(() => ({ seasonSummaries, request } as MockBridge));
@@ -124,50 +123,55 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     store.enter(idMultiA);
     store.enter(idMultiB);
     const leaveThird = store.enter(idMultiLeft);
+    store.enter(idMultiC);
 
     // 触发批量摘要
     await vi.advanceTimersByTimeAsync(100);
     expect(store.get(idCount)).toEqual({ count: 3, text: '共3季', kind: 'total' });
     expect(store.get(idLabel)).toEqual({ count: 2, text: '第2季上新', kind: 'latest' });
     expect(store.get(idSingle)).toBeUndefined();
+    // 批量返回后立刻展示官方 seasonIndex 下界或「多季」，无需等待概览
+    expect(store.get(idMultiA)).toEqual({ count: 17, text: '至少17季', kind: 'floor' });
+    expect(store.get(idMultiB)).toEqual({ count: 0, text: '多季', kind: 'multi' });
+    expect(store.get(idMultiC)).toEqual({ count: 0, text: '多季', kind: 'multi' });
     expect(request).not.toHaveBeenCalled();
 
-    // 第 3 个 multiSeason 项在延迟到期前离开视口
+    // 离屏项在延迟到期前离开视口
     leaveThird();
 
-    // 未到 1300ms 不发起概览请求
-    await vi.advanceTimersByTimeAsync(1200);
+    // 未到 600ms 不发起概览请求
+    await vi.advanceTimersByTimeAsync(500);
     expect(request).not.toHaveBeenCalled();
 
-    // 到达 1300ms 仅发起第 1 个 multiSeason 概览请求
+    // 到达 600ms 仅串行发起第 1 个缺季数项，已有 seasonIndex:17 的 idMultiA 不发列表概览
     await vi.advanceTimersByTimeAsync(100);
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request).toHaveBeenLastCalledWith(`/catalog/series/${idMultiA}/seasons`, { timeout: 90000 });
+    expect(request).toHaveBeenNthCalledWith(1, `/catalog/series/${idMultiB}/seasons`, { timeout: 90000 });
 
-    // 第 1 个未完成时，即便继续等待也不会并发第 2 个
-    await vi.advanceTimersByTimeAsync(5000);
+    // 未完成时不会并发第 2 个
+    await vi.advanceTimersByTimeAsync(2000);
     expect(request).toHaveBeenCalledTimes(1);
 
-    // 第 1 个完成后，再等 1300ms 才发起第 2 个
-    pendingA.resolve(makeOverview(idMultiA, [{ season: 1, id: idMultiA }, { season: 2, id: '10000042' }]));
+    // 第 1 个完成后，600ms 后发起第 2 个
+    pendingB.resolve(makeOverview(idMultiB, [{ season: 1, id: idMultiB }, { season: 2, id: '10000052' }, { season: 3, id: '10000053' }]));
     await Promise.resolve();
-    await vi.advanceTimersByTimeAsync(1299);
+    await vi.advanceTimersByTimeAsync(599);
     expect(request).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(1);
     expect(request).toHaveBeenCalledTimes(2);
-    expect(request).toHaveBeenLastCalledWith(`/catalog/series/${idMultiB}/seasons`, { timeout: 90000 });
+    expect(request).toHaveBeenLastCalledWith(`/catalog/series/${idMultiC}/seasons`, { timeout: 90000 });
 
-    pendingB.resolve(makeOverview(idMultiB, [{ season: 1, id: idMultiB }, { season: 2, id: '10000052' }, { season: 3, id: '10000053' }]));
+    pendingC.resolve(makeOverview(idMultiC, Array.from({ length: 5 }, (_, i) => ({ season: i + 1, id: i === 4 ? idMultiC : String(10000200 + i) }))));
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(2000);
 
-    // 离屏项与已有数量/非多季项均不会触发概览请求
+    // 离屏项、已有 seasonIndex/数量、非多季项均不会触发概览请求
     expect(request).toHaveBeenCalledTimes(2);
-    expect(store.get(idMultiA)).toEqual({ count: 2, text: '共2季', kind: 'total' });
-    expect(store.get('10000042')).toEqual({ count: 2, text: '共2季', kind: 'total' });
+    expect(store.get(idMultiA)).toEqual({ count: 17, text: '至少17季', kind: 'floor' });
     expect(store.get(idMultiB)).toEqual({ count: 3, text: '共3季', kind: 'total' });
     expect(store.get('10000053')).toEqual({ count: 3, text: '共3季', kind: 'total' });
+    expect(store.get(idMultiC)).toEqual({ count: 5, text: '共5季', kind: 'total' });
   });
 
   it('overview() 支持并发复用、强制刷新、同系列官方季回写与订阅通知', async () => {

@@ -114,7 +114,7 @@ function fixtureBridge(covers) {
       return Object.fromEntries(ids.flatMap(id => {
         const n = Number(id) - 81000000;
         if (n === 9) return [];
-        return [[id, [11, 12].includes(n) ? { multiSeason: true } : n === 7 ? { seasonCount: 13 } : { seasonCount: 1 }]];
+        return [[id, n === 11 ? { multiSeason: true } : n === 12 ? { multiSeason: true, seasonIndex: 17 } : n === 7 ? { seasonCount: 13 } : { seasonCount: 1 }]];
       }));
     },
     historyBadges: async rows => Object.fromEntries(rows.flatMap(row => {
@@ -193,11 +193,12 @@ try {
   await wait('.catalog-rank .series-stats'); await capture('rank');
   if (!baseline) {
     const first = page.locator('.catalog-rank .series-card').first();
-    await expect(first.locator('.season-count')).toHaveText('更新至第6季');
+    await expect(first.locator('.season-count')).toHaveText('更至6季');
+    await expect(first.locator('.season-count')).toHaveAttribute('title', '更新至第6季');
     await expect(first.locator('.card-seasons-watched')).toHaveText('看到第2季');
     await expect(first.locator('.series-meta')).toContainText('奇幻');
     check('季数与观看进度分别呈现，榜单名次保留', await first.locator('.rank-number').innerText() === '01');
-    check('推荐榜数据没有逐卡请求全部季', await page.evaluate(() => layoutFixture.overviews.length === 0));
+    check('推荐榜数据没有逐卡请求全部季', await page.evaluate(() => layoutFixture.overviews.every(id => ['81000011', '81000012'].includes(id))));
     await click('.catalog-rank .card-favorite');
     await expect(first.locator('.card-favorite')).not.toHaveClass(/saved/);
     await click('.catalog-rank .card-favorite');
@@ -250,7 +251,7 @@ try {
     check('全部页面无横向溢出或控件遮挡', Object.values(report.views).every(v => !v.overflow.length && !v.collisions && !v.clipped.length));
     check('按需批量补齐，单批最多20部且去重', state.batches.length > 0 && state.batches.every(ids => ids.length > 0 && ids.length <= 20 && new Set(ids).size === ids.length));
     check('各内容入口显示季数', ['discover','discover-more','recommend','rank','browse','favorites','history','suggestions','search','detail','player','resume'].every(name => report.views[name].count > 0));
-    check('1393px 榜单首卡统计不超过两行', report.views.rank.statRows <= 2);
+    check('1393px 榜单首卡统计严格单行', report.views.rank.statRows === 1);
     check('没有异常请求', !state.unexpected.length);
   }
   check('无渲染错误', !report.errors.length);

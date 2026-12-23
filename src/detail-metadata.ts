@@ -22,7 +22,7 @@ export function mergeDetailSeries(listed: Series, fetched: Series): Series {
   const merged: Series = { ...listed, ...fetched };
   const season = listedSeasons(fetched) ?? listedSeasons(listed);
   if (season) {
-    delete merged.seasonCount; delete merged.seasonLabel;
+    delete merged.seasonCount; delete merged.seasonLabel; delete merged.seasonIndex;
     if (season.kind === 'total') merged.seasonCount = season.count;
     else merged.seasonLabel = season.text;
   }

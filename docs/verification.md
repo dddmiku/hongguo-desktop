@@ -468,3 +468,15 @@ HLS 故障组使用本机受控回复，不表示所有公网中断均已覆盖�
 - `node tools/qa-page-layout.mjs`：离线隔离 Electron 全页 24 视图（1393×792 / 1440×960 / 1920×1080 / 940×640，深色与浅色）14/14 断言通过：横向溢出 0、控件碰撞 0、文本裁切 0；1393px 榜单首卡统计由 3 行降至 2 行，卡片高度 329px→307px，榜单首排 304px→249px，推荐首排 804px→668px；三处「接着看」确认 0 个季数标签；其余 12 个内容入口均展示季数且批量查询单批 ≤ 20 去重生效。
 - `node tools/qa-hot-update.mjs`：基于 `release/win-unpacked/红果桌面.exe` 完成 5 组热更新端到端检查并通过（1.5.41 基础启动、模拟下一热版本加载、同步加载失败回滚、界面未就绪回滚、第二实例隔离）。
 - 构建与安装包校验：`release/hongguo-1.5.41-setup.exe` 为 267994665 字节，SHA-256 `4edac3de59cd95cc18ae35a27053f3b3a75429c330490f2c917b730b263e952d`；`tools/publish.py` 的 `verify_installer` 通过（本机 `signExecutable=false`，按 SHA-256 与内容核验）。`release/hongguo-hot-1.5.41.zip` 为 2381457 字节、103 个文件，SHA-256 `7ecd41c494b5c273945e6567bfb3b8058d832cf01930bee8f2fa96079146a099`，运行键 `9e692d9623a42db3ca0a4ae3477086294c57cd1eeffa947dc8b96045bf56c8d8`（与 1.5.39/1.5.40 相同，可走热更新）。
+
+# 1.5.42 卡片视觉降噪与榜单季数补全
+
+2026-12-24，Windows 10 x64。范围为片单卡片方案 D 容器/双指标单行降噪与排行榜/预约榜多季作品季数补全。
+
+- 卡片样式与信息区：`.series-card` 收进统一圆角容器（深浅双主题适配），题材靠左、低噪中性季数微标靠右对齐，底部以细分隔线承接严格单行核心双指标（悬停查看全部统计）；紧凑卡片采用简明季数文案并保留完整提示。
+- 榜单季数补全：`service/rank_metadata.py` 在 `season_summary` 中透传官方 `season_index`（2–999）；`service/seasons.py` 支持未上线 0 集预约季概览与 `1004`/`1007` 漫剧同类匹配，同时保持播放页下一季的可播集数校验；`src/season-store.ts` 支持 2 路批查并在已获得官方季序号下界时避免列表页滥发重搜索；`src/components/SeasonCount.tsx` 补齐首屏视口兜底。
+- `npm run verify`：类型检查通过，60 个测试文件、610/610 项通过；`python -X utf8 -B tools/run-service-tests.py` 667 项通过（skipped=7）；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"` 93/93 通过（含发布隐私检查）。
+- `node tools/qa-page-layout.mjs`：24 视图（1393×792 / 1440×960 / 1920×1080 / 940×640，深色与浅色）14/14 断言通过，所有卡片视图 `statRows === 1`、横向溢出 0、控件碰撞 0、文本裁切 0。
+- 隔离匿名真机榜单复测（`_work/live-pc/data`）：漫剧预约榜前 10 部中 9 部多季作品全部展示季数下界、热播榜前 10 部 10/10 展示季数或「多季」，单行底栏无折行。
+- `node tools/qa-hot-update.mjs`：基于 `release/win-unpacked/红果桌面.exe` 完成 5 组热更新端到端检查并通过（1.5.42 基础启动、模拟下一热版本加载、同步加载失败回滚、界面未就绪回滚、第二实例隔离）。
+- 构建与安装包校验：`release/hongguo-1.5.42-setup.exe` 为 267997286 字节，SHA-256 `53499e8ea952672ce05bd0117d096236521fffbb68d7bc00d80d9142f6d76da8`；`tools/publish.py` 的 `verify_installer` 通过（本机 `signExecutable=false`，按 SHA-256 与内容核验）。`release/hongguo-hot-1.5.42.zip` 为 2382441 字节、103 个文件，SHA-256 `9eb9a3f1277b70630278aeaa09e24a86f7a4b7e1731be7af2c235e100ac2745a`，运行键 `9e692d9623a42db3ca0a4ae3477086294c57cd1eeffa947dc8b96045bf56c8d8`（与 1.5.39–1.5.41 相同，可走热更新）。

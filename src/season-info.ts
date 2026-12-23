@@ -6,7 +6,7 @@
 import type { SeasonOverview, SeasonSummary, Series } from '../shared/contracts';
 import { seasonNumber } from '../shared/season-number';
 
-export type SeasonInfo = { text: string; count: number; kind: 'total' | 'latest' | 'partial' };
+export type SeasonInfo = { text: string; count: number; kind: 'total' | 'latest' | 'partial' | 'floor' | 'multi' };
 export const validSeriesId = (id: unknown): id is string => typeof id === 'string' && /^[0-9]{8,24}$/.test(id);
 const total = (count: number): SeasonInfo => ({ count, text: '共' + count + '季', kind: 'total' });
 const normalized = (label: string) => label.normalize('NFKC').replace(/\s+/gu, '');
@@ -34,6 +34,18 @@ export function listedSeasons(series?: SeasonSummary & { tags?: string[] }): Sea
   }
 }
 
+/** Include official multi-season / season-index hints from batch summaries while full verification runs. */
+export function summarySeasons(series?: SeasonSummary & { tags?: string[] }): SeasonInfo | undefined {
+  const direct = listedSeasons(series);
+  if (direct) return direct;
+  if (!series) return;
+  const idx = series.seasonIndex;
+  if (typeof idx === 'number' && Number.isInteger(idx) && idx > 1 && idx <= 999) {
+    return { kind: 'floor', count: idx, text: '至少' + idx + '季' };
+  }
+  if (series.multiSeason === true) return { kind: 'multi', count: 0, text: '多季' };
+}
+
 /** Keep update text out of genre rows and Discovery topic grouping, including old cached entries. */
 export function genreTags(series: Pick<Series, 'tags'>): string[] {
   const tags = Array.isArray(series.tags) ? series.tags : [];
@@ -53,11 +65,38 @@ export function overviewSeasons(result: SeasonOverview): SeasonInfo | undefined 
   }
   if (!ids.has(result.seriesId) || (result.status === 'single') !== (ids.size === 1)) return;
   if (result.complete === true && Math.max(...indexes) === ids.size) return total(ids.size);
+  const highest = Math.max(...indexes);
+  if (ids.size > 1 && highest === ids.size) return { kind: 'partial', count: ids.size, text: '已找到' + ids.size + '季' };
+  if (highest > 1) return { kind: 'floor', count: highest, text: '至少' + highest + '季' };
   if (ids.size > 1) return { kind: 'partial', count: ids.size, text: '已找到' + ids.size + '季' };
+}
+
+const RANK: Record<SeasonInfo['kind'], number> = { total: 5, latest: 4, partial: 3, floor: 2, multi: 1 };
+
+export function displaySeasonInfo(listed?: SeasonInfo, verified?: SeasonInfo): SeasonInfo | undefined {
+  if (!listed) return verified;
+  if (!verified) return listed;
+  if (verified.kind === 'total') return verified.count >= listed.count ? verified : listed;
+  if (listed.kind === 'total' || listed.kind === 'latest') {
+    return verified.count > listed.count && RANK[verified.kind] >= RANK[listed.kind] ? verified : listed;
+  }
+  if (verified.count > listed.count) return verified;
+  if (verified.count < listed.count) return listed;
+  return RANK[verified.kind] >= RANK[listed.kind] ? verified : listed;
+}
+
+/** Compact pill text for narrow poster cards; full wording stays in tooltip/title. */
+export function compactSeasonText(info?: SeasonInfo): string {
+  if (!info) return '';
+  if (info.kind === 'total') return info.text;
+  if (info.kind === 'multi') return '多季';
+  if (info.kind === 'partial' || info.kind === 'floor') return info.count + '季+';
+  if (info.text.startsWith('更新至第')) return '更至' + info.count + '季';
+  if (info.text.endsWith('季上新')) return info.count + '季上新';
+  return info.text;
 }
 
 /** A newer listing can already advertise a season missing from an older overview. */
 export function displaySeasonText(listed?: SeasonInfo, verified?: SeasonInfo): string {
-  if (!verified || (listed && (verified.kind === 'partial' || listed.count > verified.count))) return listed?.text || '';
-  return verified.text;
+  return displaySeasonInfo(listed, verified)?.text || '';
 }

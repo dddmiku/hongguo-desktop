@@ -37,6 +37,11 @@ function rankFilterGroups(filters?: CatalogFilters): CatalogFilterGroup[] {
   })).filter(row => row.items.length > 0).slice(0, 24);
 }
 
+function compactStatValue(text: string) {
+  const match = /^([0-9]+(?:\.[0-9]+)?\s*[万亿]?)(?:次?点赞|人?预约|收藏|热度|推荐|热搜|期待)?$/u.exec(text.trim());
+  return match ? match[1].replace(/\s+/gu, '') : text;
+}
+
 export function SeriesCard({ series, index, favorite, onOpen, onFavorite, onPrefetch, badge }: { series: Series; index?: number; favorite: boolean; onOpen: () => void; onFavorite: () => void; onPrefetch?: () => void; badge?: WatchBadge }) {
   const hoverTimer = useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
   useEffect(() => () => clearTimeout(hoverTimer.current), []);
@@ -52,6 +57,8 @@ export function SeriesCard({ series, index, favorite, onOpen, onFavorite, onPref
     { kind: 'expect', text: statText(series.expectText), icon: <Flame size={11} /> },
     { kind: 'reserve', text: statText(series.reserveText), icon: <CalendarHeart size={11} /> },
   ].filter(item => !!item.text);
+  const visibleStats = stats.slice(0, 2);
+  const statsSummary = stats.map(item => item.text).join(' · ');
   const watched = !!badge?.watched;
   return <article className="series-card" data-series-id={series.id} onMouseEnter={startPrefetch} onMouseLeave={cancelPrefetch}>
     <button className="series-poster-button" onClick={onOpen} aria-label={`查看 ${series.title}`}>
@@ -65,7 +72,7 @@ export function SeriesCard({ series, index, favorite, onOpen, onFavorite, onPref
       <button className="series-title" title={series.title} onClick={onOpen}>{series.title}</button>
       <button className={`card-favorite ${favorite ? 'saved' : ''}`} onClick={onFavorite} aria-label={`${favorite ? '取消收藏' : '收藏'} ${series.title}`}>{favorite ? <Check size={16} /> : <Bookmark size={16} />}</button>
       <SeriesMeta series={series}/>
-      {stats.length > 0 && <div className="series-stats" aria-label="作品数据">{stats.map(item => <span className={`series-stat ${item.kind}`} key={item.kind} title={item.text}>{item.icon}<span className="series-stat-value">{item.text}</span></span>)}</div>}
+      {visibleStats.length > 0 && <div className="series-stats" aria-label="作品数据" title={statsSummary}>{visibleStats.map((item, idx) => <span className={`series-stat ${item.kind} ${idx === 0 ? 'primary' : 'secondary'}`} key={item.kind} title={item.text}>{item.icon}<span className="series-stat-value">{idx === 0 ? item.text : compactStatValue(item.text)}</span></span>)}</div>}
     </div>
   </article>;
 }

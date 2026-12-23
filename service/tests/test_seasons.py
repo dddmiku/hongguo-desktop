@@ -1724,7 +1724,7 @@ class SeasonTests(unittest.TestCase):
 
         summary = resolver.summaries([CURRENT, NEXT])
 
-        self.assertEqual(summary, {CURRENT: {"multiSeason": True}, NEXT: {"multiSeason": True}})
+        self.assertEqual(summary, {CURRENT: {"multiSeason": True}, NEXT: {"multiSeason": True, "seasonIndex": 2}})
         self.assertEqual(len(resolver.values), 0)
         sdk.get_episodes_batch.assert_not_called()
         detail.assert_not_called()
@@ -1742,7 +1742,7 @@ class SeasonTests(unittest.TestCase):
         overview = resolver.overview(ids[0])
         self.assertFalse(overview["complete"])
         calls_before = sdk.api.call_count
-        self.assertEqual(resolver.summaries([ids[0]]), {ids[0]: {"multiSeason": True}})
+        self.assertEqual(resolver.summaries([ids[0]]), {ids[0]: {"multiSeason": True, "seasonIndex": 6}})
         self.assertEqual(sdk.api.call_count, calls_before)
 
         # 2) Complete cache with a gap (seasons 1 and 3 only) must not report seasonCount=2.
@@ -1776,8 +1776,8 @@ class SeasonTests(unittest.TestCase):
         bundle["current"]["season_summary"] = {}
         no_signal_resolver.values[CURRENT] = (expires, bundle)
         calls_before = no_signal_sdk.api.call_count
-        self.assertEqual(no_signal_resolver.summaries([CURRENT]), {})
-        self.assertEqual(no_signal_sdk.api.call_count, calls_before + 1)
+        self.assertEqual(no_signal_resolver.summaries([CURRENT]), {CURRENT: {"multiSeason": True, "seasonIndex": 2}})
+        self.assertEqual(no_signal_sdk.api.call_count, calls_before)
 
         # 5) Ambiguous cache is skipped and falls back to batch detail fetch.
         amb_rows = [
@@ -1802,6 +1802,32 @@ class SeasonTests(unittest.TestCase):
             return result
         partial_sdk.api.side_effect = missing_one
         self.assertEqual(partial_resolver.summaries([CURRENT, NEXT]), {CURRENT: {"seasonLabel": "全3季"}})
+
+    def test_upcoming_zero_episode_season_overview_succeeds_without_breaking_resolve(self):
+        upcoming_id = "12900002"
+        released_id = "12900001"
+        upcoming = {
+            "series_id": upcoming_id, "series_title": "合成漫剧第二季",
+            "content_type": 1007, "ai_usage_type": 1, "is_multi_season": True,
+            "season_index": 2, "total_episode": 0, "video_list": [],
+        }
+        released = {
+            "series_id": released_id, "series_title": "合成漫剧第一季",
+            "content_type": 1004, "ai_usage_type": 1, "is_multi_season": True,
+            "season_index": 1, "total_episode": 60,
+            "video_list": [{"vid": "v1", "vid_index": 1}],
+        }
+        resolver, _, _ = self.resolver([upcoming, released])
+        original_detail = resolver.detail
+        resolver.detail = lambda sid: {"series": {"id": sid}, "episodes": []} if sid == upcoming_id else original_detail(sid)
+        self.assertEqual(resolver.summaries([upcoming_id]), {upcoming_id: {"multiSeason": True, "seasonIndex": 2}})
+        overview = resolver.overview(upcoming_id)
+        self.assertEqual(overview["status"], "found")
+        self.assertEqual([item["season"] for item in overview["seasons"]], [1, 2])
+        self.assertEqual(overview["seasons"][1]["series"]["totalEpisodes"], 0)
+        # Next-season playback jump still rejects 0-episode upcoming entries.
+        resolved = resolver.resolve(released_id)
+        self.assertEqual(resolved["status"], "none")
 
 
 if __name__ == "__main__":

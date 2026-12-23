@@ -90,8 +90,11 @@ def season_summary(raw):
     # A series marker is useful for a deferred overview but not a season count.
     flag = raw.get("is_multi_season")
     index = _integer(raw.get("season_index")) or 0
-    if raw.get("multiSeason") is True or flag in (True, 1, "1", "true") or index > 1:
-        return {"multiSeason": True}
+    if raw.get("multiSeason") is True or flag in (True, 1, "1", "true") or 1 < index <= 999:
+        summary = {"multiSeason": True}
+        if 1 < index <= 999:
+            summary["seasonIndex"] = index
+        return summary
     if flag in (False, 0, "0", "false") and not raw.get("related_album_id"):
         return {"seasonCount": 1}
     if re.fullmatch(r"[0-9]{8,24}", str(raw.get("related_album_id") or "")) and index:

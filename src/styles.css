@@ -128,8 +128,10 @@ button,a,input { touch-action:manipulation; }
 .section-heading h2 svg { color:var(--brand); }
 .section-heading>span { color:var(--muted); font-size:11px; }
 .series-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(155px,1fr)); gap:26px 19px; }
-.series-card { min-width:0; position:relative; }
-.series-poster-button { width:100%; aspect-ratio:.68; display:block; padding:0; background:var(--panel); border-radius:11px; position:relative; overflow:hidden; border:1px solid #ffffff08; }
+.series-card { min-width:0; position:relative; background:var(--panel); border:1px solid var(--border); border-radius:11px; overflow:hidden; transition:border-color .18s; }
+.series-card:hover { border-color:rgba(var(--brand-rgb),.38); }
+:root[data-theme="light"] .series-card { background:#fff; border-color:#e4e2ec; box-shadow:0 1px 4px #1d17300a; }
+.series-poster-button { width:100%; aspect-ratio:.68; display:block; padding:0; background:var(--panel); border-radius:0; position:relative; overflow:hidden; border:0; }
 .poster { width:100%; height:100%; object-fit:cover; display:block; background:var(--surface); transition:transform .3s; }
 .poster-placeholder { display:grid; place-items:center; background:linear-gradient(140deg,var(--surface),var(--panel)); font-size:36px; color:var(--muted); }
 .series-poster-button:hover .poster { transform:scale(1.045); }
@@ -148,34 +150,31 @@ button,a,input { touch-action:manipulation; }
 .card-watch-bar i { display:block; height:100%; background:var(--brand); }
 .feature-main .hero-tags>span.hero-watch-state { color:var(--brand); }
 .series-poster-button:hover .poster-play,.series-poster-button:focus-visible .poster-play { opacity:1; }
-.season-probe { position:absolute; width:1px; height:1px; margin:0; padding:0; border:0; overflow:hidden; opacity:0; pointer-events:none; }
-.season-count { display:inline-flex; align-items:center; flex-shrink:0; max-width:100%; height:18px; padding:0 6px; border-radius:5px; background:rgba(var(--brand-rgb),.12); border:1px solid rgba(var(--brand-rgb),.24); color:#ff9bb6; font-size:10px; font-weight:600; line-height:1; letter-spacing:.1px; white-space:nowrap; }
-:root[data-theme="light"] .season-count { background:rgba(var(--brand-rgb),.09); border-color:rgba(var(--brand-rgb),.24); color:#c52857; }
+.season-probe { position:absolute; left:0; top:0; width:1px; height:1px; margin:0; padding:0; border:0; overflow:hidden; opacity:0; pointer-events:none; }
+.season-count { display:inline-flex; align-items:center; flex-shrink:0; max-width:100%; height:17px; padding:0 5px; border-radius:4px; background:var(--surface); border:1px solid var(--border); color:#d2d1de; font-size:9.5px; font-weight:550; line-height:1; letter-spacing:.1px; white-space:nowrap; }
+:root[data-theme="light"] .season-count { background:#f1eff6; border-color:#dedce8; color:#4b485a; }
 .compact-meta { position:relative; display:flex; align-items:center; gap:5px; min-width:0; }
 .compact-meta>span:not(.season-count):not(.season-probe) { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.series-info { position:relative; padding:8px 0 0; }
-.series-title { display:block; width:calc(100% - 26px); padding:0; background:none; text-align:left; font-size:13.5px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.5; }
+.series-info { position:relative; padding:8px 9px 9px; }
+.series-title { display:block; width:calc(100% - 24px); padding:0; background:none; text-align:left; font-size:13px; font-weight:550; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.45; }
 .series-title:hover { color:var(--brand); }
 .series-info p { font-size:11px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:4px; }
-.series-info .series-meta { position:relative; display:flex; align-items:center; gap:5px; min-width:0; margin-top:5px; line-height:1.35; overflow:visible; }
+.series-info .series-meta { position:relative; display:flex; align-items:center; justify-content:space-between; gap:5px; min-width:0; margin-top:5px; font-size:10.5px; line-height:1.35; overflow:visible; }
 .series-genre { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.series-stats { display:flex; flex-wrap:wrap; align-items:center; gap:3px 6px; margin-top:5px; }
-.series-stat { display:inline-flex; align-items:center; gap:2px; font-size:10px; line-height:1.4; color:var(--muted); white-space:nowrap; min-width:0; max-width:100%; }
+.series-info .season-count { height:16px; padding:0 5px; font-size:9.5px; background:var(--surface); border-color:transparent; }
+:root[data-theme="light"] .series-info .season-count { background:#f0eef5; border-color:#e3e0ec; }
+.series-stats { display:flex; flex-wrap:nowrap; align-items:center; justify-content:space-between; gap:4px; margin-top:7px; padding-top:6px; border-top:1px solid var(--border); font-variant-numeric:tabular-nums; }
+.series-stat { display:inline-flex; align-items:center; gap:2.5px; font-size:10px; line-height:1.35; color:var(--muted); white-space:nowrap; min-width:0; }
+.series-stat.primary { color:#cfc9d2; font-weight:500; }
+.series-stat.primary svg { color:rgba(var(--brand-rgb),.88); }
+.series-stat.secondary { color:var(--muted); }
+.series-stat.secondary svg { opacity:.72; }
 .series-stat-value { display:inline-block; line-height:1.35; }
 .series-stat svg { flex:none; }
-.series-stat.recommend { color:#ff886c; }
-.series-stat.heat { color:#e5a85b; }
-.series-stat.like { color:#dc7b99; }
-.series-stat.favorite { color:#9ba9c8; }
-.series-stat.expect { color:#f3a567; }
-.series-stat.reserve { color:#8db7ff; }
-:root[data-theme="light"] .series-stat.recommend { color:#d25334; }
-:root[data-theme="light"] .series-stat.heat { color:#b27319; }
-:root[data-theme="light"] .series-stat.like { color:#bc416b; }
-:root[data-theme="light"] .series-stat.favorite { color:#526384; }
-:root[data-theme="light"] .series-stat.expect { color:#be6620; }
-:root[data-theme="light"] .series-stat.reserve { color:#3466b8; }
-.card-favorite { position:absolute; right:0; top:6px; display:grid; place-items:center; background:none; width:24px; height:24px; color:var(--muted); border-radius:6px; }
+:root[data-theme="light"] .series-stat.primary { color:#3d3a4b; }
+:root[data-theme="light"] .series-stat.primary svg { color:var(--brand); }
+:root[data-theme="light"] .series-stat.secondary { color:#7a7888; }
+.card-favorite { position:absolute; right:6px; top:6px; display:grid; place-items:center; background:none; width:22px; height:22px; color:var(--muted); border-radius:5px; }
 .card-favorite:hover,.card-favorite.saved { color:var(--brand); background:rgba(var(--brand-rgb),.1); }
 .rank-number { position:absolute; z-index:4; top:0; left:9px; color:#fff; font-size:35px; font-style:italic; font-weight:800; letter-spacing:-2px; text-shadow:0 2px 5px #0007; }
 .rank-1,.rank-2,.rank-3 { color:#ffcf83; }
@@ -469,8 +468,8 @@ kbd { font:inherit; }
 .continue-card:hover { border-color:rgba(var(--brand-rgb),.4); }
 .continue-card:hover>svg { color:var(--brand); }
 .app-topnav .section-heading h2 { font-size:18px; }
-.app-topnav .series-grid { grid-template-columns:repeat(auto-fill,minmax(145px,1fr)); gap:20px 16px; }
-.app-topnav .series-poster-button { border-radius:9px; }
+.app-topnav .series-grid { grid-template-columns:repeat(auto-fill,minmax(145px,1fr)); gap:18px 15px; }
+.app-topnav .series-poster-button { border-radius:0; }
 .app-topnav .toast { left:50%; max-width:650px; }
 .drawer-layer.dialog-layer { justify-content:flex-end; padding:0; background:#07060b77; backdrop-filter:blur(4px); }
 .dialog.drawer { height:100%; max-height:100%; width:410px; border-radius:0; border:0; border-left:1px solid var(--border); padding:37px 28px 22px; display:flex; flex-direction:column; animation:drawer-in .23s ease; }

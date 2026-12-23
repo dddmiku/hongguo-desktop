@@ -47,7 +47,7 @@ function series(value: Series): Series | null {
     diggCount = positive(value.diggCount), hotScore = positive(value.hotScore), commentCount = positive(value.commentCount);
   return { id: String(value.id), title: text(value.title), cover: /^https?:\/\//.test(value.cover || '') ? text(value.cover, 3000) : '', intro: text(value.intro, 3000), totalEpisodes: Number.isFinite(value.totalEpisodes) ? Math.max(0, value.totalEpisodes) : 0, tags: names(value.tags), actors: names(value.actors),
     ...(season ? season.kind === 'total' ? { seasonCount: season.count } : { seasonLabel: season.text }
-      : value.multiSeason === true ? { multiSeason: true } : {}),
+      : value.multiSeason === true ? { multiSeason: true, ...(typeof value.seasonIndex === 'number' && Number.isInteger(value.seasonIndex) && value.seasonIndex > 1 && value.seasonIndex <= 999 ? { seasonIndex: value.seasonIndex } : {}) } : {}),
     ...optionalText('score', 30), ...optionalText('recommendText', 40), ...optionalText('heatText', 40), ...optionalText('likeText', 40), ...optionalText('favoriteText', 40),
     ...optionalText('expectText', 40), ...optionalText('reserveText', 40),
     ...(scoreCount ? { scoreCount } : {}), ...(playCount ? { playCount } : {}), ...(followCount ? { followCount } : {}),

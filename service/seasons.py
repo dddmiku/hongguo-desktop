@@ -117,12 +117,17 @@ def _kind(meta):
     return str(value).strip().casefold() if value not in (None, "", 0, "0") else ""
 
 
+_ANIMATED_KINDS = {"comic_series", "ai_series", "2", "3", "1004", "1007"}
+
+
 def _same_kind(current, candidate, *, require_known):
     left, right = _kind(current), _kind(candidate)
     if require_known and (not left or not right):
         return False
     if left and right and left != right:
-        return False
+        # Upcoming comic/AI seasons use content_type 1007 while released ones use 1004.
+        if not ({left, right} <= {"1004", "1007"}):
+            return False
     # AI adaptations can share the broad content_type with live-action plays.
     left_ai, right_ai = current.get("ai_usage_type"), candidate.get("ai_usage_type")
     if left_ai is not None and right_ai is not None and str(left_ai) != str(right_ai):
@@ -134,7 +139,7 @@ def _same_cast(current, candidate):
     left, right = _actors(current)[:2], _actors(candidate)[:2]
     if not left and not right:
         # Castless animation is normal; live-action needs positive cast evidence.
-        return _kind(current) in {"comic_series", "ai_series", "2", "3"}
+        return _kind(current) in _ANIMATED_KINDS
     if not left or not right:
         return False
     return set(left) == set(right)
@@ -253,6 +258,12 @@ class SeasonResolver:
                 if (bundle["complete"] and len(indexes) > 1
                         and indexes == list(range(1, len(indexes) + 1))):
                     result[sid] = {"seasonCount": len(indexes)}
+                elif bundle["current"]["season_summary"] and (
+                        "seasonCount" in bundle["current"]["season_summary"]
+                        or "seasonLabel" in bundle["current"]["season_summary"]):
+                    result[sid] = dict(bundle["current"]["season_summary"])
+                elif len(indexes) > 1 and max(indexes) <= 999:
+                    result[sid] = {"multiSeason": True, "seasonIndex": max(indexes)}
                 elif bundle["current"]["season_summary"]:
                     result[sid] = dict(bundle["current"]["season_summary"])
         missing = [sid for sid in ids if sid not in result]
@@ -740,11 +751,13 @@ class SeasonResolver:
         bundle["details"][target] = result
         return result
 
-    def _series(self, member, bundle):
+    def _series(self, member, bundle, *, allow_upcoming=False):
         series = deepcopy(member["series"])
         if not series["totalEpisodes"]:
             detail = self._validated_detail(member["id"], bundle)
             if detail is None:
+                if allow_upcoming and member.get("total_complete"):
+                    return series
                 raise SeasonLookupError("剧集季信息暂时不可用")
             series = {**series, **detail["series"], "totalEpisodes": len(set(detail["indexes"]))}
         return series
@@ -772,7 +785,7 @@ class SeasonResolver:
         seasons, unavailable = [], set()
         for number, member in members:
             try:
-                seasons.append({"season": number, "series": self._series(member, bundle)})
+                seasons.append({"season": number, "series": self._series(member, bundle, allow_upcoming=True)})
             except Exception:
                 if member["id"] == sid:
                     raise

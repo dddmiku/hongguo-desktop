@@ -26,14 +26,23 @@ describe('片单卡片数据', () => {
     const html = render(series);
     expect(html).toContain('aria-label="作品数据"');
     expect(html).toContain('993万推荐');
+    expect(html).toContain('4373万');
     expect(html).toContain('4373万热度');
     expect(html).toContain('387.2万点赞');
     expect(html).toContain('61.3万收藏');
     expect(html).toContain('1452万期待');
     expect(html).toContain('454.2万人预约');
-    expect(html).toContain('series-stat expect');
-    expect(html).toContain('series-stat reserve');
+    expect(html).toContain('series-stat recommend primary');
+    expect(html).toContain('series-stat heat secondary');
+    expect(html).not.toContain('series-stat expect');
     expect(html).toContain('01');
+    const reserveOnly = render({
+      ...series, recommendText: '', heatText: '', likeText: '', favoriteText: '',
+    });
+    expect(reserveOnly).toContain('series-stat expect primary');
+    expect(reserveOnly).toContain('1452万期待');
+    expect(reserveOnly).toContain('series-stat reserve secondary');
+    expect(reserveOnly).toContain('454.2万');
   });
   it('字段缺失时不渲染统计占位或伪造数据', () => {
     const { recommendText, heatText, likeText, favoriteText, expectText, reserveText, ...plain } = series;
@@ -73,7 +82,7 @@ describe('片单卡片数据', () => {
     const html = render(multiSeasonSeries, badge);
     const metaHtml = html.match(/<p class="series-meta">.*?<\/p>/)?.[0] || '';
     expect(html).toContain('<span class="card-seasons-watched">看到第2季</span>');
-    expect(metaHtml).toBe('<p class="series-meta"><span class="season-count">共3季</span><span class="series-genre" title="反转 · 都市">反转 · 都市</span></p>');
+    expect(metaHtml).toBe('<p class="series-meta"><span class="series-genre" title="反转 · 都市">反转 · 都市</span><span class="season-count">共3季</span></p>');
     expect(metaHtml).not.toContain('更新至第3季');
     expect(metaHtml).not.toContain('第2季');
     expect(html).not.toContain('第3季');
@@ -87,7 +96,7 @@ describe('片单卡片数据', () => {
       tags: ['第4季上新', '悬疑', '年代'],
     };
     const html = render(labeled);
-    expect(html).toContain('<p class="series-meta"><span class="season-count">第4季上新</span><span class="series-genre" title="悬疑 · 年代">悬疑 · 年代</span></p>');
+    expect(html).toContain('<p class="series-meta"><span class="series-genre" title="悬疑 · 年代">悬疑 · 年代</span><span class="season-count" title="第4季上新">4季上新</span></p>');
     expect(html.match(/第4季上新/g)).toHaveLength(1);
   });
 });
