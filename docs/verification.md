@@ -1,3 +1,18 @@
+# 1.5.43 精确总季数与起播提速验收
+
+2026-12-24（Asia/Shanghai），Windows 10 x64。
+
+- `npm run typecheck`：通过；`npx vitest run`：**60 个测试文件、610/610 通过**。
+- Python 服务测试：`python -X utf8 -B tools/run-service-tests.py`：**680 项通过，skipped=7**（新增相关作品完整季族、当前季非第一季、0 集预约季下一季拒绝、严格分页/身份校验、跨重启摘要缓存、并发 supersede/落盘锁、空响应连续计数混合序列、短冷却与偏好不滑动、账号切换清理、共享限流令牌桶等回归）。
+- Python 工具测试：`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。
+- 真实界面 `qa-page-layout.mjs`：**24 个视图全部 overflow=[]、collisions=0、clipped=[]**，覆盖窄窗口、浅色主题、详情、播放、榜单与设置。
+- 隔离真实会话界面验收（`_work/season-count-live/result.json`）：搜索「万妖图录」打开真实片单，目标卡片等待后显示 **`共18季`**（初始尚为无季数提示，补查完成自动升级），无渲染异常。
+- 隔离真实链路季数（`_work/pc-live-verify/result.json`）：4 个多季样本轻量概览依次解析为 **18 / 7 / 9 / 12 季**，`complete=true`、`source=official`，耗时约 **1.10s / 1.03s / 1.10s / 1.12s**；补查后批量摘要首次 **0ms** 返回精确 `seasonCount`，模拟重启后仍 **0ms、readCalls=0**，摘要缓存共 46 条。
+- 隔离真实起播（同一结果文件，原问题链路曾为 20–22 秒级）：首次冷启动第 1/2 集为 **7.797s / 2.552s**；删除缓存模拟重启后为 **2.865s / 1.591s**；官网线路后续集命中 180 秒短冷却，不再重复等待无效主接口，手机模型调用 0 次，持久 JSON 只保存 6 小时官网优先截止时间，不保存跨重启永久 fallback-first 开关。
+- 热更新与打包：`tools/build-hot.py` 生成 `hongguo-hot-1.5.43.zip`（**2,386,917 字节**，SHA-256 `4a8c3ba74a0d8bad1000b5ed2cc35047dd7039fb3341d08b7fa5bde84b78846d`）；`node tools/qa-hot-update.mjs` 的 base-launch、hot-load、两种自动回滚与第二实例隔离 **全部通过**；打包态 `qa-rank-tabs.mjs --packaged` **10/10 通过**。
+- 最终安装器 `release/hongguo-1.5.43-setup.exe` 为 **268,064,958 字节**，SHA-256 **`2cc6a0654c0ec06e88265b039a1d779965a0295f42788070895fd4c93925775d`**；`tools/publish.py verify_installer` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 边界：`qa-playback-channels.mjs` 前 6 项续租/503 重连通过，最后一项「手动暂停期间网络重连」在 10 秒内未重建会话；该用例自 2026-11-12 未改，播放器 `HlsDeck` 本轮未改，故未计入本轮通过项；本轮未做正式用户档案覆盖安装。
+
 # 1.5.38 观看徽标微调验收
 
 2026-12-19（Asia/Shanghai），Windows 10 x64。

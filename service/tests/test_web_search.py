@@ -592,4 +592,49 @@ class WebSearchTests(unittest.TestCase):
         with patch('web_search.requests.Session',return_value=client),self.assertRaises(WebPlaybackError):
             OfficialWebSearch().playback_tracks('11111111','22222222',1,'720p')
 
+    def test_unusable_play_info_uses_short_credential_scoped_fallback_cooldown(self):
+        valid={'base_resp':{'StatusCode':0},'legacy_play_info':{
+            'main_url':'https://v3-hgweb.qznovelvod.com/fixture.mp4'}}
+        client=self.client([
+            (200,{'base_resp':{'StatusCode':0},'legacy_play_info':{'main_url':''}}),
+            (200,{'main_url':'https://v3-hgweb.qznovelvod.com/fallback.mp4'}),
+            (200,{'main_url':'https://v3-hgweb.qznovelvod.com/fallback.mp4'}),
+            (200,valid),
+        ])
+        website=OfficialWebSearch()
+        with patch('web_search.requests.Session',return_value=client),patch('web_search.time.monotonic',return_value=100.0):
+            first=website.playback_tracks('11111111','22222222',1,'1080p')
+            second=website.playback_tracks('11111111','22222222',1,'1080p')
+        self.assertEqual(len(first),1);self.assertEqual(len(second),1)
+        urls=[call.args[0] for call in client.post.call_args_list]
+        self.assertTrue(urls[0].endswith('/play-info'))
+        self.assertTrue(urls[1].endswith('/fallback-play-info'))
+        self.assertTrue(urls[2].endswith('/fallback-play-info'))
+        self.assertFalse(any('play-info' in url and 'fallback' not in url for url in urls[2:]))
+
+        client.post.side_effect=[
+            Mock(status_code=200,content=b'bounded',json=Mock(return_value=valid)),
+            Mock(status_code=200,content=b'bounded',json=Mock(return_value={
+                'main_url':'https://v3-hgweb.qznovelvod.com/fallback.mp4'})),
+        ]
+        before_expired=client.post.call_count
+        with patch('web_search.requests.Session',return_value=client),patch('web_search.time.monotonic',return_value=281.0):
+            website.playback_tracks('11111111','22222222',1,'1080p')
+        self.assertTrue(client.post.call_args_list[before_expired].args[0].endswith('/play-info'))
+
+    def test_reset_fallback_state_forgets_account_scoped_cooldown(self):
+        client=self.client([
+            (401,{'error':'browser_access_denied'}),
+            (200,{'main_url':'https://v3-hgweb.qznovelvod.com/fallback.mp4'}),
+            (200,{'main_url':'https://v3-hgweb.qznovelvod.com/play.mp4'}),
+            (200,{'main_url':'https://v3-hgweb.qznovelvod.com/play.mp4'}),
+        ])
+        website=OfficialWebSearch()
+        with patch('web_search.requests.Session',return_value=client):
+            website.playback_tracks('11111111','22222222',1,'720p')
+            website.reset_fallback_state()
+            website.playback_tracks('11111111','22222222',1,'720p')
+        urls=[call.args[0] for call in client.post.call_args_list]
+        self.assertTrue(urls[2].endswith('/play-info'))
+
 if __name__=='__main__':unittest.main()

@@ -90,7 +90,7 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     expect(seasonSummaries).toHaveBeenCalledTimes(2);
   });
 
-  it('对带 seasonIndex 的多季项立现下界且不滥发概览，仅对缺季数的 multiSeason 项在批查空闲 600ms 后串行补查', async () => {
+  it('对带 seasonIndex 或缺季数的多季项立现临时提示，并在批查空闲 300ms 后按受限并发发轻量 summary 补查', async () => {
     const idCount = '10000001';
     const idLabel = '10000002';
     const idSingle = '10000003';
@@ -99,6 +99,7 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     const idMultiLeft = '10000006';
     const idMultiC = '10000007';
 
+    const pendingA = deferred<SeasonOverview>();
     const pendingB = deferred<SeasonOverview>();
     const pendingC = deferred<SeasonOverview>();
     const seasonSummaries = vi.fn(async () => ({
@@ -111,6 +112,7 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
       [idMultiC]: { multiSeason: true },
     }));
     const request = vi.fn((route: string) => {
+      if (route.includes(idMultiA)) return pendingA.promise;
       if (route.includes(idMultiB)) return pendingB.promise;
       if (route.includes(idMultiC)) return pendingC.promise;
       throw new Error('unexpected route: ' + route);
@@ -139,36 +141,30 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     // 离屏项在延迟到期前离开视口
     leaveThird();
 
-    // 未到 600ms 不发起概览请求
-    await vi.advanceTimersByTimeAsync(500);
+    // 未到 300ms 不发起概览请求
+    await vi.advanceTimersByTimeAsync(250);
     expect(request).not.toHaveBeenCalled();
 
-    // 到达 600ms 仅串行发起第 1 个缺季数项，已有 seasonIndex:17 的 idMultiA 不发列表概览
-    await vi.advanceTimersByTimeAsync(100);
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(request).toHaveBeenNthCalledWith(1, `/catalog/series/${idMultiB}/seasons`, { timeout: 90000 });
+    // 到达 300ms 按并发上限 4 发起全部 3 个轻量 summary 补查（含 floor 项 idMultiA 与 multi 项 idMultiB/C）
+    await vi.advanceTimersByTimeAsync(50);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(request).toHaveBeenNthCalledWith(1, `/catalog/series/${idMultiA}/seasons?summary=true`, { timeout: 90000 });
+    expect(request).toHaveBeenNthCalledWith(2, `/catalog/series/${idMultiB}/seasons?summary=true`, { timeout: 90000 });
+    expect(request).toHaveBeenNthCalledWith(3, `/catalog/series/${idMultiC}/seasons?summary=true`, { timeout: 90000 });
 
-    // 未完成时不会并发第 2 个
+    // 三个请求均在途时不会重复发起
     await vi.advanceTimersByTimeAsync(2000);
-    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledTimes(3);
 
-    // 第 1 个完成后，600ms 后发起第 2 个
+    pendingA.resolve(makeOverview(idMultiA, Array.from({ length: 17 }, (_, i) => ({ season: i + 1, id: i === 16 ? idMultiA : String(10000300 + i) }))));
     pendingB.resolve(makeOverview(idMultiB, [{ season: 1, id: idMultiB }, { season: 2, id: '10000052' }, { season: 3, id: '10000053' }]));
-    await Promise.resolve();
-    await vi.advanceTimersByTimeAsync(599);
-    expect(request).toHaveBeenCalledTimes(1);
-
-    await vi.advanceTimersByTimeAsync(1);
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(request).toHaveBeenLastCalledWith(`/catalog/series/${idMultiC}/seasons`, { timeout: 90000 });
-
     pendingC.resolve(makeOverview(idMultiC, Array.from({ length: 5 }, (_, i) => ({ season: i + 1, id: i === 4 ? idMultiC : String(10000200 + i) }))));
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(2000);
 
-    // 离屏项、已有 seasonIndex/数量、非多季项均不会触发概览请求
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(store.get(idMultiA)).toEqual({ count: 17, text: '至少17季', kind: 'floor' });
+    // 离屏项、已有精确数量、非多季项均不会触发概览请求；floor 与 multi 项全部升级为精确总季数
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(store.get(idMultiA)).toEqual({ count: 17, text: '共17季', kind: 'total' });
     expect(store.get(idMultiB)).toEqual({ count: 3, text: '共3季', kind: 'total' });
     expect(store.get('10000053')).toEqual({ count: 3, text: '共3季', kind: 'total' });
     expect(store.get(idMultiC)).toEqual({ count: 5, text: '共5季', kind: 'total' });

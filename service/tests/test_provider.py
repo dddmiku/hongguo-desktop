@@ -73,6 +73,22 @@ class ProviderTests(unittest.TestCase):
         self.provider.detail("12345678")
         self.sdk.get_episodes.assert_called_once()
 
+    def test_logout_clears_playback_route_preferences_and_fallback_state(self):
+        reset = Mock()
+        self.provider.web_search = types.SimpleNamespace(reset_fallback_state=reset)
+        self.provider._mobile_empty_until = time.monotonic() + 60
+        self.provider._prefer_website_until = time.time() + 3600
+        self.provider._playback_preferences["preferWebsiteUntil"] = self.provider._prefer_website_until
+        self.provider._save_playback_preferences()
+        self.account.clear_session = Mock()
+
+        self.provider.logout()
+
+        reset.assert_called_once_with()
+        self.assertEqual(self.provider._mobile_empty_until, 0.0)
+        self.assertEqual(self.provider._prefer_website_until, 0.0)
+        self.assertEqual(json.loads((self.work / "playback-preference.json").read_text(encoding="utf-8")), {})
+
     def test_detail_fast_skips_enrichment_and_persists_core_across_restart(self):
         self.sdk.book_stats = Mock(return_value={"score": "8.6", "scoreCount": 9})
         self.sdk.main_creators = Mock(return_value={"cast": [{"name": "主演甲"}], "producer": "出品甲"})

@@ -8,6 +8,7 @@
 from copy import deepcopy
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -1828,6 +1829,180 @@ class SeasonTests(unittest.TestCase):
         # Next-season playback jump still rejects 0-episode upcoming entries.
         resolved = resolver.resolve(released_id)
         self.assertEqual(resolved["status"], "none")
+
+    def test_related_plan_resolves_complete_family_with_upcoming_and_persists_summary(self):
+        upcoming_id = "12900002"
+        third_id = "12900003"
+        rows = [
+            metadata(CURRENT, "合成漫剧第一季", season=1, album=ALBUM, kind=1004, total_episode=12),
+            {**metadata(upcoming_id, "合成漫剧第二季", season=2, album="", kind=1007, total_episode=0),
+             "is_multi_season": True},
+            metadata(third_id, "合成漫剧之云州异客", season=3, album=ALBUM, kind=1004, total_episode=18),
+        ]
+        work = Path(__file__).resolve().parents[2] / "_work/season-summary-tests"
+        work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as directory:
+            store_path = Path(directory) / "season-summary-cache.json"
+            resolver, sdk, detail = self.resolver(rows, store_path=store_path)
+            sdk.SUPPORTS_RELATED_PLAN = True
+            base_api = sdk.api.side_effect
+            plan_rows = [{
+                "series_id": row["series_id"], "title": row["series_title"],
+                "cover": "https://cdn.example/cover.jpg", "episode_cnt": row.get("total_episode", 0),
+                "season_index": row["season_index"], "content_type": row["content_type"],
+                "tag_info": {"text": "第" + str(row["season_index"]) + "季"},
+            } for row in rows[1:]]
+            def api(method, path, **kwargs):
+                if method == "GET" and path == "/reading/bookapi/plan/v1/":
+                    return {"code": 0, "data": [{"show_type": 547, "cell_name": "相关作品",
+                                                 "has_more": False, "video_data": plan_rows}]}
+                return base_api(method, path, **kwargs)
+            sdk.api.side_effect = api
+
+            summary = resolver.overview(CURRENT, summary_only=True)
+
+            self.assertTrue(summary["complete"])
+            self.assertEqual(summary["source"], "official")
+            self.assertEqual([item["season"] for item in summary["seasons"]], [1, 2, 3])
+            self.assertEqual(summary["seasons"][1]["series"]["totalEpisodes"], 0)
+            search_calls = [call for call in sdk.api.call_args_list
+                            if call.args[0] == "GET" and call.args[1] == "/reading/bookapi/search/tab/v"]
+            self.assertEqual(search_calls, [])
+            self.assertEqual(sdk.api.call_count, 2)  # current detail + related plan only
+            detail.assert_not_called()
+            self.assertEqual(resolver.summaries([CURRENT, upcoming_id, third_id]), {
+                CURRENT: {"seasonCount": 3}, upcoming_id: {"seasonCount": 3}, third_id: {"seasonCount": 3},
+            })
+            self.assertEqual(sdk.api.call_count, 2)
+            self.assertEqual(resolver.resolve(CURRENT)["status"], "none")
+            self.assertEqual(resolver.overview(CURRENT)["seasons"][1]["series"]["totalEpisodes"], 0)
+            self.assertTrue(store_path.is_file())
+
+            restarted, restarted_sdk, _ = self.resolver(rows, store_path=store_path)
+            self.assertEqual(restarted.summaries([CURRENT, upcoming_id, third_id]), {
+                CURRENT: {"seasonCount": 3}, upcoming_id: {"seasonCount": 3}, third_id: {"seasonCount": 3},
+            })
+            restarted_sdk.api.assert_not_called()
+
+    def test_related_plan_accepts_non_first_current_season(self):
+        current_id = "12900012"
+        first_id = "12900011"
+        third_id = "12900013"
+        rows = [
+            metadata(first_id, "合成漫剧第一季", season=1, album=ALBUM, kind=1004, total_episode=12),
+            metadata(current_id, "合成漫剧第二季", season=2, album=ALBUM, kind=1004, total_episode=16),
+            metadata(third_id, "合成漫剧第三季", season=3, album=ALBUM, kind=1004, total_episode=18),
+        ]
+        resolver, sdk, _ = self.resolver(rows)
+        sdk.SUPPORTS_RELATED_PLAN = True
+        base_api = sdk.api.side_effect
+        plan_rows = [{
+            "series_id": row["series_id"], "title": row["series_title"],
+            "episode_cnt": row["total_episode"], "season_index": row["season_index"],
+            "content_type": row["content_type"], "tag_info": {"text": "第" + str(row["season_index"]) + "季"},
+        } for row in (rows[0], rows[2])]
+        def api(method, path, **kwargs):
+            if method == "GET" and path == "/reading/bookapi/plan/v1/":
+                return {"code": 0, "data": [{"show_type": 547, "has_more": False, "video_data": plan_rows}]}
+            return base_api(method, path, **kwargs)
+        sdk.api.side_effect = api
+
+        result = resolver.overview(current_id, summary_only=True)
+
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["currentSeason"], 2)
+        self.assertEqual([item["season"] for item in result["seasons"]], [1, 2, 3])
+        self.assertEqual(resolver.summaries([first_id, current_id, third_id]), {
+            first_id: {"seasonCount": 3}, current_id: {"seasonCount": 3}, third_id: {"seasonCount": 3},
+        })
+
+    def test_related_plan_rejects_unrelated_family_and_non_explicit_pagination_end(self):
+        current = metadata("12900021", "甲剧第二季", season=2, album="", kind=1004, total_episode=12)
+        current["is_multi_season"] = True
+        unrelated = [
+            {"series_id": "12900022", "title": "乙剧第二季", "season_index": 2, "content_type": 1004,
+             "episode_cnt": 12, "tag_info": {"text": "第2季"}},
+            {"series_id": "12900023", "title": "丙剧第三季", "season_index": 3, "content_type": 1004,
+             "episode_cnt": 18, "tag_info": {"text": "第3季"}},
+        ]
+        resolver, sdk, _ = self.resolver([current])
+        sdk.SUPPORTS_RELATED_PLAN = True
+        sdk.api.side_effect = lambda method, path, **kwargs: (
+            {"code": 0, "data": [{"show_type": 547, "has_more": False, "video_data": unrelated}]}
+            if method == "GET" and path == "/reading/bookapi/plan/v1/" else
+            {"search_tabs": [{"tab_type": 29, "data": [current], "has_more": False}]}
+            if method == "GET" else
+            {"data": {"12900021": {"video_data": deepcopy(current)}}}
+        )
+        rejected = resolver.overview("12900021", summary_only=True)
+        self.assertEqual(rejected["status"], "single")
+        self.assertEqual([item["season"] for item in rejected["seasons"]], [2])
+
+        official = metadata("12900031", "合成分页第一季", season=1, album=ALBUM, kind=1004, total_episode=12)
+        rows = [{"series_id": "12900032", "title": "合成分页第二季", "season_index": 2,
+                 "content_type": 1004, "episode_cnt": 14, "tag_info": {"text": "第2季"}}]
+        resolver, sdk, _ = self.resolver([official])
+        sdk.SUPPORTS_RELATED_PLAN = True
+        sdk.api.side_effect = lambda method, path, **kwargs: (
+            {"code": 0, "data": [{"show_type": 547, "video_data": rows}]}
+            if method == "GET" and path == "/reading/bookapi/plan/v1/" else
+            {"search_tabs": [{"tab_type": 29, "data": [official], "has_more": False}]}
+            if method == "GET" else
+            {"data": {"12900031": {"video_data": deepcopy(official)}}}
+        )
+        incomplete = resolver.overview("12900031", summary_only=True)
+        self.assertEqual(incomplete["status"], "single")
+
+        labelled = metadata("12900041", "合成标签第一季", season=1, album=ALBUM, kind=1004,
+                            total_episode=12, sub_title_list=[{"content": "共3季", "data_type": 0}])
+        resolver, sdk, _ = self.resolver([labelled])
+        sdk.SUPPORTS_RELATED_PLAN = True
+        sdk.api.side_effect = lambda method, path, **kwargs: (
+            {"code": 0, "data": [{"show_type": 547, "has_more": False, "video_data": [{
+                "series_id": "12900042", "title": "合成标签第二季", "season_index": 2,
+                "content_type": 1004, "episode_cnt": 14, "tag_info": {"text": "第2季"}}]}]}
+            if method == "GET" and path == "/reading/bookapi/plan/v1/" else
+            {"search_tabs": [{"tab_type": 29, "data": [labelled], "has_more": False}]}
+            if method == "GET" else
+            {"data": {"12900041": {"video_data": deepcopy(labelled)}}}
+        )
+        self.assertEqual(resolver.overview("12900041", summary_only=True)["status"], "single")
+
+    def test_superseded_flight_cannot_persist_summary_after_clear(self):
+        rows = [
+            metadata(CURRENT, "合成并发持久化", season=1, album=ALBUM, total_episode=12),
+            metadata(NEXT, "合成并发持久化第二季", season=2, album=ALBUM, total_episode=22),
+        ]
+        work = Path(__file__).resolve().parents[2] / "_work/season-summary-tests"
+        work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as directory:
+            store_path = Path(directory) / "season-summary-cache.json"
+            resolver, _, _ = self.resolver(rows, store_path=store_path)
+            ready, release, errors = threading.Event(), threading.Event(), []
+            def delayed_read(_label, load):
+                result = load()
+                if threading.current_thread() is older:
+                    ready.set()
+                    if not release.wait(timeout=3):
+                        raise AssertionError("superseded read was not released")
+                return result
+            resolver.read = delayed_read
+            def lookup():
+                try:
+                    resolver.overview(CURRENT)
+                except Exception as error:
+                    errors.append(error)
+            older = threading.Thread(target=lookup)
+            try:
+                older.start()
+                self.assertTrue(ready.wait(timeout=3))
+                resolver.clear()
+            finally:
+                release.set()
+                older.join(timeout=3)
+            self.assertFalse(older.is_alive())
+            self.assertEqual(errors, [])
+            self.assertFalse(store_path.exists())
 
 
 if __name__ == "__main__":

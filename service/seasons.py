@@ -5,8 +5,10 @@ overview(series_id) 继续独立验证系列成员和选集，resolve 只定位�
 
 The mobile detail response has ``is_multi_season``, ``related_album_id`` and
 ``season_index``. Search results are discovery candidates, never season links.
-Only a shared official album can bypass title/cast matching; next-season jumps
-still require the immediately following index. No media/account data is retained.
+A complete related-plan family is accepted only with explicit pagination end,
+known matching content type, a compatible title/album identity and consecutive
+season numbers. Next-season jumps still require the immediately following
+playable index. No media/account data is retained.
 """
 from __future__ import annotations
 
@@ -14,6 +16,8 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
+import json
+from pathlib import Path
 import re
 import threading
 import time
@@ -24,6 +28,9 @@ from rank_metadata import season_summary
 _ID = re.compile(r"[0-9]{8,24}\Z")
 _NUMBER = r"(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})"
 _SUFFIX = re.compile(rf"(?:第\s*({_NUMBER})|(?<![0-9零〇一二两三四五六七八九十百千])({_NUMBER}))\s*(?:季|部)\Z")
+_RELATED_SEASON_TAG = re.compile(rf"^第\s*({_NUMBER})\s*季$")
+_RELATED_PLAN_PATH = "/reading/bookapi/plan/v1/"
+_EXACT_RELATED_COUNT = re.compile(rf"^(?:共|全|总计)({_NUMBER})季$")
 _BRACKET = re.compile(r"\(([^()]*)\)\Z")
 _DIGIT_SUFFIX = re.compile(r"(?<![0-9])([1-9][0-9]?)\Z")
 _SPECIAL = re.compile(r"番外|合集|合辑|花絮|特辑|特别篇|总集篇|剪辑|精编|重制|新版|翻拍|剧场版|真人版|动漫版|漫剧版|AI版", re.I)
@@ -208,6 +215,34 @@ def _metadata(sid, raw, *, from_batch=False):
             "total_complete": not from_batch or bool(_integer(raw.get("total_episode")))}
 
 
+def _related_metadata(sid, row, number, album):
+    """Project one verified 相关作品 season row into the same metadata shape."""
+    title = str(row.get("title") or row.get("series_title") or "").strip()[:200]
+    if not title:
+        return None
+    cover = str(row.get("cover") or row.get("series_cover") or row.get("horiz_cover") or "")
+    intro = str(row.get("video_desc") or row.get("series_intro") or "")[:2000]
+    episode_count = _integer(row.get("episode_cnt") or row.get("total_episode"))
+    series = {
+        "id": sid, "title": title,
+        "cover": cover if cover.startswith("https://") else "",
+        "intro": intro, "totalEpisodes": episode_count,
+        "tags": [], "actors": [], "score": str(row.get("score") or "")[:20],
+    }
+    return {
+        "id": sid, "title": title,
+        "content_type": row.get("content_type"), "genre": row.get("genre"),
+        "ai_usage_type": row.get("ai_usage_type"),
+        "is_multi_season": True,
+        "related_album_id": album,
+        "season_index": number,
+        "season_summary": {"multiSeason": True, "seasonIndex": number},
+        "celebrities": [], "series": series,
+        "first_episode": 1 if episode_count > 0 else None,
+        "total_complete": True,
+    }
+
+
 class SeasonResolver:
     """Read-only overview and next-season discovery share one candidate snapshot.
 
@@ -216,7 +251,7 @@ class SeasonResolver:
     Refresh callers bypass cached results and join any lookup already in flight.
     """
     def __init__(self, sdk, detail, read, *, capacity=128, ttl=600, empty_ttl=120, clock=time.monotonic,
-                 search_fallback=None):
+                 search_fallback=None, store_path=None, summary_ttl=86400):
         self.sdk, self.detail, self.read = sdk, detail, read
         self.search_fallback = search_fallback
         self.capacity = max(1, min(256, int(capacity)))
@@ -227,17 +262,115 @@ class SeasonResolver:
         self.running = {}
         self._sequence = 0
         self.condition = threading.Condition()
+        self._store_path = Path(store_path) if store_path else None
+        self._summary_ttl = max(60.0, float(summary_ttl))
+        self._summary_store = OrderedDict()
+        self._summary_store_lock = threading.Lock()
+        self._summary_io_lock = threading.Lock()
+        self._summary_meta = OrderedDict()
+        self._summary_meta_ttl = 30.0
+        self._load_summary_store()
+
+    def _load_summary_store(self):
+        if self._store_path is None or not self._store_path.is_file():
+            return
+        try:
+            raw = json.loads(self._store_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("version") != 1:
+                return
+            entries = raw.get("entries")
+            if not isinstance(entries, dict):
+                return
+            now = time.time()
+            for sid, item in entries.items():
+                if not isinstance(sid, str) or not _ID.fullmatch(sid) or not isinstance(item, dict):
+                    continue
+                at = item.get("at")
+                summary = item.get("summary")
+                if (not isinstance(at, (int, float)) or at > now + 300 or now - at > self._summary_ttl
+                        or not isinstance(summary, dict) or not summary):
+                    continue
+                self._summary_store[sid] = (float(at), dict(summary))
+            while len(self._summary_store) > 2048:
+                self._summary_store.popitem(last=False)
+        except Exception:
+            self._summary_store.clear()
+
+    def _persist_summaries(self, updates):
+        if self._store_path is None or not updates:
+            return
+        now = time.time()
+        with self._summary_io_lock:
+            with self._summary_store_lock:
+                for sid, summary in updates.items():
+                    if not isinstance(sid, str) or not _ID.fullmatch(sid) or not isinstance(summary, dict) or not summary:
+                        continue
+                    self._summary_store.pop(sid, None)
+                    self._summary_store[sid] = (now, dict(summary))
+                while len(self._summary_store) > 2048:
+                    self._summary_store.popitem(last=False)
+                snapshot = {sid: {"at": at, "summary": summary}
+                            for sid, (at, summary) in self._summary_store.items()
+                            if now - at <= self._summary_ttl}
+            try:
+                self._store_path.parent.mkdir(parents=True, exist_ok=True)
+                part = self._store_path.with_name(self._store_path.name + ".part")
+                part.write_text(json.dumps({"version": 1, "entries": snapshot}, ensure_ascii=False), encoding="utf-8")
+                part.replace(self._store_path)
+            except Exception:
+                pass
+
+    def _persisted_summary(self, sid):
+        if self._store_path is None:
+            return None
+        with self._summary_store_lock:
+            item = self._summary_store.get(sid)
+            if not item:
+                return None
+            if time.time() - item[0] > self._summary_ttl:
+                self._summary_store.pop(sid, None)
+                return None
+            self._summary_store.move_to_end(sid)
+            return dict(item[1])
+
+    def _remember_summary_meta(self, rows):
+        now = time.monotonic()
+        with self.condition:
+            for sid, meta in rows.items():
+                if not _ID.fullmatch(str(sid or "")) or not isinstance(meta, dict):
+                    continue
+                self._summary_meta.pop(sid, None)
+                self._summary_meta[sid] = (now, deepcopy(meta))
+            while len(self._summary_meta) > 256:
+                self._summary_meta.popitem(last=False)
+
+    def _summary_current(self, sid):
+        with self.condition:
+            item = self._summary_meta.get(sid)
+            if not item:
+                return None
+            at, meta = item
+            if time.monotonic() - at > self._summary_meta_ttl:
+                self._summary_meta.pop(sid, None)
+                return None
+            self._summary_meta.move_to_end(sid)
+            return deepcopy(meta)
 
     def clear(self):
         with self.condition:
             self.values.clear()
+            self._summary_meta.clear()
             for flight in self.running.values():
                 flight["superseded"] = True
 
     def resolve(self, series_id, *, refresh=False):
         return self._lookup(series_id, "resolve", "查找下一季", self._resolve, refresh)
 
-    def overview(self, series_id, refresh=False):
+    def overview(self, series_id, refresh=False, *, summary_only=False):
+        if summary_only:
+            return self._lookup(series_id, "summary_overview", "读取全部季",
+                                lambda sid, bundle: self._overview(sid, bundle, summary_only=True),
+                                refresh, require_episode_totals=False)
         return self._lookup(series_id, "overview", "读取全部季", self._overview, refresh)
 
     def summaries(self, ids):
@@ -266,17 +399,29 @@ class SeasonResolver:
                     result[sid] = {"multiSeason": True, "seasonIndex": max(indexes)}
                 elif bundle["current"]["season_summary"]:
                     result[sid] = dict(bundle["current"]["season_summary"])
+            for sid in ids:
+                if sid in result:
+                    continue
+                persisted = self._persisted_summary(sid)
+                if persisted:
+                    result[sid] = persisted
         missing = [sid for sid in ids if sid not in result]
         if missing:
             # Do not use get_episodes_batch: it can cache the one-episode previews.
             rows = self.read("读取季数", lambda: self._details(missing, errors={}))
+            self._remember_summary_meta(rows)
+            persist_updates = {}
             for sid, meta in rows.items():
                 summary = meta["season_summary"]
                 if summary:
                     result[sid] = summary
+                    if "seasonCount" in summary or "seasonLabel" in summary:
+                        persist_updates[sid] = summary
+            if persist_updates:
+                self._persist_summaries(persist_updates)
         return result
 
-    def _lookup(self, series_id, operation, label, build, refresh):
+    def _lookup(self, series_id, operation, label, build, refresh, *, require_episode_totals=True):
         sid = str(series_id or "")
         if not _ID.fullmatch(sid):
             raise ValueError("剧集标识不正确")
@@ -290,16 +435,21 @@ class SeasonResolver:
                     raise joined["error"]
                 if operation in joined["bundle"]["results"]:
                     return deepcopy(joined["bundle"]["results"][operation])
+                if operation == "summary_overview" and "overview" in joined["bundle"]["results"]:
+                    return deepcopy(joined["bundle"]["results"]["overview"])
             entry = self.values.get(sid)
-            if joined is not None:
+            if joined is not None and (not require_episode_totals or joined["bundle"].get("episode_totals_ready", True)):
                 # Even refresh callers consume the discovery they joined. Its
                 # result survives cache eviction until all waiters have read it.
                 bundle = deepcopy(joined["bundle"])
                 deadline = joined["deadline"]
-            elif not refresh and entry and entry[0] > self.clock():
+            elif not refresh and entry and entry[0] > self.clock() and (
+                    not require_episode_totals or entry[1].get("episode_totals_ready", True)):
                 self.values.move_to_end(sid)
                 if operation in entry[1]["results"]:
                     return deepcopy(entry[1]["results"][operation])
+                if operation == "summary_overview" and "overview" in entry[1]["results"]:
+                    return deepcopy(entry[1]["results"]["overview"])
                 bundle = deepcopy(entry[1])
                 deadline = entry[0]
             else:
@@ -320,7 +470,8 @@ class SeasonResolver:
             def load():
                 nonlocal bundle
                 if bundle is None:
-                    bundle = self._collect(sid, previous=previous, flight=flight)
+                    bundle = self._collect(sid, previous=previous, flight=flight,
+                                           require_episode_totals=require_episode_totals)
                     bundle["_generation"] = generation
                 result = build(sid, bundle)
                 if self._retain_members(bundle, previous):
@@ -372,6 +523,22 @@ class SeasonResolver:
                 while len(self.values) > self.capacity:
                     self.values.popitem(last=False)
                 flight.update(bundle=bundle, deadline=expires)
+                if expires > now and not flight["superseded"] and not bundle["ambiguous"] and bundle["safe"]:
+                    indexes = sorted(number for number, _ in bundle["members"])
+                    persist_summary = None
+                    if (bundle.get("complete", True) and len(indexes) > 1
+                            and indexes == list(range(1, len(indexes) + 1))):
+                        persist_summary = {"seasonCount": len(indexes)}
+                    elif len(indexes) > 1 and max(indexes) <= 999:
+                        persist_summary = {"multiSeason": True, "seasonIndex": max(indexes)}
+                    if persist_summary:
+                        official = _official(bundle["current"])
+                        updates = {sid: persist_summary}
+                        if official:
+                            for _, member in bundle["members"]:
+                                if (_official(member) or (None,))[0] == official[0]:
+                                    updates[member["id"]] = persist_summary
+                        self._persist_summaries(updates)
             return result
         except Exception as error:
             flight["error"] = error
@@ -580,7 +747,10 @@ class SeasonResolver:
                 break
             matched_family = matched_family or family_in_page > 0
             empty_family_pages = 0 if family_in_page else empty_family_pages + 1
-            if not rows or matched_family and empty_family_pages >= 2:
+            if not rows:
+                complete = False
+                break
+            if matched_family and empty_family_pages >= 2:
                 complete = False
                 break
             next_offset = tab.get("next_offset")
@@ -645,14 +815,133 @@ class SeasonResolver:
             bundle["ambiguous"] = len(indexes) != len(set(indexes))
         return retained
 
-    def _collect(self, sid, *, previous=None, flight=None):
-        current = self._details([sid])[sid]
+    def _related_bundle(self, sid, current, official, title, flight, *, require_episode_totals=True):
+        """Resolve a complete official-album family in one 相关作品 request when available."""
+        if not getattr(self.sdk, "SUPPORTS_RELATED_PLAN", False):
+            return None
+        if not title.safe or not 1 <= len(title.base) <= 80:
+            return None
+        current_index = official[1] if official else title.index
+        multi_signal = bool(official) or current.get("is_multi_season") in (True, 1, "1", "true") \
+            or current_index > 1
+        if not multi_signal:
+            return None
+        try:
+            raw = self.sdk.api("GET", _RELATED_PLAN_PATH,
+                               extra_query={"scene": "10", "from": "detail_page_more_related", "book_id": sid},
+                               max_retries=1)
+        except Exception:
+            return None
+        if not isinstance(raw, dict) or raw.get("code") not in (0, None):
+            return None
+        cells = raw.get("data")
+        if not isinstance(cells, list):
+            return None
+        cell = next((item for item in cells if isinstance(item, dict)
+                     and (item.get("show_type") == 547 or item.get("cell_name") == "相关作品")), None)
+        has_more = cell.get("has_more") if cell is not None else None
+        if not (has_more is False or has_more == 0 or has_more == "0"
+                or (isinstance(has_more, str) and has_more.strip().casefold() == "false")):
+            return None
+        rows = cell.get("video_data")
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list) or not rows:
+            return None
+        album = official[0] if official else ""
+        related = {}
+        used_ids = {sid}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            target = str(row.get("series_id") or "")
+            if not _ID.fullmatch(target) or target == sid or target in used_ids:
+                continue
+            row_title = str(row.get("title") or row.get("series_title") or "").strip()
+            parsed_row = parse_season_title(row_title)
+            if not parsed_row.safe:
+                continue
+            same_base = parsed_row.explicit and _base_key(parsed_row.base) == _base_key(title.base)
+            if not official and not same_base:
+                continue
+            if official:
+                row_album = str(row.get("related_album_id") or "")
+                if row_album and row_album != album:
+                    continue
+                if not _kind(row) and not same_base:
+                    continue
+            tag_info = row.get("tag_info") if isinstance(row.get("tag_info"), dict) else {}
+            label = unicodedata.normalize("NFKC", str(tag_info.get("text") or "")).strip()
+            match = _RELATED_SEASON_TAG.fullmatch(label)
+            if not match:
+                continue
+            number = _season_number(match.group(1))
+            if not number or number >= 1000:
+                continue
+            raw_index = _integer(row.get("season_index"))
+            if raw_index != number:
+                continue
+            if not _same_kind(current, row, require_known=False):
+                continue
+            if number == current_index:
+                return None
+            if any(existing[0] == number for existing in related.values()):
+                return None
+            meta = _related_metadata(target, row, number, album)
+            if meta is None:
+                continue
+            related[target] = (number, meta)
+            used_ids.add(target)
+        if not related:
+            return None
+        members = sorted([(current_index, current), *related.values()], key=lambda item: item[0])
+        indexes = [number for number, _ in members]
+        if len(indexes) < 2 or len(set(indexes)) != len(indexes):
+            return None
+        if indexes != list(range(1, len(indexes) + 1)):
+            return None
+        total = len(indexes)
+        hint = current.get("season_summary")
+        hinted_count = hint.get("seasonCount") if isinstance(hint, dict) else None
+        if not isinstance(hinted_count, int) and isinstance(hint, dict):
+            label = unicodedata.normalize("NFKC", str(hint.get("seasonLabel") or ""))
+            match = _EXACT_RELATED_COUNT.fullmatch(re.sub(r"\s+", "", label))
+            if match:
+                hinted_count = _season_number(match.group(1))
+        if isinstance(hinted_count, int) and not isinstance(hinted_count, bool) and hinted_count != total:
+            return None
+        for _, member in members:
+            member["season_summary"] = {"seasonCount": total}
+            if member["series"]["totalEpisodes"] == 0:
+                member["total_complete"] = True
+        bundle = {
+            "current": current, "index": current_index, "safe": True,
+            "source": "official" if official else "title",
+            "members": members, "ambiguous": False, "details": {}, "results": {},
+            "complete": True, "episode_totals_ready": bool(require_episode_totals),
+            "verified_until": {member["id"]: self.clock() + self.ttl for _, member in members},
+        }
+        for _, member in members:
+            if member["series"]["totalEpisodes"] == 0:
+                bundle["details"][member["id"]] = {"series": deepcopy(member["series"]), "indexes": []}
+        self._track_snapshot(flight, bundle)
+        return bundle
+
+    def _collect(self, sid, *, previous=None, flight=None, require_episode_totals=True):
+        current = self._summary_current(sid) if not require_episode_totals else None
+        if current is None:
+            current = self._details([sid])[sid]
         title = parse_season_title(current["title"])
         official = _official(current)
         index = official[1] if official else title.index
+        related = self._related_bundle(sid, current, official, title, flight,
+                                       require_episode_totals=require_episode_totals)
+        if related is not None:
+            return related
         bundle = {"current": current, "index": index, "safe": title.safe,
                   "source": "official" if official else "title", "members": [(index, current)],
                   "ambiguous": False, "details": {}, "results": {}, "complete": True,
+                  "episode_totals_ready": bool(require_episode_totals),
                   "verified_until": {sid: self.clock() + self.ttl}}
         self._track_snapshot(flight, bundle)
         if not title.safe or not 1 <= len(title.base) <= 80:
@@ -677,7 +966,7 @@ class SeasonResolver:
                 link = _official(candidate)
                 if not link or link[0] != official[0]:
                     return None
-                if not candidate["total_complete"] or not candidate["series"]["totalEpisodes"]:
+                if require_episode_totals and (not candidate["total_complete"] or not candidate["series"]["totalEpisodes"]):
                     candidate = self._details([candidate["id"]])[candidate["id"]]
                     link = _official(candidate)
                     if (not link or link[0] != official[0]
@@ -691,7 +980,7 @@ class SeasonResolver:
                 # A separately numbered official first season is a remake, not part two.
                 if candidate["season_index"] and candidate["season_index"] != parsed.index:
                     return None
-                if not candidate["total_complete"]:
+                if require_episode_totals and not candidate["total_complete"]:
                     candidate = self._details([candidate["id"]])[candidate["id"]]
                     parsed = parse_season_title(candidate["title"])
                     if (not parsed.safe or not _same_kind(current, candidate, require_known=True)
@@ -729,7 +1018,8 @@ class SeasonResolver:
 
     def _validated_detail(self, target, bundle):
         if target in bundle["details"]:
-            return bundle["details"][target]
+            detail = bundle["details"][target]
+            return detail if detail.get("indexes") else None
         member = next((meta for _, meta in bundle["members"] if meta["id"] == target), None)
         if member is not None and member["first_episode"] and member["series"]["totalEpisodes"]:
             result = {"series": deepcopy(member["series"]), "indexes": [member["first_episode"]]}
@@ -771,21 +1061,22 @@ class SeasonResolver:
             return self._result(sid, index)
         member = matches[0]
         detail = self._validated_detail(member["id"], bundle)
-        if detail is None:
+        if detail is None or not detail.get("indexes"):
             return self._result(sid, index)
         series = {**member["series"], **detail["series"],
                   "totalEpisodes": member["series"]["totalEpisodes"] or len(set(detail["indexes"]))}
         return self._result(sid, index, "found", next_series=series, next_index=index + 1,
                             source=bundle["source"], first_episode=min(detail["indexes"]))
 
-    def _overview(self, sid, bundle):
+    def _overview(self, sid, bundle, *, summary_only=False):
         members = bundle["members"]
         if bundle["ambiguous"]:
             members = [(bundle["index"], bundle["current"])]
         seasons, unavailable = [], set()
         for number, member in members:
             try:
-                seasons.append({"season": number, "series": self._series(member, bundle, allow_upcoming=True)})
+                series_payload = deepcopy(member["series"]) if summary_only else self._series(member, bundle, allow_upcoming=True)
+                seasons.append({"season": number, "series": series_payload})
             except Exception:
                 if member["id"] == sid:
                     raise

@@ -170,7 +170,9 @@ def create_app(provider, token, media_manager=None, signer_ok=lambda: True, cove
         return provider.next_season(series_id, refresh=refresh)
 
     @app.get("/catalog/series/{series_id}/seasons")
-    def season_overview(series_id: str, refresh: bool = Query(False)):
+    def season_overview(series_id: str, refresh: bool = Query(False), summary: bool = Query(False)):
+        if summary:
+            return provider.season_overview(series_id, refresh=refresh, summary_only=True)
         return provider.season_overview(series_id, refresh=refresh)
 
     @app.get("/catalog/comments")

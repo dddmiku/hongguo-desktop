@@ -59,8 +59,37 @@ class Throttle:
         self.burst = burst
         self.refill = refill_per_sec
         self.token_ts = time.time()
+        self._priority_active = 0
+        self._priority_guard = threading.Lock()
 
-    def wait(self):
+    def wait(self, priority=False):
+        if priority:
+            with self._priority_guard:
+                self._priority_active += 1
+            try:
+                with self.lock:
+                    now = time.time()
+                    self.tokens = min(self.burst, self.tokens + (now - self.token_ts) * self.refill)
+                    self.token_ts = now
+                    gap = now - self.last
+                    need = (self.min_interval * 0.3
+                            + random.uniform(0, self.jitter * 0.3))
+                    sleep = 0.0
+                    if gap < need:
+                        sleep = need - gap
+                    if self.tokens < 1:
+                        sleep = max(sleep, (1 - self.tokens) / self.refill)
+                    if sleep > 0:
+                        time.sleep(sleep)
+                    self.tokens = max(0, self.tokens - 1)
+                    self.last = time.time()
+            finally:
+                with self._priority_guard:
+                    self._priority_active = max(0, self._priority_active - 1)
+            return
+        deadline = time.monotonic() + 1.5
+        while self._priority_active > 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
         with self.lock:
             now = time.time()
             self.tokens = min(self.burst, self.tokens + (now - self.token_ts) * self.refill)

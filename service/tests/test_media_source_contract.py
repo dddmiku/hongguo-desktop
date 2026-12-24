@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -197,6 +198,67 @@ class SourceContractTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"complete-source-contract-fixture")
         self.assertEqual(len(self.downloaded), 1)
 
+    def test_consecutive_empty_mobile_models_use_website_once_and_persist_preference(self):
+        physical = Mock(return_value=OfflineResponse())
+        self.use_real_sdk_control(physical)
+        website = types.SimpleNamespace(
+            playback_tracks=Mock(return_value=[playable_track()]),
+            reset_fallback_state=Mock(),
+        )
+        self.provider.web_search = website
+
+        source = self.provider.source(SERIES, EPISODE)
+
+        self.assertTrue(source.is_file())
+        self.assertEqual(self.sdk.get_video_tracks.call_count, 1)
+        self.assertEqual(physical.call_count, 4)
+        website.playback_tracks.assert_called_once()
+        preference = json.loads((self.data / "playback-preference.json").read_text(encoding="utf-8"))
+        self.assertGreater(preference.get("preferWebsiteUntil", 0), 0)
+        self.assertNotIn("websiteFallbackFirst", preference)
+        website.reset_fallback_state.assert_not_called()
+        self.provider._reset_playback_preferences()
+        website.reset_fallback_state.assert_called_once_with()
+        preference = json.loads((self.data / "playback-preference.json").read_text(encoding="utf-8"))
+        self.assertEqual(preference, {})
+
+    def test_website_preference_does_not_slide_and_mobile_success_clears_it(self):
+        physical = Mock(return_value=OfflineResponse())
+        self.use_real_sdk_control(physical)
+        website = types.SimpleNamespace(
+            playback_tracks=Mock(return_value=[playable_track()]),
+            reset_fallback_state=Mock(),
+        )
+        self.provider.web_search = website
+        first = self.provider.source(SERIES, EPISODE)
+        self.provider.release_source(first)
+        first.unlink()
+        original = self.provider._prefer_website_until
+        self.assertGreater(original, time.time())
+        shortened = original - 600
+        self.provider._prefer_website_until = shortened
+        self.provider._playback_preferences["preferWebsiteUntil"] = shortened
+        self.provider._save_playback_preferences()
+        cooldown = self.provider._mobile_empty_until
+
+        second = self.provider.source(SERIES, EPISODE)
+        self.provider.release_source(second)
+        second.unlink()
+
+        self.assertGreater(website.playback_tracks.call_count, 1)
+        self.assertEqual(self.provider._prefer_website_until, shortened)
+        self.assertEqual(self.provider._mobile_empty_until, cooldown)
+        preference = json.loads((self.data / "playback-preference.json").read_text(encoding="utf-8"))
+        self.assertEqual(preference.get("preferWebsiteUntil"), shortened)
+
+        website.playback_tracks = Mock(side_effect=RuntimeError("controlled website outage"))
+        physical.return_value = self.response_with_track()
+        third = self.provider.source(SERIES, EPISODE)
+        self.provider.release_source(third)
+        self.assertTrue(third.is_file())
+        self.assertEqual(self.provider._prefer_website_until, 0.0)
+        self.assertEqual(json.loads((self.data / "playback-preference.json").read_text(encoding="utf-8")), {})
+
     def test_first_valid_signed_model_stops_before_refresh_or_website_and_cache_is_reused(self):
         physical = Mock(return_value=self.response_with_track())
         _scope, signer = self.use_real_sdk_control(physical)
@@ -335,7 +397,7 @@ class SourceContractTests(unittest.TestCase):
         self.sdk.get_video_tracks.side_effect=tracks
         source=self.provider.source(SERIES,EPISODE)
         self.assertTrue(source.is_file())
-        self.assertEqual(model_hosts,[first]*5+[second])
+        self.assertEqual(model_hosts,[first]*4+[second])
         self.assertLessEqual(len(model_hosts),MAX_SOURCE_MODEL_HTTP)
         self.sdk.playback_host_snapshot.assert_called_once()
         self.assertEqual(self.sdk.get_video_tracks.call_count,2)
@@ -411,6 +473,9 @@ class SdkHostContractTests(unittest.TestCase):
         self.signer.assert_not_called()
 
     def test_five_contracts_remain_and_force_round_uses_bounded_direct_host_sweep(self):
+        # Valid-JSON empty payloads still exercise all five official contracts.
+        # Consecutive HTTP-200 zero-byte responses have a separate contraction test.
+        self.physical.return_value = OfflineResponse({"code": 0, "data": {}})
         for force in (False, True):
             with self.assertRaises(self.scope["UpstreamResponseError"]):
                 self.scope["get_video_tracks"]([VID], force=force)
@@ -429,6 +494,7 @@ class SdkHostContractTests(unittest.TestCase):
 
     def test_single_host_force_refresh_safely_reuses_the_available_host(self):
         self.scope["_api_hosts_ordered"] = lambda: ["https://only-model.example"]
+        self.physical.return_value = OfflineResponse({"code": 0, "data": {}})
         with self.assertRaises(self.scope["UpstreamResponseError"]):
             self.scope["get_video_tracks"]([VID], force=True)
         self.assertEqual(self.physical.call_count, 5)
@@ -442,7 +508,7 @@ class SdkHostContractTests(unittest.TestCase):
             parsed=urlsplit(address)
             if parsed.netloc=="model-3.example" and parsed.path=="/reading/bookapi/video_tab/video_model/v1/":
                 return OfflineResponse({"code":0,"data":entry})
-            return OfflineResponse()
+            return OfflineResponse({"code": 0, "data": {}})
         physical=Mock(side_effect=response)
         scope,signer=offline_sdk(physical)
         result=scope["get_video_tracks"]([VID],force=True,host_snapshot=scope["_API_HOSTS"][:])
@@ -451,6 +517,47 @@ class SdkHostContractTests(unittest.TestCase):
         self.assertEqual(signer.call_count,physical.call_count)
         hosts=[urlsplit(call.args[1]).netloc for call in physical.call_args_list]
         self.assertEqual(hosts,["model-1.example"]*5+["model-2.example","model-3.example"])
+
+    def test_consecutive_zero_byte_http200_responses_contract_routes_and_skip_host_sweep(self):
+        self.physical.return_value = OfflineResponse()
+        observed = 0
+        for force in (False, True):
+            self.physical.reset_mock()
+            self.signer.reset_mock()
+            with self.assertRaises(self.scope["UpstreamResponseError"]) as caught:
+                self.scope["get_video_tracks"]([VID], force=force)
+            self.assertTrue(caught.exception.empty_model)
+            paths = [urlsplit(call.args[1]).path for call in self.physical.call_args_list]
+            self.assertEqual(paths, [
+                "/novel/player/multi_video_model/v1/",
+                "/novel/player/multi_video_model/player/v1",
+                "/novel/player/video_model/v1/",
+                "/reading/bookapi/video_tab/video_model/v1/",
+            ])
+            self.assertEqual(self.signer.call_count, 4)
+            observed += self.physical.call_count
+        self.assertEqual(observed, 8)
+
+    def test_mixed_empty_and_valid_json_responses_do_not_carry_a_nonconsecutive_streak(self):
+        model = {"video_list": [playable_track()]}
+        route4 = OfflineResponse({"code": 0, "data": {"video_model_data": {
+            VID: {"video_model": json.dumps(model)}}}})
+        self.physical.side_effect = [
+            OfflineResponse(),
+            OfflineResponse({"code": 0, "data": {}}),
+            OfflineResponse(),
+            route4,
+        ]
+
+        result = self.scope["get_video_tracks"]([VID])
+
+        self.assertEqual(result[VID][0]["main_url"], "https://cdn.example/source-contract.mp4")
+        self.assertEqual([urlsplit(call.args[1]).path for call in self.physical.call_args_list], [
+            "/novel/player/multi_video_model/v1/",
+            "/novel/player/multi_video_model/player/v1",
+            "/novel/player/video_model/v1/",
+            "/reading/bookapi/video_tab/multi_video_model/v1/",
+        ])
 
     def test_successful_initial_five_video_batch_needs_one_http_and_one_signature(self):
         vids = [str(int(VID) + index) for index in range(5)]

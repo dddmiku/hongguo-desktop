@@ -1,6 +1,7 @@
 /**
  * 红果桌面季数共享：参考 /catalog/series/:id/seasons 和季数摘要 IPC。
- * 可见项合并为每批最多 20 个 ID；仅明确多季但缺数量的项目在停留后串行查概览。
+ * 可见项合并为每批最多 20 个 ID；缺精确总数的多季项（含 seasonIndex 下界）
+ * 在批查空闲后以受限并发补查轻量 summary，避免串行等待。
  * 详情、播放和列表复用同一份按作品 ID 限时保存的结果，换账号时丢弃旧请求。
  * 输入 NativeBridge，依赖浏览器定时器；不保存播放进度、原始响应或搜索记录。
  */
@@ -9,10 +10,11 @@ import { displaySeasonInfo, listedSeasons, overviewSeasons, summarySeasons, vali
 
 type Bridge = Pick<NativeBridge, 'seasonSummaries' | 'request'>;
 type Entry = { info?: SeasonInfo; expires: number; version: number };
-const LIMIT = 20, CAPACITY = 512, BATCH_CONCURRENCY = 2, OVERVIEW_CONCURRENCY = 1, OVERVIEW_DELAY = 600;
+const LIMIT = 20, CAPACITY = 512, BATCH_CONCURRENCY = 2, OVERVIEW_CONCURRENCY = 4, OVERVIEW_DELAY = 300;
 
-export async function requestSeasonOverview(bridge: Pick<NativeBridge, 'request'>, seriesId: string, refresh = false) {
-  const result = await bridge.request<SeasonOverview>('/catalog/series/' + seriesId + '/seasons' + (refresh ? '?refresh=true' : ''), { timeout: 90000 });
+export async function requestSeasonOverview(bridge: Pick<NativeBridge, 'request'>, seriesId: string, refresh = false, summary = false) {
+  const query = refresh ? '?refresh=true' : summary ? '?summary=true' : '';
+  const result = await bridge.request<SeasonOverview>('/catalog/series/' + seriesId + '/seasons' + query, { timeout: 90000 });
   if (!result || result.seriesId !== seriesId || !Array.isArray(result.seasons)) throw new Error('季信息与当前剧集不一致，请重试');
   return result;
 }
@@ -24,6 +26,7 @@ export class SeasonStore {
   private batch = new Set<string>();
   private multi = new Set<string>();
   private reads = new Map<string, Promise<SeasonOverview>>();
+  private summaryReads = new Map<string, Promise<SeasonOverview>>();
   private batchTimer?: ReturnType<typeof setTimeout>;
   private multiTimer?: ReturnType<typeof setTimeout>;
   private activeBatches = 0;
@@ -85,9 +88,8 @@ export class SeasonStore {
             else if (hint?.multiSeason === true) {
               const provisional = summarySeasons(hint);
               if (provisional) this.put(id, displaySeasonInfo(this.get(id), provisional), version, 120000);
-              // Already have an official seasonIndex floor (e.g. 17季+): don't flood upstream search from list scrolling.
-              // Only queue background overview when the item is multi-season with no season number yet.
-              if (this.visible.has(id) && (!provisional || provisional.kind === 'multi')) this.multi.add(id);
+              // Queue lightweight summary overview for multi-season items lacking an exact total (including floor like 2季+).
+              if (this.visible.has(id) && (!provisional || provisional.kind === 'multi' || provisional.kind === 'floor')) this.multi.add(id);
             } else if (!this.get(id)) this.put(id, undefined, version, 60000);
           }
           this.scheduleOverview();
@@ -114,7 +116,7 @@ export class SeasonStore {
         this.multi.delete(id);
         this.activeOverviews++;
         const epoch = this.generation;
-        void this.overview(id)
+        void this.overview(id, false, true)
           .catch(() => { /* The user-initiated overview can retry independently. */ })
           .finally(() => {
             if (epoch === this.generation) { this.activeOverviews--; this.scheduleOverview(); }
@@ -123,13 +125,14 @@ export class SeasonStore {
     }, OVERVIEW_DELAY);
   }
 
-  overview(id: string, refresh = false) {
+  overview(id: string, refresh = false, summary = false) {
     this.batch.delete(id); this.multi.delete(id);
-    const pending = this.reads.get(id);
+    const bucket = summary ? this.summaryReads : this.reads;
+    const pending = summary ? (this.reads.get(id) ?? this.summaryReads.get(id)) : this.reads.get(id);
     if (pending && !refresh) return pending;
     const epoch = this.generation, version = ++this.sequence;
-    const read = requestSeasonOverview(this.bridge(), id, refresh).then(result => {
-      if (epoch !== this.generation || this.reads.get(id) !== read) return result;
+    const read = requestSeasonOverview(this.bridge(), id, refresh, summary).then(result => {
+      if (epoch !== this.generation || bucket.get(id) !== read) return result;
       const info = overviewSeasons(result);
       if (info) {
         const merged = displaySeasonInfo(this.get(id), info) ?? info;
@@ -141,8 +144,8 @@ export class SeasonStore {
       } else if (result.status === 'ambiguous') this.put(id, undefined, version, 120000);
       else if (!this.get(id)) this.put(id, undefined, version, 120000);
       return result;
-    }).finally(() => { if (this.reads.get(id) === read) this.reads.delete(id); });
-    this.reads.set(id, read);
+    }).finally(() => { if (bucket.get(id) === read) bucket.delete(id); });
+    bucket.set(id, read);
     return read;
   }
 
@@ -151,7 +154,7 @@ export class SeasonStore {
     clearTimeout(this.multiTimer); clearTimeout(this.batchTimer);
     this.multiTimer = this.batchTimer = undefined;
     this.activeBatches = 0; this.activeOverviews = 0;
-    this.cache.clear(); this.reads.clear(); this.multi.clear(); this.batch.clear();
+    this.cache.clear(); this.reads.clear(); this.summaryReads.clear(); this.multi.clear(); this.batch.clear();
     this.listeners.forEach(rows => rows.forEach(notify => notify()));
     this.visible.forEach((_, id) => this.batch.add(id)); this.scheduleBatch();
   }

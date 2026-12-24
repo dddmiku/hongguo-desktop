@@ -526,7 +526,12 @@ def _api_once(method, path, body, extra_query, signed=True, host=None):
         headers.update(proof['headers'])
     elif signed:
         headers.update(sign(url, headers, data))
-    SG.throttle.wait()
+    try:
+        priority = (use_v5 or path == '/novel/player/multi_video_detail/v1/'
+                    or path == '/reading/bookapi/plan/v1/')
+        SG.throttle.wait(priority=priority)
+    except TypeError:
+        SG.throttle.wait()
     r = http_request(method, url, data=data, headers=headers, timeout=30)
     try:
         j = r.json()
@@ -547,6 +552,7 @@ def _api_once(method, path, body, extra_query, signed=True, host=None):
     return j
 
 class UpstreamResponseError(RuntimeError):
+    empty_model = False
 
     def __init__(self, response):
         self.diagnostic = {'http_status': int(response.status_code), 'body_bytes': len(response.content)}
@@ -1124,7 +1130,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
     按 vid 缓存 5h(main_url url_expire 约6h); force=True 跳过缓存(URL过期续传用)。
     返回 {vid(str): [track,...]}; 未返回的 vid 不在结果里(调用方自行回退)。"""
     out, todo, seen = ({}, [], set())
-    # Four official contracts are retained. A source round tries one host per
+    # Five official contracts are retained. A source round tries one host per
     # contract; a force refresh moves to the next host instead of rescanning all
     # mirrors. If those contracts return no model, bounded direct-model probes
     # on later mirrors recover host-specific route availability.
@@ -1160,9 +1166,17 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                     _hq_got[str(key)] = entry
                 else:
                     collect(entry)
+        def _is_empty_ok(error):
+            diag = getattr(error, 'diagnostic', None)
+            return isinstance(diag, dict) and diag.get('http_status') == 200 and diag.get('body_bytes') == 0
+        _hq_empty_streak = 0
+        def _failure_streak(error):
+            return _hq_empty_streak + 1 if _is_empty_ok(error) else 0
+
         try:
             response = api('POST', '/novel/player/multi_video_model/v1/', body=body,
                 max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+            _hq_empty_streak = 0
             collect(response.get('data') or {})
             for _hq_v in batch:
                 if str(_hq_v) in _hq_got:
@@ -1174,6 +1188,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
             raise
         except Exception as error:
             _raise_if_identity_error(error)
+            _hq_empty_streak = _failure_streak(error)
             _hq_got = {}
         if len(_hq_got) < len(batch):
             modern = {**body, 'dr_scene': 'player',
@@ -1181,11 +1196,13 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
             try:
                 response = api('POST', '/novel/player/multi_video_model/player/v1', body=modern,
                     max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                _hq_empty_streak = 0
                 collect(response.get('data') or {})
             except (RiskControlError, AuthExpiredError, V5SigningError):
                 raise
             except Exception as error:
                 _raise_if_identity_error(error)
+                _hq_empty_streak = _failure_streak(error)
                 pass
         for _hq_v in batch:
             if str(_hq_v) in _hq_got:
@@ -1197,6 +1214,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 response = api('POST', '/novel/player/video_model/v1/',
                     body=_playback_single_body(str(_hq_v), _content_type_for(content_type, str(_hq_v))),
                     max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                _hq_empty_streak = 0
                 model = _single_video_model(response, str(_hq_v))
                 if isinstance(model, dict) and video_model_tracks(model):
                     _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
@@ -1204,45 +1222,49 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 raise
             except Exception as error:
                 _raise_if_identity_error(error)
+                _hq_empty_streak = _failure_streak(error)
                 pass
         for _hq_v in batch:
             if str(_hq_v) in _hq_got:
                 continue
-            # The current player-model route may return HTTP 200 with an empty
-            # body. Try the signed video_tab multi-model route, and only accept
-            # a model keyed by this exact requested vid.
-            try:
-                _hq_j = api('GET', '/reading/bookapi/video_tab/multi_video_model/v1/',
-                    extra_query={'video_id': str(_hq_v), 'video_id_type': '0',
-                        'device_level': '1', 'need_all_video_definition': '1',
-                        'need_mp4_align': '0', 'use_os_player': '0',
-                        'video_platform': '1024', 'source': '0', 'from_video_id': ''},
-                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
-                _hq_data = _hq_j.get('data') if isinstance(_hq_j, dict) else None
-                if isinstance(_hq_data, dict):
-                    _hq_rows = _hq_data.get('video_model_data')
-                    if not isinstance(_hq_rows, dict):
-                        _hq_rows = _hq_data
-                    _hq_entry = _hq_rows.get(str(_hq_v)) if isinstance(_hq_rows, dict) else None
-                    _hq_model = _hq_entry.get('video_model') if isinstance(_hq_entry, dict) else None
-                    if isinstance(_hq_model, str):
-                        try:
-                            _hq_model = json.loads(_hq_model)
-                        except ValueError:
-                            _hq_model = None
-                    if isinstance(_hq_model, dict) and video_model_tracks(_hq_model):
-                        _hq_got[str(_hq_v)] = {'video_model': json.dumps(_hq_model, ensure_ascii=False)}
-            except (RiskControlError, AuthExpiredError, V5SigningError):
-                raise
-            except Exception as error:
-                _raise_if_identity_error(error)
-                pass
+            if _hq_empty_streak < 2:
+                # The current player-model route may return HTTP 200 with an empty
+                # body. Try the signed video_tab multi-model route, and only accept
+                # a model keyed by this exact requested vid.
+                try:
+                    _hq_j = api('GET', '/reading/bookapi/video_tab/multi_video_model/v1/',
+                        extra_query={'video_id': str(_hq_v), 'video_id_type': '0',
+                            'device_level': '1', 'need_all_video_definition': '1',
+                            'need_mp4_align': '0', 'use_os_player': '0',
+                            'video_platform': '1024', 'source': '0', 'from_video_id': ''},
+                        max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                    _hq_empty_streak = 0
+                    _hq_data = _hq_j.get('data') if isinstance(_hq_j, dict) else None
+                    if isinstance(_hq_data, dict):
+                        _hq_rows = _hq_data.get('video_model_data')
+                        if not isinstance(_hq_rows, dict):
+                            _hq_rows = _hq_data
+                        _hq_entry = _hq_rows.get(str(_hq_v)) if isinstance(_hq_rows, dict) else None
+                        _hq_model = _hq_entry.get('video_model') if isinstance(_hq_entry, dict) else None
+                        if isinstance(_hq_model, str):
+                            try:
+                                _hq_model = json.loads(_hq_model)
+                            except ValueError:
+                                _hq_model = None
+                        if isinstance(_hq_model, dict) and video_model_tracks(_hq_model):
+                            _hq_got[str(_hq_v)] = {'video_model': json.dumps(_hq_model, ensure_ascii=False)}
+                except (RiskControlError, AuthExpiredError, V5SigningError):
+                    raise
+                except Exception as error:
+                    _raise_if_identity_error(error)
+                    _hq_empty_streak = _failure_streak(error)
             if str(_hq_v) in _hq_got:
                 continue
             try:
                 _hq_j = api('GET', '/reading/bookapi/video_tab/video_model/v1/',
                     extra_query={'video_id': str(_hq_v), 'need_all_video_definition': '1'},
                     max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                _hq_empty_streak = 0
                 _hq_vm = (_hq_j.get('data') or {}).get('video_model')
                 if _hq_vm:
                     _hq_got[str(_hq_v)] = {'video_model': _hq_vm}
@@ -1250,18 +1272,21 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 raise
             except Exception as error:
                 _raise_if_identity_error(error)
+                _hq_empty_streak = _failure_streak(error)
                 continue
         if not _hq_got and force and host_snapshot:
             # Some active mirrors no longer serve batch player routes while the
             # signed per-video route remains live. Probe at most four later hosts
             # (one request each), accepting only a model for the requested VID.
             _hq_scan_start = host_offset + 1
-            _hq_scan_end = min(len(host_snapshot), _hq_scan_start + 4)
+            _hq_scan_limit = 0 if _hq_empty_streak >= 3 else (2 if _hq_empty_streak >= 2 else 4)
+            _hq_scan_end = min(len(host_snapshot), _hq_scan_start + _hq_scan_limit)
             for _hq_offset in range(_hq_scan_start, _hq_scan_end):
                 try:
                     _hq_j = api('GET', '/reading/bookapi/video_tab/video_model/v1/',
                         extra_query={'video_id': str(batch[0]), 'need_all_video_definition': '1'},
                         max_retries=1, max_hosts=1, host_offset=_hq_offset, host_snapshot=host_snapshot)
+                    _hq_empty_streak = 0
                     _hq_data = _hq_j.get('data') if isinstance(_hq_j, dict) else None
                     _hq_model = _hq_data.get('video_model') if isinstance(_hq_data, dict) else None
                     if isinstance(_hq_model, str):
@@ -1278,7 +1303,9 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                     _raise_if_identity_error(error)
                     continue
         if not _hq_got and batch:
-            raise UpstreamResponseError(_HQEmptyResponse())
+            error = UpstreamResponseError(_HQEmptyResponse())
+            error.empty_model = _hq_empty_streak >= 2
+            raise error
         for vid, v in _hq_got.items():
             vm = v.get('video_model')
             if not vm:

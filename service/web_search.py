@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
+import hashlib
 import re
 import threading
 import time
@@ -37,6 +38,18 @@ class OfficialWebSearch:
         self._snapshots=OrderedDict()
         self._snapshot_sequence=0
         self._snapshot_active={}
+        self._play_info_denied={}
+        self._force_fallback=False
+        self.last_play_info_denied=False
+
+    def set_fallback_first(self, enabled=True):
+        self._force_fallback=bool(enabled)
+
+    def reset_fallback_state(self):
+        with self._snapshot_lock:
+            self._play_info_denied.clear()
+            self._force_fallback=False
+            self.last_play_info_denied=False
 
     def _get(self,path,query):
         query=str(query or '').strip()
@@ -270,9 +283,16 @@ class OfficialWebSearch:
         for item in str(credentials.get('cookie') or '').split(';'):
             name,_,value=item.strip().partition('=')
             if name=='passport_csrf_token':headers['x-tt-passport-csrf-token']=value
+        cred_key=hashlib.sha256(f"{credentials.get('cookie') or ''}\0{credentials.get('token') or ''}".encode('utf-8')).hexdigest()
+        with self._snapshot_lock:
+            prefer_fallback=self._force_fallback or self._play_info_denied.get(cred_key,0.0)>time.monotonic()
+        paths=('/api/video/protected/fallback-play-info','/api/video/protected/play-info') if prefer_fallback else ('/api/video/protected/play-info','/api/video/protected/fallback-play-info')
         tracks=[];seen=set()
-        for path in ('/api/video/protected/play-info','/api/video/protected/fallback-play-info'):
+        play_info_unusable=False
+        for path in paths:
             check()
+            is_play_info=path.endswith('/play-info')
+            tracks_before=len(tracks)
             body={'item_id':str(vid)}
             if path.endswith('/play-info'):body.update(series_id=str(series_id),definition=quality if quality!='auto' else '720p')
             try:
@@ -283,7 +303,8 @@ class OfficialWebSearch:
                 # for web-session, anti-bot or client-policy reasons. A generic
                 # HTTP 401/403 does not establish that this episode is locked
                 # in the user's signed-in mobile app.
-                if response.status_code in (401,403):continue
+                if response.status_code in (401,403):
+                    continue
                 if response.status_code!=200 or len(response.content)>1024*1024:continue
                 value=response.json();check()
                 if not isinstance(value,dict) or value.get('base_resp',{}).get('StatusCode') not in (None,0):continue
@@ -306,6 +327,19 @@ class OfficialWebSearch:
                     tracks.append({'video_meta':{'definition':str(actual)+'p','codec_type':'h264','size':0},
                          'main_url':address,'encrypt_info':{'encrypt':False},'_official_channel':'website'})
             except (requests.RequestException,ValueError,TypeError):continue
+            finally:
+                if is_play_info and len(tracks)==tracks_before:
+                    play_info_unusable=True
+            if tracks and prefer_fallback and path.endswith('/fallback-play-info'):
+                break
         check()
-        if tracks:return tracks
+        if tracks:
+            with self._snapshot_lock:
+                if not prefer_fallback:
+                    if play_info_unusable:
+                        self._play_info_denied[cred_key]=time.monotonic()+180.0
+                    else:
+                        self._play_info_denied.pop(cred_key,None)
+                self.last_play_info_denied=bool(play_info_unusable or prefer_fallback)
+            return tracks
         raise WebPlaybackError('WEB_PLAYBACK_UNAVAILABLE','官网播放线路暂时不可用，请重试当前集')
