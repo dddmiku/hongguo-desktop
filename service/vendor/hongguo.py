@@ -321,6 +321,98 @@ def sign_v5(base_url, headers, body=None):
         raise V5SigningError('Owned V5 signing service returned an invalid response')
     raise V5SigningError('Owned V5 signing service is unavailable')
 
+def _v5_device_validated_response(result, base_url, body):
+    """Validate the device-envelope signer response before any request is sent."""
+    def invalid():
+        raise V5SigningError('Owned V5 signing service returned an invalid response')
+    if not isinstance(result, dict) or set(result) != {'url', 'headers'}:
+        invalid()
+    final_url, signed = result.get('url'), result.get('headers')
+    if not isinstance(final_url, str) or not isinstance(signed, dict):
+        invalid()
+    try:
+        base, final = urlsplit(base_url), urlsplit(final_url)
+        base_port, final_port = base.port, final.port
+    except ValueError:
+        invalid()
+    if (final.scheme != 'https' or final.username is not None or final.password is not None
+            or final.fragment or final.netloc != base.netloc or final.path != base.path
+            or final_port not in (None, 443) or base_port not in (None, 443)):
+        invalid()
+    prefix = base_url + '&_rticket='
+    if not final_url.startswith(prefix):
+        invalid()
+    if re.fullmatch(r'[0-9]{1,16}', final_url[len(prefix):]) is None:
+        invalid()
+    expected = {'x-khronos', 'x-helios', 'x-medusa'}
+    if body is not None:
+        expected.add('x-ss-stub')
+    if set(signed) != expected:
+        invalid()
+    for value in signed.values():
+        if (not isinstance(value, str) or len(value) > 8192
+                or re.search(r'[\x00-\x1f\x7f]', value)):
+            invalid()
+    if re.fullmatch(r'[0-9]{1,12}', signed['x-khronos']) is None:
+        invalid()
+    for name, minimum in (('x-helios', 36), ('x-medusa', 100)):
+        try:
+            raw = base64.b64decode(signed[name], validate=True)
+        except Exception:
+            invalid()
+        if len(raw) < minimum:
+            invalid()
+    if body is not None:
+        if signed['x-ss-stub'] != hashlib.md5(body).hexdigest().upper():
+            invalid()
+    elif 'x-ss-stub' in signed:
+        invalid()
+    return final_url, dict(signed)
+
+def sign_v5_device(base_url, headers, body=None):
+    """Sign one modern playback request with the device-envelope V5 signer."""
+    if not SIGN_SERVERS:
+        raise V5SigningError('Owned V5 signing service is not configured')
+    if not _v5_valid_base_url(base_url):
+        raise V5SigningError('Invalid V5 signing request')
+    request_headers = _v5_request_headers(headers)
+    if request_headers is None or (body is not None and not isinstance(body, (bytes, bytearray))):
+        raise V5SigningError('Invalid V5 signing request')
+    raw_body = None if body is None else bytes(body)
+    if raw_body is None:
+        if request_headers:
+            raise V5SigningError('Invalid V5 signing request')
+    elif request_headers.get('x-ss-stub') != hashlib.md5(raw_body).hexdigest().upper():
+        raise V5SigningError('Invalid V5 signing request')
+    payload = {'url': base_url, 'headers': request_headers}
+    if raw_body is not None:
+        payload['body_base64'] = base64.b64encode(raw_body).decode('ascii')
+    try:
+        auth_headers = _sign_auth_headers()
+    except RuntimeError:
+        raise V5SigningError('Owned V5 signing service is unavailable') from None
+    session = _sign_session()
+    invalid_response = False
+    for _ in range(len(SIGN_SERVERS)):
+        base = _next_sign_server()
+        try:
+            response = session.post(base.rstrip('/') + '/sign-v5-device', json=payload,
+                                    headers=auth_headers, timeout=15)
+            response.raise_for_status()
+            try:
+                final_url, signed = _v5_device_validated_response(response.json(), base_url, raw_body)
+            except V5SigningError:
+                invalid_response = True
+                continue
+            return {'url': final_url, 'headers': signed}
+        except V5SigningError:
+            raise
+        except Exception:
+            continue
+    if invalid_response:
+        raise V5SigningError('Owned V5 signing service returned an invalid response')
+    raise V5SigningError('Owned V5 signing service is unavailable')
+
 _HQ_DEVICE_TYPE = os.environ.get('HG_DEVICE_TYPE') or 'PGT-AN10'
 _HQ_USER_AGENT = os.environ.get('HG_USER_AGENT') or 'com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)'
 try:
@@ -488,8 +580,8 @@ def _apply_playback_request_headers(headers, path, now_ms=None):
     headers['x-tt-dt'] = ''
 
 
-def _api_once(method, path, body, extra_query, signed=True, host=None):
-    snapshot = _request_identity(path)
+def _api_once(method, path, body, extra_query, signed=True, host=None, *, identity=None, v5_device=False):
+    snapshot = identity if identity is not None else _request_identity(path)
     now_ms = int(time.time() * 1000)
     use_v5 = signed and _is_playback_model_path(path)
     url = build_url(path, extra_query, host, identity=snapshot, now_ms=now_ms,
@@ -521,9 +613,16 @@ def _api_once(method, path, body, extra_query, signed=True, host=None):
         headers['x-ss-stub'] = hashlib.md5(data).hexdigest().upper()
     _apply_playback_request_headers(headers, path, now_ms)
     if use_v5:
-        proof = sign_v5(url, headers, data)
+        proof = sign_v5_device(url, headers, data) if v5_device else sign_v5(url, headers, data)
         url = proof['url']
         headers.update(proof['headers'])
+        if v5_device and 'x-ss-req-ticket' not in proof['headers']:
+            # The device signer returns the ticket inside the URL only; keep the
+            # request ticket header (set by _apply_playback_request_headers) in
+            # sync with it, exactly as the legacy V5 signer response did.
+            ticket = re.search(r'[?&]_rticket=([0-9]{1,16})$', url)
+            if ticket:
+                headers['x-ss-req-ticket'] = ticket.group(1)
     elif signed:
         headers.update(sign(url, headers, data))
     try:
@@ -561,7 +660,7 @@ _HQ_TRANSIENT_CODES = {110001, 100001, 100002}
 _HQ_TRANSIENT_TRIES = 2
 
 def api(method, path, body=None, extra_query=None, max_retries=3, signed=True,
-        max_hosts=None, host_offset=0, host_snapshot=None):
+        max_hosts=None, host_offset=0, host_snapshot=None, *, identity=None, v5_device=False):
     """带签名的 API 调用,含重试退避 + 登录态自动刷新 + 多主机故障转移。
     signed=False: 免签(列表/榜单/筛选类接口红果不校验签名, 不占用签名后端)。
 
@@ -586,7 +685,14 @@ def api(method, path, body=None, extra_query=None, max_retries=3, signed=True,
     for host in hosts:
         for attempt in range(max_retries):
             try:
-                j = _api_once(method, path, body, extra_query, signed=signed, host=host)
+                # Only forward the new keywords when used so tests that monkeypatch
+                # sdk._api_once with the legacy signature keep working.
+                once_options = {'signed': signed, 'host': host}
+                if identity is not None:
+                    once_options['identity'] = identity
+                if v5_device:
+                    once_options['v5_device'] = True
+                j = _api_once(method, path, body, extra_query, **once_options)
                 if _api_host_pref != host:
                     _api_host_pref = host
                     pass
@@ -1068,6 +1174,198 @@ def _single_video_model(response, vid):
             return model
     return None
 
+def _modern_playback_plan():
+    """Ordered modern V5 device routes: preload -> video_tab -> currentApp.
+
+    Each route carries only the profile fields that route's current app build
+    sends; build_url merges the committed identity device_id/iid/cdid only.
+    """
+    common = {
+        'aid': '8662', 'app_name': 'novelread', 'version_code': '74732',
+        'version_name': '7.4.7.32', 'update_version_code': '74732',
+        'manifest_version_code': '74732', 'os': 'android', 'ssmix': 'a',
+        'channel': 'update_64', 'device_platform': 'android',
+        'device_type': '25053RT47C', 'device_brand': 'Redmi',
+        'os_version': '16', 'os_api': '36', 'ac': 'wifi', 'language': 'zh',
+        'host_abi': 'arm64-v8a',
+    }
+    preload = {**common, 'version_code': '74532', 'version_name': '7.4.5.32',
+               'update_version_code': '74532', 'manifest_version_code': '74532'}
+    return (
+        {'name': 'preload', 'method': 'POST',
+         'path': '/novel/player/multi_video_model/preload/v1',
+         'hosts': ('reading.snssdk.com', 'api5-normal-sinfonlineb.fqnovel.com'),
+         'profile': preload,
+         'user_agent': 'com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053RT47C; '
+                       'Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 '
+                       'QuicVersion:21ac1950 2025-11-18)'},
+        {'name': 'video_tab', 'method': 'GET',
+         'path': '/reading/bookapi/video_tab/multi_video_model/v1/',
+         'hosts': ('api5-normal-sinfonlineb.fqnovel.com', 'api5-normal-hl.fqnovel.com',
+                   'api5-normal-lf.fqnovel.com'),
+         'profile': common,
+         'user_agent': 'com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; '
+                       'Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 '
+                       'QuicVersion:c67e9834 2025-09-08)'},
+        {'name': 'currentApp', 'method': 'POST',
+         'path': '/novel/player/video_model/v1/',
+         'hosts': ('reading.snssdk.com', 'api5-normal-sinfonlineb.fqnovel.com',
+                   'api5-normal-hl.fqnovel.com', 'api5-normal-lf.fqnovel.com'),
+         'profile': common,
+         'user_agent': 'okhttp/4.12.0'},
+    )
+
+
+def _modern_playback_identity():
+    """Committed identity for modern routes, or None to keep fixtures on the old ladder."""
+    loader = globals().get('committed_identity_loader')
+    if not callable(loader):
+        return None
+    try:
+        snapshot = loader()
+    except Exception as error:
+        _raise_if_identity_error(error)
+        return None
+    if not isinstance(snapshot, dict) or not snapshot.get('device_id'):
+        return None
+    return snapshot
+
+
+def _playback_device_signing():
+    """Whether the owned signer exposes the modern device-envelope V5 endpoint.
+
+    Live probes show the old ladder only works with the device-envelope signer, so
+    every playback route uses it once the signer is configured (SIGN_SERVERS is set
+    by the runtime). Offline fixtures that inject only the legacy signer keep the
+    historical sign_v5 path untouched.
+    """
+    try:
+        signer = sign_v5_device
+    except NameError:
+        signer = None
+    return bool(globals().get('SIGN_SERVERS')) and callable(signer)
+
+
+def _modern_playback_snapshot(identity, route):
+    """Fresh per-route snapshot: route fields + user-agent and device_id/iid/cdid only."""
+    profile = dict(route['profile'])
+    profile['user-agent'] = route['user_agent']
+    snapshot = {'protocol_profile': profile}
+    for field in ('device_id', 'iid', 'cdid'):
+        value = identity.get(field)
+        if value not in (None, ''):
+            snapshot[field] = str(value)
+    return snapshot
+
+
+def _modern_preload_body(vid, content_type):
+    return {
+        'biz_param': {
+            'detail_page_version': 0, 'device_level': 4, 'disable_digg_stat': False,
+            'disable_video_relate_book': False, 'from_video_id': '',
+            'need_all_video_definition': True, 'need_mp4_align': False,
+            'source': 1, 'use_os_player': False, 'use_server_dns': False,
+            'video_platform': 1024,
+        },
+        'dr_scene': 'preload',
+        'mixed_video_id_map': {str(content_type): [str(vid)]},
+    }
+
+
+def _modern_current_app_body(vid):
+    return {
+        'video_id': str(vid), 'video_id_type': 0, 'device_level': 4,
+        'need_all_video_definition': True, 'need_mp4_align': False,
+        'use_os_player': False, 'video_platform': 1024, 'source': 4,
+        'from_video_id': '',
+    }
+
+
+def _modern_video_tab_query(vid):
+    return {
+        'video_id': str(vid), 'video_id_type': '0', 'device_level': '1',
+        'need_all_video_definition': '1', 'need_mp4_align': '0',
+        'use_os_player': '0', 'video_platform': '1024', 'source': '0',
+        'from_video_id': '',
+    }
+
+
+def _modern_route_tracks(response, vid, route):
+    """Extract normalized tracks for the exact requested video from one modern response.
+
+    The inner video_model.video_id is an internal string id (e.g. v02ebeg...), not
+    the numeric episode vid; only the outer map key / wrapper declaration identifies
+    the episode. currentApp has no numeric echo, so its single data.video_model is
+    accepted as-is.
+    """
+    if not isinstance(response, dict):
+        return None
+    data = response.get('data')
+    if not isinstance(data, dict):
+        return None
+    wanted = str(vid)
+    name = route['name']
+    if name == 'preload':
+        node = data.get(wanted)
+    elif name == 'video_tab':
+        rows = data.get('video_model_data')
+        node = rows.get(wanted) if isinstance(rows, dict) else None
+    else:
+        node = data
+    if not isinstance(node, dict):
+        return None
+    declared = node.get('video_id') or node.get('vid')
+    if declared not in (None, '') and str(declared) != wanted:
+        return None
+    model = _video_model_object(node.get('video_model'))
+    if not isinstance(model, dict):
+        return None
+    tracks = video_model_tracks(model)
+    if not tracks:
+        return None
+    fallback = model.get('fallback_api')
+    if fallback:
+        for track in tracks:
+            track['_hq_fallback_api'] = fallback
+    return tracks
+
+
+def _modern_playback_tracks(vid, content_type=1004):
+    """Try modern V5 device routes for one video; return (tracks, host) or (None, None).
+
+    Signing, authentication, risk-control and committed-identity failures propagate.
+    Any other per-route failure moves on to the next host/route so the unchanged old
+    ladder still runs when every modern route is empty or unreachable.
+    """
+    identity = _modern_playback_identity()
+    if identity is None:
+        return None, None
+    wanted = str(vid)
+    for route in _modern_playback_plan():
+        snapshot = _modern_playback_snapshot(identity, route)
+        options = {'max_retries': 1, 'max_hosts': 1, 'identity': snapshot, 'v5_device': True}
+        for host in route['hosts']:
+            options['host_snapshot'] = (host,)
+            try:
+                if route['name'] == 'video_tab':
+                    response = api(route['method'], route['path'], extra_query=_modern_video_tab_query(wanted), **options)
+                elif route['name'] == 'preload':
+                    response = api(route['method'], route['path'], body=_modern_preload_body(wanted, content_type), **options)
+                else:
+                    response = api(route['method'], route['path'], body=_modern_current_app_body(wanted), **options)
+            except (V5SigningError, AuthExpiredError, RiskControlError):
+                raise
+            except Exception as error:
+                _raise_if_identity_error(error)
+                continue
+            try:
+                tracks = _modern_route_tracks(response, wanted, route)
+            except (ValueError, TypeError):
+                tracks = None
+            if tracks:
+                return tracks, host
+    return None, None
+
 
 def get_video_urls(vids, force=False):
     """批量取视频直链。返回 {vid: {"url":, "size":, "definition":}}
@@ -1129,7 +1427,11 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
     一次 5 个 vid(app 真实批量大小)→ 5 集只签 1 次, 大幅降签名/节流/风控压力。
     按 vid 缓存 5h(main_url url_expire 约6h); force=True 跳过缓存(URL过期续传用)。
     返回 {vid(str): [track,...]}; 未返回的 vid 不在结果里(调用方自行回退)。"""
+    global _playback_host_pref
     out, todo, seen = ({}, [], set())
+    # Old contracts also need the modern device-envelope signer (the legacy
+    # PortableV5Signer yields HTTP 200 with zero bytes on every playback route).
+    device_signing = {'v5_device': True} if _playback_device_signing() else {}
     # Five official contracts are retained. A source round tries one host per
     # contract; a force refresh moves to the next host instead of rescanning all
     # mirrors. If those contracts return no model, bounded direct-model probes
@@ -1151,6 +1453,20 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
     bs = max(1, min(int(batch_size or 5), 5))
     for i in range(0, len(todo), bs):
         batch = todo[i:i + bs]
+        # Modern V5 device routes first: preload(74532) -> video_tab(74732) ->
+        # currentApp(74732), one host per try. Only a validated committed
+        # identity enables them; offline/legacy fixtures keep the old ladder.
+        for vid in list(batch):
+            tracks, host = _modern_playback_tracks(vid, _content_type_for(content_type, vid))
+            if not tracks:
+                continue
+            out[vid] = tracks
+            SG.cache_set(SG.cache_key('vmtracks', vid), tracks, ttl=18000)
+            if host:
+                _playback_host_pref = host
+        batch = [v for v in batch if v not in out]
+        if not batch:
+            continue
         batch_types = {_content_type_for(content_type, str(vid)) for vid in batch}
         batch_content_type = next(iter(batch_types)) if len(batch_types) == 1 else 1004
         # Verified working 73932 contract: raw JSON body on multi_video_model/v1.
@@ -1175,7 +1491,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
 
         try:
             response = api('POST', '/novel/player/multi_video_model/v1/', body=body,
-                max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot, **device_signing)
             _hq_empty_streak = 0
             collect(response.get('data') or {})
             for _hq_v in batch:
@@ -1195,7 +1511,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 'biz_param': {**body['biz_param'], 'disable_video_relate_book': False}}
             try:
                 response = api('POST', '/novel/player/multi_video_model/player/v1', body=modern,
-                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot, **device_signing)
                 _hq_empty_streak = 0
                 collect(response.get('data') or {})
             except (RiskControlError, AuthExpiredError, V5SigningError):
@@ -1213,7 +1529,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
             try:
                 response = api('POST', '/novel/player/video_model/v1/',
                     body=_playback_single_body(str(_hq_v), _content_type_for(content_type, str(_hq_v))),
-                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot, **device_signing)
                 _hq_empty_streak = 0
                 model = _single_video_model(response, str(_hq_v))
                 if isinstance(model, dict) and video_model_tracks(model):
@@ -1235,9 +1551,9 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                     _hq_j = api('GET', '/reading/bookapi/video_tab/multi_video_model/v1/',
                         extra_query={'video_id': str(_hq_v), 'video_id_type': '0',
                             'device_level': '1', 'need_all_video_definition': '1',
-                            'need_mp4_align': '0', 'use_os_player': '0',
-                            'video_platform': '1024', 'source': '0', 'from_video_id': ''},
-                        max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                        'need_mp4_align': '0', 'use_os_player': '0',
+                        'video_platform': '1024', 'source': '0', 'from_video_id': ''},
+                        max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot, **device_signing)
                     _hq_empty_streak = 0
                     _hq_data = _hq_j.get('data') if isinstance(_hq_j, dict) else None
                     if isinstance(_hq_data, dict):
@@ -1263,7 +1579,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
             try:
                 _hq_j = api('GET', '/reading/bookapi/video_tab/video_model/v1/',
                     extra_query={'video_id': str(_hq_v), 'need_all_video_definition': '1'},
-                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot, **device_signing)
                 _hq_empty_streak = 0
                 _hq_vm = (_hq_j.get('data') or {}).get('video_model')
                 if _hq_vm:
@@ -1285,7 +1601,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                 try:
                     _hq_j = api('GET', '/reading/bookapi/video_tab/video_model/v1/',
                         extra_query={'video_id': str(batch[0]), 'need_all_video_definition': '1'},
-                        max_retries=1, max_hosts=1, host_offset=_hq_offset, host_snapshot=host_snapshot)
+                        max_retries=1, max_hosts=1, host_offset=_hq_offset, host_snapshot=host_snapshot, **device_signing)
                     _hq_empty_streak = 0
                     _hq_data = _hq_j.get('data') if isinstance(_hq_j, dict) else None
                     _hq_model = _hq_data.get('video_model') if isinstance(_hq_data, dict) else None
@@ -1319,7 +1635,6 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
             if tracks:
                 out[str(vid)] = tracks
                 SG.cache_set(SG.cache_key('vmtracks', str(vid)), tracks, ttl=18000)
-                global _playback_host_pref
                 if _api_host_pref:
                     _playback_host_pref = _api_host_pref
     return out
