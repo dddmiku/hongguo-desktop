@@ -324,11 +324,15 @@ public class DomesticSigner extends AbstractJni implements IOResolver<AndroidFil
         worker.setDaemon(true);worker.start();ready.get(40,java.util.concurrent.TimeUnit.SECONDS);
         com.sun.net.httpserver.HttpServer server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
         V5SigningEndpoint.configure(new PortableV5Backend(),requestGuard);
+        V5DeviceSigningEndpoint.configure(requestGuard);
         final java.util.concurrent.ExecutorService transport=LoopbackHttpSupport.newTransportExecutor();
         final java.util.concurrent.ExecutorService v5Workers=LoopbackHttpSupport.newSigningExecutor("v5");
+        final java.util.concurrent.ExecutorService v5DeviceWorkers=LoopbackHttpSupport.newSigningExecutor("v5-device");
         final java.util.concurrent.ExecutorService legacyWorkers=LoopbackHttpSupport.newSigningExecutor("sign");
-        // Register the longer /sign-v5 context explicitly; HttpServer selects the
-        // longest prefix, and each handler also verifies its exact request path.
+        // Register the longer /sign-v5-device context before /sign-v5; HttpServer
+        // selects the longest prefix, and each handler also verifies its exact
+        // request path. /sign-v5 itself is unchanged.
+        server.createContext("/sign-v5-device",LoopbackHttpSupport.isolate(V5DeviceSigningEndpoint::handle,v5DeviceWorkers));
         server.createContext("/sign-v5",LoopbackHttpSupport.isolate(V5SigningEndpoint::handle,v5Workers));
         server.createContext("/sign",LoopbackHttpSupport.isolate(
                 exchange->handleLegacySign(exchange,requestGuard,queue),legacyWorkers));
