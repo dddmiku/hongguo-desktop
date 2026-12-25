@@ -1,6 +1,6 @@
 # 1.5.49 搜索提速与预约季标签纠偏验收
 
-2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.49`。草稿状态：实现、全量测试、打包与隔离实机检查已完成，尚未提交、未发布。
+2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.49`，构建提交 `f68ea2e7be076df21de171e4020a360bd08c70c2`。
 
 - `npm run verify`：类型检查通过，**62 个测试文件 / 726 项通过**。`python -X utf8 -B tools/run-service-tests.py`：**721 项通过，skipped=7**；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。
 - 搜索建议：新增官方 `search/suggest/v` 快路径，只接受可验证数字作品标识、标题与集数字段；纯联想词跳过，缺失视频字段或结构异常标记部分结果；传输、超时、结构和零有效剧集才回退旧 tab，鉴权/风控/设备身份/取消错误不重复请求。手机建议失败或为空才回退官网。`search_suggestions` 定向与分页/Provider 回归通过。
@@ -8,11 +8,9 @@
 - 预约季与标签：`service/seasons.py` 将非当前 0 集季保留为内部成员但从 `overview.items`、可播总数、`next` 自动切换和展示列表中排除；当前 0 集季保留并显示即将上线。`SeasonCount` 即使列表已有更新/总数文案也进入共享核实；`seasonVerified` 仅对当前进程完整连续快照生效且落盘剥离；`displaySeasonInfo` 用排除预约季后的总数覆盖旧标签，完整单季隐藏徽标。新增单季预约、10→9 季、显式标签覆盖与持久化重验回归通过。
 - 真实榜单与页面：隔离 Electron 打开排行榜，首屏卡片季数与季概览一致；滚动到 `欺诈师：欺神演出` 后由 8 季更正为 `共9季`；`tools/qa-page-layout.mjs` **24 个视图 / 14 项断言全部通过**，overflow=[]、collisions=0、clipped=[]、unexpected=[]，其中季数核实 14 次、批量查询有界去重。
 - 构建与热更新：`npm run package` 成功；`release/hongguo-1.5.49-setup.exe` 为 **268,100,967 字节**，SHA-256 **`086db5939caa591b29b884695a92b75d9e5ae3d809e4e8946c3bec7f5ac62242`**；`release/hongguo-hot-1.5.49.zip` 为 **2,404,536 字节**，SHA-256 **`8b369dc81e4ad002a67a0b3733ed36d702faac8f88c926b1c1c38907e6a9809d`**；`node tools/qa-hot-update.mjs` **5/5 通过**。本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
-
-## 待完成
-
-- 提交并推送源码、运行发布预检、发布 Release、运行 `tools/verify-current-release.py`，并补充发布复验记录。
-- 本轮未强杀或重启正式客户端；1.5.39–1.5.48 用户可在确认后通过热更新升级，1.5.38 及更早版本使用完整安装包。
+- 发布复验：`tools/publish.py check` 通过；`tools/verify-current-release.py` 通过，`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`、`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.49 。
+- 本机正式热更新：未强杀正在运行的正式客户端，原子写入 `%APPDATA%\红果桌面\hot\current.json` 指向 `1.5.49-8b369dc81e4a`；`previous.json` 保留 `1.5.48` 单槽回滚目标，新版本目录 103 个文件通过逐文件摘要校验，下次正常重启生效。
+- 边界：本轮未强杀或重启正式客户端；1.5.39–1.5.48 用户可在确认后通过热更新升级，1.5.38 及更早版本使用完整安装包。
 
 # 1.5.48 在线更新主动广播验收
 
