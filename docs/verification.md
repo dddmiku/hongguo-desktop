@@ -1,3 +1,18 @@
+# 1.5.44 APP 端播放恢复与身份稳定性验收
+
+2026-12-25（Asia/Shanghai），Windows 10 x64，构建提交 `a81e982666b11c4de9b582dca3ed5fd82e2129b5`。
+
+- `npm run verify`：类型检查通过，**60 个测试文件 / 610 项通过**；`python -X utf8 -B tools/run-service-tests.py`：**673 项通过，skipped=7**；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。
+- 播放链路彻底移除网页版通道，只保留 APP 端 `player/v1` + gzip + 原生签名主路径与已签名兼容回退；网页会话和旧线路偏好文件不再读取或改写，退出登录也不删除既有本地文件。
+- 设备身份升级为 revision 3 一次性迁移并保存注册响应下发的 `klink_egdi`；新增身份/迁移夹具覆盖该字段的取值校验、持久化与后续请求注入。
+- 隔离真实账号迁移与取源（`_work/live-migration-e2e.py`）：迁移 **5,969ms** 提交 revision 3，`klinkPresent=true`；搜索返回 9 项并匹配；详情 100 集；目标作品第 4 集源准备成功 **6,986,735 字节 / 6,328ms**，临时凭据副本退出即清理。
+- 打包态真实 UI（`_work/pc-ui-playback-verify/result.json`、`playing.png`）：搜索返回 9 卡并进入详情（100 个选集按钮），真实播放器解码到 **1920×1080**，1.8 秒窗口内 `currentTime` 推进 **2.052s**、未暂停、页面异常 0。该自动化样本点击第 4 集后最终采样到第 5 集，解码阶段用时 **122,086ms**（总流程 137,942ms），可能由历史进度接近集尾自动续集影响；不把该样本写成“秒开”，也不把它替代隔离源准备的 6.3 秒数据。
+- 既有 `tools/qa-first-playback.mjs --packaged` 按完整卡片标题做 exact `hasText` 匹配，本次在标题截断的搜索结果页超时；截图确认搜索已返回 19 个结果，随后使用可访问标题属性的独立隔离脚本完成了上述真实 UI 解码验证。
+- 热更新：`release/hongguo-hot-1.5.44.zip` 为 **2,384,675 字节**，SHA-256 **`f4207fc84416c884654b361a73d0f8cd26ee4f09b9402c99077cadd14df56bec`**；`node tools/qa-hot-update.mjs` 的 base-launch、hot-load、同步加载失败回滚、界面未就绪回滚、第二实例隔离 **5/5 通过**。
+- 最终安装器 `release/hongguo-1.5.44-setup.exe` 为 **268,062,561 字节**，SHA-256 **`6e186c8a32942265f8920c7d719c69649ffc1e7100ab50155bfac4af6d2bd89d`**；`tools/publish.py check` 通过（`verify_installer` 与热包校验）；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 发布复验：`tools/verify-current-release.py` 通过，`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`，`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.44 。
+- 边界：本轮未执行正式用户档案覆盖安装；真实账号与登录态仅在自有隔离副本中验证并在退出后清理；未重新制作运行组件清单。所有 PC 真实请求均未输出或落盘凭据原文。
+
 # 1.5.43 精确总季数与起播提速验收
 
 2026-12-24（Asia/Shanghai），Windows 10 x64。
