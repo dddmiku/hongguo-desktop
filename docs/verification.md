@@ -1,3 +1,21 @@
+# 1.5.46 播放与重启稳定性修复验收
+
+2026-12-25（Asia/Shanghai），Windows 10 x64，构建提交 `2bc61fd07f2d439a1e2a1232a496bf745fe74123`。
+
+- `npm run verify`：类型检查通过，**62 个测试文件 / 722 项通过**（新增与扩展渲染进程恢复、服务生命周期/缓存边界、播放断点/租约/双槽等回归）；`python -X utf8 -B tools/run-service-tests.py`：**698 项通过，skipped=7**；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。
+- 本机服务生命周期：关闭/重启交接、旧维护延迟重命名、缓存目录占用或外部消失、任务完成回调早于会话挂载、取消阻塞与慢 `.part` 清理均有确定性回归；`test_media_lifecycle.py` 25 项连续 5 轮通过，`test_media*.py` 83/83 通过。未实测 POSIX 文件锁分支（本机 Windows）。
+- 播放恢复与长稳压测：
+  - `node tools/qa-playback-channels.mjs`：10/10 通过（含实际 503 自动重连与手动暂停后只重建一次、从暂停点续播、原会话位置恢复）。
+  - `node tools/qa-playback-stall.mjs`：10 项全部通过（真实断点重试、意外暂停恢复、手动暂停保持、隐藏/倍速/缓冲耗尽/解码冻结与并发 fatal）。
+  - `node tools/qa-next-episode-recovery.mjs`：7/7 通过（旧集真实 HLS fatal 不覆盖下一集待播/重试目标）。
+  - `node tools/qa-playback-transitions.mjs`：16 项全部通过（1×/3× 连续切集、临时网络错误、慢线路保留旧画面、控制栏可用）。
+  - `node tools/qa-playback-soak.mjs`：真实本地 HLS 单生命周期 20 次自然切集，21 集全部真实解码、无终止错误/非片尾长暂停/回跳，退出后 lease/decoder/timer/HLS worker 全清零；尾部故障时暖槽提前接管，故意故障的同集重试最终恢复，预取与事务租约峰值有界且稳定态 ≤2。
+- 主界面恢复与诊断：隔离真实 main/preload 强制渲染进程崩溃，首次自动重载并恢复；5 分钟内再次崩溃停止重载，隐藏窗口暂存提示并在重新显示时只提示一次；`retry/recovered/failed/blocked` 生命周期事件增量写入最近/故障诊断槽，无动态异常文本。记录见 `_work/renderer-recovery-qa/result.json`。
+- 热更新：`release/hongguo-hot-1.5.46.zip` 为 **2,397,221 字节**，SHA-256 **`6fac63569b76fe26ebbb378ccc952bc5a4c2a35ceb8d2ae8446474cb03c178d5`**；`node tools/qa-hot-update.mjs` 的 base-launch、hot-load、同步加载失败回滚、界面未就绪回滚、第二实例隔离 **5/5 通过**。
+- 最终安装器 `release/hongguo-1.5.46-setup.exe` 为 **268,091,917 字节**，SHA-256 **`a9b3c0ee7f298f4b892935a21318fca4d0f0c466f49192539222edfccf2ecf16`**；`tools/publish.py check` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 发布复验：`tools/verify-current-release.py` 通过，`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`、`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.46 。
+- 边界：本轮未执行正式用户档案覆盖安装；未访问或改写正式账号/设备身份，所有播放回归使用本地合成片源与隔离配置；未重新制作运行组件清单。渲染进程恢复为本地强制崩溃验证，不代表系统级进程崩溃全场景。
+
 # 1.5.45 低频自动检测更新与限流退避验收
 
 2026-12-25（Asia/Shanghai），Windows 10 x64，构建提交 `21ef12b85bbc6d2eb36b823f935abdce5d617319`。
