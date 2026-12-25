@@ -23,7 +23,7 @@ export interface WatchBadge { watched: boolean; episode: number; totalEpisodes: 
 export interface WatchBadgeQuery { id: string; title: string; totalEpisodes?: number; }
 export type ProxyMode = 'direct' | 'system';
 export type ContentGender = 'all' | 'male' | 'female';
-export interface Settings { theme: 'dark' | 'light' | 'system'; quality: string; rate: number; autoplay: boolean; volume: number; cacheGB: number; closeToTray: boolean; bossKey: string; proxyMode: ProxyMode; contentGender: ContentGender; danmaku?: import('./danmaku-settings').DanmakuPreferences; }
+export interface Settings { theme: 'dark' | 'light' | 'system'; quality: string; rate: number; autoplay: boolean; volume: number; cacheGB: number; closeToTray: boolean; bossKey: string; proxyMode: ProxyMode; contentGender: ContentGender; autoCheckUpdate?: boolean; danmaku?: import('./danmaku-settings').DanmakuPreferences; }
 export interface Library { history: HistoryItem[]; favorites: Series[]; historyTotal?: number; }
 export interface HistoryQuery { search?: string; period?: 'all' | 'today' | 'week' | 'month'; status?: 'all' | 'unfinished' | 'finished'; cursor?: string; limit?: number; }
 export interface HistoryPage { items: HistoryItem[]; total: number; nextCursor: string | null; }
@@ -42,6 +42,13 @@ export interface UpdateInfo {
   available: boolean; version: string; notes: string; url: string; sha256: string;
   size?: number; hot?: UpdateHot; fullRequired?: boolean; fullReason?: string;
 }
+export interface UpdateCheckSnapshot {
+  info: UpdateInfo | null;
+  checkedAt: number;
+  nextCheckAt: number;
+  blockedUntil: number;
+  checking: boolean;
+}
 export interface UpdateTask { phase: string; downloaded: number; total: number; error?: string; hot?: boolean; }
 export interface NativeBridge {
   bootReady?(): void;
@@ -59,7 +66,9 @@ export interface NativeBridge {
   window(action: 'minimize' | 'maximize' | 'close' | 'quit' | 'fullscreen' | 'exitfullscreen' | 'pip' | 'exitpip'): Promise<void | boolean>;
   openExternal(url: string): Promise<void>; exportDiagnostics(): Promise<string>;
   checkUpdate(): Promise<UpdateInfo>; downloadUpdate(info: UpdateInfo): Promise<void>;
+  getUpdateState?(): Promise<UpdateCheckSnapshot>;
   onUpdate(callback: (task: UpdateTask) => void): () => void;
+  onUpdateState?(callback: (state: UpdateCheckSnapshot) => void): () => void;
   onVisibility(callback: (visible: boolean) => void): () => void;
   onShutdown(callback: () => Promise<void>): () => void;
   onLibrary(callback: (library: Library) => void): () => void;

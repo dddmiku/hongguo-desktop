@@ -4,7 +4,7 @@
  * 在 Electron 隔离上下文中加载，依赖 contextBridge / ipcRenderer。
  */
 import { contextBridge, ipcRenderer } from 'electron';
-import type { NativeBridge, UpdateTask } from '../shared/contracts';
+import type { NativeBridge, UpdateCheckSnapshot, UpdateTask } from '../shared/contracts';
 const shutdownCallbacks = new Set<() => Promise<void>>();
 ipcRenderer.on('app:flush', () => {
   void Promise.allSettled(Array.from(shutdownCallbacks, callback => Promise.resolve().then(callback)))
@@ -24,7 +24,9 @@ const bridge:NativeBridge={
   recordPlaybackDiagnostics:snapshot=>ipcRenderer.invoke('playback:diagnostics',snapshot),
   window:action=>ipcRenderer.invoke('window:action',action),openExternal:url=>ipcRenderer.invoke('external:open',url),exportDiagnostics:()=>ipcRenderer.invoke('diagnostics:export'),
   checkUpdate:()=>ipcRenderer.invoke('update:check'),downloadUpdate:info=>ipcRenderer.invoke('update:download',info),
+  getUpdateState:()=>ipcRenderer.invoke('update:state'),
   onUpdate:callback=>{const listener=(_event:Electron.IpcRendererEvent,task:UpdateTask)=>callback(task);ipcRenderer.on('update:progress',listener);return()=>ipcRenderer.removeListener('update:progress',listener);},
+  onUpdateState:callback=>{const listener=(_event:Electron.IpcRendererEvent,state:UpdateCheckSnapshot)=>callback(state);ipcRenderer.on('update:state-changed',listener);return()=>ipcRenderer.removeListener('update:state-changed',listener);},
   onVisibility:callback=>{const listener=(_event:Electron.IpcRendererEvent,visible:boolean)=>callback(visible);ipcRenderer.on('window:visibility',listener);return()=>ipcRenderer.removeListener('window:visibility',listener);},
   onShutdown:callback=>{shutdownCallbacks.add(callback);return()=>{shutdownCallbacks.delete(callback);};},
   onLibrary:callback=>{const listener=(_event:Electron.IpcRendererEvent,library:Parameters<typeof callback>[0])=>callback(library);ipcRenderer.on('library:changed',listener);return()=>ipcRenderer.removeListener('library:changed',listener);},

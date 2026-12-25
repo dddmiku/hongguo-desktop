@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Net } from 'electron';
-import { createUpdateFetch, readUpdateInfo, UpdateInstaller } from './updater';
+import { createUpdateFetch, readUpdateInfo, readUpdateInfoWithFallback, readUpdateInfoWithMeta, UpdateInstaller, UpdateRateLimitedError } from './updater';
 import { REPOSITORY } from '../shared/meta';
 import { HOT_PROTOCOL } from '../shared/hot';
 import { HOT_RUNTIME_KEY } from '../shared/hot-runtime';
@@ -320,6 +320,125 @@ describe('Chromium update network boundary', () => {
     await expect(readUpdateInfo('1.4.8', createUpdateFetch(native.network))).rejects.toThrow('暂时无法读取 GitHub 更新');
     expect(native.requests[1].followed).toBe(0);
     expect(native.requests[1].aborted).toBe(true);
+  });
+
+  it('备用更新线路使用独立 Chromium 会话发送清单请求', async () => {
+    const native = nativeNetwork(request => {
+      finishNative(request, { notes: info.notes, platforms: { 'windows-x86_64': info } });
+    });
+    const fakeSession = { id: 'update-check-system' } as never;
+    expect(await readUpdateInfo('1.4.8', createUpdateFetch(native.network, { session: fakeSession }))).toEqual(info);
+    expect(native.network.request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ session: fakeSession }));
+  });
+});
+
+describe('增量检测与限流退避', () => {
+  function feedResponse(status: number, headers: Record<string, string> = {}, body: unknown = null) {
+    const response = new Response(body === null ? null : JSON.stringify(body), { status, headers });
+    Object.defineProperty(response, 'url', { value: 'https://release-assets.githubusercontent.com/feed' });
+    return response;
+  }
+
+  it('携带 ETag 与 Last-Modified 条件请求，304 时复用缓存且不触发 API 回退', async () => {
+    const request = vi.fn<typeof fetch>();
+    request.mockResolvedValueOnce(feedResponse(200, {
+      etag: '"feed-v1"', 'last-modified': 'Fri, 25 Dec 2026 00:00:00 GMT',
+    }, { notes: info.notes, platforms: { 'windows-x86_64': info } }));
+    const first = await readUpdateInfoWithMeta('1.4.8', request);
+    expect(first).toEqual({
+      info, etag: '"feed-v1"', lastModified: 'Fri, 25 Dec 2026 00:00:00 GMT', notModified: false,
+    });
+    expect(request.mock.calls[0][1]).not.toHaveProperty('headers');
+
+    request.mockResolvedValueOnce(feedResponse(304, { etag: '"feed-v1"' }));
+    const second = await readUpdateInfoWithMeta('1.4.8', request, {
+      allowApiFallback: false, etag: first.etag, lastModified: first.lastModified, cached: first.info,
+    });
+    expect(second).toEqual({
+      info, etag: '"feed-v1"', lastModified: 'Fri, 25 Dec 2026 00:00:00 GMT', notModified: true,
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+    const headers = new Headers(request.mock.calls[1][1]?.headers);
+    expect(headers.get('if-none-match')).toBe('"feed-v1"');
+    expect(headers.get('if-modified-since')).toBe('Fri, 25 Dec 2026 00:00:00 GMT');
+  });
+
+  it('429 与带限流标记的 403 抛出可退避错误，且不访问 API', async () => {
+    const limited = vi.fn<typeof fetch>(async () => feedResponse(429, { 'retry-after': '7200' }, {}));
+    const error = await readUpdateInfoWithMeta('1.4.8', limited).catch(value => value);
+    expect(error).toBeInstanceOf(UpdateRateLimitedError);
+    expect(error.retryAfterMs).toBe(2 * 60 * 60_000);
+    expect(limited).toHaveBeenCalledTimes(1);
+
+    const resetAt = String(Math.floor(Date.now() / 1000) + 30 * 60);
+    const forbidden = vi.fn<typeof fetch>(async () => feedResponse(403, {
+      'x-ratelimit-remaining': '0', 'x-ratelimit-reset': resetAt,
+    }, {}));
+    const resetError = await readUpdateInfoWithMeta('1.4.8', forbidden, { allowApiFallback: false }).catch(value => value);
+    expect(resetError).toBeInstanceOf(UpdateRateLimitedError);
+    expect(resetError.retryAfterMs).toBe(60 * 60_000);
+    expect(forbidden).toHaveBeenCalledTimes(1);
+  });
+
+  it('后台检测关闭 API 回退时静态 feed 不可用只请求一次', async () => {
+    const request = vi.fn<typeof fetch>(async () => feedResponse(503));
+    await expect(readUpdateInfoWithMeta('1.4.8', request, { allowApiFallback: false }))
+      .rejects.toThrow('暂时无法读取 GitHub 更新');
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('Chromium 原生请求透传条件头，304 空响应按缓存成功处理', async () => {
+    const native = nativeNetwork(request => {
+      const response = new NativeResponse(304, { etag: ['"feed-v1"'] });
+      request.emit('response', response);
+      response.emit('end');
+    });
+    const result = await readUpdateInfoWithMeta('1.4.8', createUpdateFetch(native.network), {
+      allowApiFallback: false, etag: '"feed-v1"', lastModified: 'Fri, 25 Dec 2026 00:00:00 GMT', cached: info,
+    });
+    expect(result).toEqual({
+      info, etag: '"feed-v1"', lastModified: 'Fri, 25 Dec 2026 00:00:00 GMT', notModified: true,
+    });
+    const options = native.network.request.mock.calls[0][0] as { headers?: Record<string, string> };
+    expect(options.headers).toMatchObject({
+      'If-None-Match': '"feed-v1"', 'If-Modified-Since': 'Fri, 25 Dec 2026 00:00:00 GMT',
+    });
+    expect(native.network.fetch).not.toHaveBeenCalled();
+  });
+
+  it('主线路失败时改用备用线路，且主线路不会先回退 API', async () => {
+    const primary = vi.fn<typeof fetch>(async () => feedResponse(503));
+    const fallback = vi.fn<typeof fetch>(async () => feedResponse(200, {}, {
+      notes: info.notes, platforms: { 'windows-x86_64': info },
+    }));
+    const result = await readUpdateInfoWithFallback('1.4.8', primary, fallback, { allowApiFallback: true });
+    expect(result.info).toEqual(info);
+    expect(primary).toHaveBeenCalledTimes(1);
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(primary.mock.calls[0][0]).toBe(feedUrl);
+    expect(fallback.mock.calls[0][0]).toBe(feedUrl);
+  });
+
+  it('主线路命中限流时不切换线路；无备用线路时保持原行为', async () => {
+    const limited = vi.fn<typeof fetch>(async () => feedResponse(429, { 'retry-after': '3600' }, {}));
+    const fallback = vi.fn<typeof fetch>(async () => feedResponse(200, {}, {}));
+    await expect(readUpdateInfoWithFallback('1.4.8', limited, fallback)).rejects.toBeInstanceOf(UpdateRateLimitedError);
+    expect(fallback).not.toHaveBeenCalled();
+
+    const failing = vi.fn<typeof fetch>(async () => feedResponse(503));
+    await expect(readUpdateInfoWithFallback('1.4.8', failing, null)).rejects.toThrow('暂时无法读取 GitHub 更新');
+    expect(failing).toHaveBeenCalledTimes(2);
+  });
+
+  it('主线路失败且允许 API 回退时，由备用线路完成 feed 到 API 的回退', async () => {
+    const primary = vi.fn<typeof fetch>(async () => feedResponse(503));
+    const apiResponse = Response.json(apiRelease());
+    Object.defineProperty(apiResponse, 'url', { value: apiUrl });
+    const fallback = vi.fn<typeof fetch>(async input => String(input) === feedUrl ? feedResponse(503) : apiResponse);
+    const result = await readUpdateInfoWithFallback('1.4.8', primary, fallback, { allowApiFallback: true });
+    expect(result.info).toEqual(info);
+    expect(primary).toHaveBeenCalledTimes(1);
+    expect(fallback.mock.calls.map(([url]) => String(url))).toEqual([feedUrl, apiUrl]);
   });
 });
 

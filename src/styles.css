@@ -405,8 +405,9 @@ kbd { font:inherit; }
 .my-library-button { display:flex; align-items:center; justify-content:center; gap:7px; min-height:36px; padding:0 7px; color:var(--muted); background:none; position:relative; font-size:12px; }
 .my-library-button:hover,.my-library-button.active { color:var(--brand); }
 .my-library-button>i { width:4px; height:4px; border-radius:50%; background:var(--brand); position:absolute; left:25px; top:5px; }
-.header-settings { color:var(--muted); background:none; }
+.header-settings { color:var(--muted); background:none; position:relative; }
 .header-settings.active { color:var(--brand); background:rgba(var(--brand-rgb),.08); }
+.header-settings.has-update>i { width:6px; height:6px; border-radius:50%; background:var(--brand); position:absolute; top:6px; right:5px; }
 .app-header .window-buttons { height:38px; padding-left:10px; border-left:1px solid var(--border); }
 .app-header .window-buttons button { width:34px; height:34px; border-radius:5px; }
 .app-topnav .catalog-page,.app-topnav .library-page,.app-topnav .account-page { max-width:1400px; padding:20px 36px 48px; }

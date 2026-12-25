@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { Net } from 'electron';
+import type { Net, Session } from 'electron';
 import type { UpdateHot, UpdateInfo, UpdateTask } from '../shared/contracts';
 import { HOT_MAX_BYTES, HOT_PROTOCOL, HOT_SHA256_PATTERN, HOT_VERSION_PATTERN, newerVersion } from '../shared/hot';
 import { HOT_RUNTIME_KEY } from '../shared/hot-runtime';
@@ -18,7 +18,69 @@ const trustedFeedOrigins = new Set(['https://github.com', 'https://release-asset
 const releaseApiUrl = 'https://api.github.com/repos' + new URL(REPOSITORY).pathname + '/releases/latest';
 const maxFeedBytes = 64 * 1024;
 const maxFeedRedirects = 5;
+const minRateLimitMs = 60 * 60_000;
+const defaultRateLimitMs = 2 * 60 * 60_000;
+const maxRateLimitMs = 24 * 60 * 60_000;
 class UntrustedUpdateFeed extends Error {}
+
+export class UpdateRateLimitedError extends Error {
+  constructor(public readonly retryAfterMs: number) {
+    super('暂时无法读取 GitHub 更新（请求过于频繁，请稍后重试）');
+    this.name = 'UpdateRateLimitedError';
+  }
+}
+
+export interface ReadUpdateOptions {
+  allowApiFallback?: boolean;
+  etag?: string;
+  lastModified?: string;
+  cached?: UpdateInfo | null;
+}
+
+export interface ReadUpdateResult {
+  info: UpdateInfo;
+  etag?: string;
+  lastModified?: string;
+  notModified: boolean;
+}
+
+function safeConditionHeader(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 256 || /[\r\n\0]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function parseRetryAfterMs(headers: Headers, now = Date.now()): number {
+  const retryAfter = headers.get('retry-after')?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        return Math.max(minRateLimitMs, Math.min(maxRateLimitMs, seconds * 1000));
+      }
+    } else {
+      const at = Date.parse(retryAfter);
+      if (Number.isFinite(at) && at > now) {
+        return Math.max(minRateLimitMs, Math.min(maxRateLimitMs, at - now));
+      }
+    }
+  }
+  const reset = headers.get('x-ratelimit-reset')?.trim();
+  if (reset && /^\d+$/.test(reset)) {
+    const at = Number(reset) * 1000;
+    if (Number.isFinite(at) && at > now) {
+      return Math.max(minRateLimitMs, Math.min(maxRateLimitMs, at - now));
+    }
+  }
+  return defaultRateLimitMs;
+}
+
+function isRateLimited(response: Response): boolean {
+  if (response.status === 429) return true;
+  if (response.status !== 403) return false;
+  return response.headers.has('retry-after') || response.headers.get('x-ratelimit-remaining') === '0';
+}
 
 function installerUrl(version: string) {
   return REPOSITORY + '/releases/download/v' + version + '/hongguo-' + version + '-setup.exe';
@@ -45,6 +107,31 @@ function validHotShape(value: unknown): value is UpdateHot {
 
 function validHot(hot: unknown, version: string): hot is UpdateHot {
   return validHotShape(hot) && hot.version === version && hot.protocol === HOT_PROTOCOL;
+}
+
+/** 校验从磁盘恢复的更新缓存，确保 URL、SHA-256 与热更新元数据完整可信。 */
+export function validateCachedUpdateInfo(value: unknown, current: string): UpdateInfo | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Partial<UpdateInfo>;
+  const base: UpdateInfo = {
+    available: false,
+    version: typeof candidate.version === 'string' ? candidate.version : '',
+    notes: typeof candidate.notes === 'string' ? candidate.notes : '',
+    url: typeof candidate.url === 'string' ? candidate.url : '',
+    sha256: typeof candidate.sha256 === 'string' ? candidate.sha256.toLowerCase() : '',
+  };
+  if (!validAsset(base)) return null;
+  if (candidate.size !== undefined) {
+    if (!Number.isSafeInteger(candidate.size) || candidate.size <= 0 || candidate.size > maxInstallerBytes) return null;
+    base.size = candidate.size;
+  }
+  if (candidate.hot !== undefined) {
+    if (!validHot(candidate.hot, base.version)) return null;
+    base.hot = { ...candidate.hot, sha256: candidate.hot.sha256.toLowerCase() };
+  }
+  if (typeof candidate.fullRequired === 'boolean') base.fullRequired = candidate.fullRequired;
+  if (typeof candidate.fullReason === 'string' && candidate.fullReason.length <= 300) base.fullReason = candidate.fullReason;
+  return { ...base, available: newerVersion(base.version, current) };
 }
 
 function parseUpdatePlatform(info: UpdateInfo, platform: Record<string, unknown> | undefined): UpdateInfo {
@@ -96,7 +183,10 @@ function parseUpdatePlatform(info: UpdateInfo, platform: Record<string, unknown>
 
 /** Chromium honors the desktop network configuration. Its fetch URL is not reliable,
  * so small official manifests use observed, synchronously validated redirect hops. */
-export function createUpdateFetch(network: Pick<Net, 'request' | 'fetch'>): typeof fetch {
+export function createUpdateFetch(
+  network: Pick<Net, 'request' | 'fetch'>,
+  options: { session?: Session } = {},
+): typeof fetch {
   return (input, init) => {
     const source = input instanceof Request ? input.url : String(input);
     if (source !== feedUrl && source !== releaseApiUrl) {
@@ -124,9 +214,20 @@ export function createUpdateFetch(network: Pick<Net, 'request' | 'fetch'>): type
       };
       const abort = () => fail(new DOMException('更新请求已取消', 'AbortError'));
       try {
+        const requestHeaders: Record<string, string> = {
+          'User-Agent': 'hongguo-desktop-updater',
+          Accept: 'application/vnd.github+json',
+        };
+        if (init?.headers) {
+          const incoming = new Headers(init.headers);
+          const ifNoneMatch = safeConditionHeader(incoming.get('if-none-match'));
+          const ifModifiedSince = safeConditionHeader(incoming.get('if-modified-since'));
+          if (ifNoneMatch) requestHeaders['If-None-Match'] = ifNoneMatch;
+          if (ifModifiedSince) requestHeaders['If-Modified-Since'] = ifModifiedSince;
+        }
         request = network.request({ url: source, method: 'GET', redirect: 'manual',
           credentials: 'omit', useSessionCookies: false, bypassCustomProtocolHandlers: true,
-          headers: { 'User-Agent': 'hongguo-desktop-updater', Accept: 'application/vnd.github+json' } });
+          headers: requestHeaders, ...(options.session ? { session: options.session } : {}) });
         request.on('error', () => fail());
         // ClientRequest is a writable: GET finish/close may precede the response.
         // Completion belongs to IncomingMessage.end, not request.close.
@@ -178,13 +279,42 @@ export function createUpdateFetch(network: Pick<Net, 'request' | 'fetch'>): type
   };
 }
 
-export async function readUpdateInfo(current: string, request: typeof fetch = fetch): Promise<UpdateInfo> {
+export async function readUpdateInfoWithMeta(
+  current: string,
+  request: typeof fetch = fetch,
+  options: ReadUpdateOptions = {},
+): Promise<ReadUpdateResult> {
+  const allowApiFallback = options.allowApiFallback ?? true;
+  const cached = options.cached ? validateCachedUpdateInfo(options.cached, current) : null;
+  const conditionHeaders: Record<string, string> = {};
+  if (cached) {
+    const etag = safeConditionHeader(options.etag);
+    const lastModified = safeConditionHeader(options.lastModified);
+    if (etag) conditionHeaders['If-None-Match'] = etag;
+    if (lastModified) conditionHeaders['If-Modified-Since'] = lastModified;
+  }
   try {
     // A download mirror must never decide the expected hash of an executable it serves.
-    const response = await request(feedUrl, { signal: AbortSignal.timeout(15000) });
+    const init: RequestInit = Object.keys(conditionHeaders).length
+      ? { signal: AbortSignal.timeout(15000), headers: conditionHeaders }
+      : { signal: AbortSignal.timeout(15000) };
+    const response = await request(feedUrl, init);
     if (!trustedFeedOrigins.has(new URL(response.url).origin)) {
       await response.body?.cancel();
       throw new UntrustedUpdateFeed('Invalid update feed origin');
+    }
+    if (response.status === 304 && cached) {
+      await response.body?.cancel();
+      return {
+        info: cached,
+        etag: safeConditionHeader(response.headers.get('etag')) ?? safeConditionHeader(options.etag),
+        lastModified: safeConditionHeader(response.headers.get('last-modified')) ?? safeConditionHeader(options.lastModified),
+        notModified: true,
+      };
+    }
+    if (isRateLimited(response)) {
+      await response.body?.cancel();
+      throw new UpdateRateLimitedError(parseRetryAfterMs(response.headers));
     }
     if (!response.ok) { await response.body?.cancel(); throw new Error('Official update feed unavailable'); }
     const feed = await response.json();
@@ -198,13 +328,25 @@ export async function readUpdateInfo(current: string, request: typeof fetch = fe
     };
     if (!validAsset(info)) throw new UntrustedUpdateFeed('Invalid update feed');
     const parsed = parseUpdatePlatform(info, platform);
-    return { ...parsed, available: newerVersion(parsed.version, current), sha256: parsed.sha256.toLowerCase() };
+    return {
+      info: { ...parsed, available: newerVersion(parsed.version, current), sha256: parsed.sha256.toLowerCase() },
+      etag: safeConditionHeader(response.headers.get('etag')),
+      lastModified: safeConditionHeader(response.headers.get('last-modified')),
+      notModified: false,
+    };
   } catch (error) {
+    if (error instanceof UpdateRateLimitedError) throw error;
     // Invalid origins/hashes fail closed. Only official availability failures may
     // use GitHub API metadata; a mirror never supplies the executable digest.
-    if (!(error instanceof UntrustedUpdateFeed)) {
+    if (allowApiFallback && !(error instanceof UntrustedUpdateFeed)) {
+      let rateLimited: UpdateRateLimitedError | null = null;
       try {
         const response = await request(releaseApiUrl, { signal: AbortSignal.timeout(10000) });
+        if (new URL(response.url).origin === 'https://api.github.com' && isRateLimited(response)) {
+          await response.body?.cancel();
+          rateLimited = new UpdateRateLimitedError(parseRetryAfterMs(response.headers));
+          throw rateLimited;
+        }
         if (!response.ok || new URL(response.url).origin !== 'https://api.github.com') {
           await response.body?.cancel(); throw new Error('Official release metadata unavailable');
         }
@@ -220,10 +362,38 @@ export async function readUpdateInfo(current: string, request: typeof fetch = fe
         const info: UpdateInfo = { available: false, version, notes: typeof release.body === 'string' ? release.body : '',
           url: asset.browser_download_url, sha256: asset.digest.slice(7).toLowerCase() };
         if (!validAsset(info)) throw new Error('Invalid official asset');
-        return { ...info, available: newerVersion(info.version, current) };
+        return { info: { ...info, available: newerVersion(info.version, current) }, notModified: false };
       } catch {}
+      if (rateLimited) throw rateLimited;
     }
     throw new Error('暂时无法读取 GitHub 更新，请稍后重试');
+  }
+}
+
+export async function readUpdateInfo(
+  current: string,
+  request: typeof fetch = fetch,
+  options: ReadUpdateOptions = {},
+): Promise<UpdateInfo> {
+  return (await readUpdateInfoWithMeta(current, request, options)).info;
+}
+
+/**
+ * 主线路检测失败时改用备用线路再试一次（命中限流时不重试）。
+ * 主线路先只读静态 feed，避免备用线路与主线路重复走 API 回退；API 回退留给最后一次尝试。
+ */
+export async function readUpdateInfoWithFallback(
+  current: string,
+  primary: typeof fetch,
+  fallback: typeof fetch | null,
+  options: ReadUpdateOptions = {},
+): Promise<ReadUpdateResult> {
+  if (!fallback) return readUpdateInfoWithMeta(current, primary, options);
+  try {
+    return await readUpdateInfoWithMeta(current, primary, { ...options, allowApiFallback: false });
+  } catch (error) {
+    if (error instanceof UpdateRateLimitedError) throw error;
+    return readUpdateInfoWithMeta(current, fallback, options);
   }
 }
 
@@ -247,6 +417,10 @@ export class UpdateInstaller {
   ) {
     this.hotRoot = options.hotRoot ?? path.join(path.dirname(directory), 'hot');
     this.confirmRestart = options.confirmRestart ?? (async () => {});
+  }
+
+  isDownloading(): boolean {
+    return this.downloading;
   }
 
   async download(info: UpdateInfo) {

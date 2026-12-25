@@ -1,6 +1,7 @@
 /**
  * 红果桌面 Electron 入口。参考既有 catalog / history IPC。
- * 启动本机服务并注册 IPC；季数仅接收 1–20 个数字 ID，去重后交给公开摘要路由。
+ * 启动本机服务并注册 IPC；季数仅接收 1–20 个数字 ID，去重后交给公开摘要路由；
+ * 由 UpdateCheckScheduler 负责定时节流检测更新并向窗口同步状态。
  * 由 loader 加载，依赖 Electron、Supervisor 和现有应用配置。
  */
 import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, nativeTheme, dialog, screen, net, protocol, session } from 'electron';
@@ -15,7 +16,8 @@ import {PlaybackTrace} from '../src/playback/PlaybackTrace';
 import {sanitizePlaybackTraceSnapshot,type PlaybackTraceSnapshot} from '../shared/playback-diagnostics';
 import {normalizeMediaRequestFailure,type MediaRequestResult} from '../shared/media-request';
 import { readLegacy } from './migration';
-import { createUpdateFetch, readUpdateInfo, UpdateInstaller } from './updater';
+import { createUpdateFetch, readUpdateInfoWithFallback, UpdateInstaller } from './updater';
+import { UpdateCheckScheduler } from './update-scheduler';
 import {PipWindow} from './pip-window';
 import { applyProxyMode } from './proxy';
 import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Session, Settings, WatchBadgeQuery } from '../shared/contracts';
@@ -38,6 +40,7 @@ let librarySync:LibrarySyncController;
 let historySync:HistorySynchronizer;
 let pipWindow:PipWindow;
 let playbackDiagnostics:PlaybackDiagnostics;
+let updateScheduler:UpdateCheckScheduler;
 let settingsSaveQueue:Promise<unknown>=Promise.resolve();
 const bootStartedAtMs=Date.now();let rendererContextGeneration=0;
 const savePlaybackSnapshot=(snapshot:PlaybackTraceSnapshot,observer:'renderer'|'main')=>{
@@ -224,6 +227,7 @@ async function boot(){
         reinitializeAfterRestart();
       }
       if(value.cacheGB!==undefined)await supervisor.request('/media/cache/settings',{method:'POST',body:{cacheGB:settings.cacheGB}}).catch(()=>{});
+      if(value.autoCheckUpdate!==undefined)updateScheduler?.setEnabled(!backgroundQA&&settings.autoCheckUpdate!==false);
       return settings;
     };
     const result=settingsSaveQueue.catch(()=>{}).then(run);
@@ -277,7 +281,7 @@ async function boot(){
     return result;
   });
   handle('library:sync',(options:{background?:boolean}={})=>{if(!options||typeof options!=='object'||options.background!==undefined&&typeof options.background!=='boolean')throw new Error('同步参数不正确');return librarySync.request(!options.background);});
-  handle('library:online',(online:boolean)=>{if(typeof online!=='boolean')throw new Error('网络状态不正确');librarySync.setOnline(online);});
+  handle('library:online',(online:boolean)=>{if(typeof online!=='boolean')throw new Error('网络状态不正确');librarySync.setOnline(online);updateScheduler?.setOnline(online);});
   handle('window:action',(action:string)=>{
     if(action==='minimize')window.minimize();
     else if(action==='maximize')window.isMaximized()?window.unmaximize():window.maximize();
@@ -291,6 +295,13 @@ async function boot(){
   handle('external:open',async(url:string)=>{const u=new URL(url);if(u.protocol!=='https:'||!['github.com','gh-proxy.com'].includes(u.hostname))throw new Error('不支持的链接');await shell.openExternal(url);});
   handle('diagnostics:export',async()=>{const source=await supervisor.diagnostics();const choice=await dialog.showSaveDialog(window,{title:'导出诊断',defaultPath:'红果桌面-诊断.jsonl'});if(choice.canceled||!choice.filePath)return '';const events=[...(await playbackDiagnostics.read()),...(await playbackDiagnostics.readLatestFailure())];await fs.writeFile(choice.filePath,(await fs.readFile(source,'utf8'))+'\n'+events.map(event=>JSON.stringify(event)).join('\n'),'utf8');return choice.filePath;});
   const updateFetch = createUpdateFetch(net);
+  // 更新元数据先走当前网络设置；直连（或代理）不通时只换另一条线路补查一次，避免更新检测长期失效。
+  const updateProxySession = session.fromPartition('update-check-system');
+  await applyProxyMode(updateProxySession, 'system').catch(() => {});
+  const updateProxyFetch = createUpdateFetch(net, { session: updateProxySession });
+  const updateDirectSession = session.fromPartition('update-check-direct');
+  await applyProxyMode(updateDirectSession, 'direct').catch(() => {});
+  const updateDirectFetch = createUpdateFetch(net, { session: updateDirectSession });
   const updater = new UpdateInstaller(path.join(data, 'updates'), APP_VERSION, task => {
     if (!window.isDestroyed()) window.webContents.send('update:progress', task);
   }, async file => {
@@ -314,12 +325,29 @@ async function boot(){
       }
     },
   });
-  handle('update:check', () => readUpdateInfo(APP_VERSION, updateFetch));
+  updateScheduler = new UpdateCheckScheduler({
+    stateFile: path.join(data, 'update-check-state.json'),
+    currentVersion: APP_VERSION,
+    enabled: !backgroundQA && store.settings().autoCheckUpdate !== false,
+    fetcher: (current, readOptions) => readUpdateInfoWithFallback(
+      current,
+      updateFetch,
+      store.settings().proxyMode === 'system' ? updateDirectFetch : updateProxyFetch,
+      readOptions,
+    ),
+    isDownloading: () => updater.isDownloading(),
+    onChange: state => {
+      if (window && !window.isDestroyed()) window.webContents.send('update:state-changed', state);
+    },
+  });
+  handle('update:check', () => updateScheduler.checkManual());
+  handle('update:state', () => updateScheduler.snapshot());
   handle('update:download', info => updater.download(info));
   ipcMain.on('boot:ready', event => {
     if (window && !window.isDestroyed() && event.sender === window.webContents) markHotBootOkFromEnv();
   });
   nativeTheme.themeSource=store.settings().theme;if(!backgroundQA)try{setBossKey(store.settings());}catch{}
+  await updateScheduler.start();
   await window.loadFile(path.join(appRoot,'dist','index.html'));
   void supervisor.start().then(()=>initializeServiceState()).catch(()=>{});
   const timer=setInterval(()=>void pump(),5000);timer.unref();
@@ -329,7 +357,7 @@ function startPrimaryInstance(){
   app.whenReady().then(boot).catch(async(error)=>{if(!startHidden)await dialog.showMessageBox({type:'error',message:'客户端启动失败',detail:String(error.message)});else console.error('客户端启动失败：',String(error.message));app.quit();});
   app.on('before-quit',event=>{if(quitting)return;event.preventDefault();quitting=true;librarySync?.dispose();historySync?.reset();globalShortcut.unregisterAll();
     const flushRenderer=new Promise<void>(resolve=>{if(!window||window.isDestroyed()){resolve();return;}const listener=(e:Electron.IpcMainEvent)=>{if(e.sender===window.webContents){clearTimeout(timer);ipcMain.removeListener('app:flushed',listener);resolve();}};const timer=setTimeout(()=>{ipcMain.removeListener('app:flushed',listener);resolve();},1500);ipcMain.on('app:flushed',listener);window.webContents.send('app:flush');});
-    void flushRenderer.then(()=>store?.flush()).catch(()=>{}).then(()=>supervisor?.stop()).catch(()=>{}).then(()=>playbackDiagnostics?.flush()).catch(()=>{}).then(()=>historyCheckpointWrite).catch(()=>{}).finally(()=>{
+    void flushRenderer.then(()=>updateScheduler?.dispose()).catch(()=>{}).then(()=>store?.flush()).catch(()=>{}).then(()=>supervisor?.stop()).catch(()=>{}).then(()=>playbackDiagnostics?.flush()).catch(()=>{}).then(()=>historyCheckpointWrite).catch(()=>{}).finally(()=>{
       try{store?.close();}finally{app.quit();}
     }).catch(()=>{});
   });

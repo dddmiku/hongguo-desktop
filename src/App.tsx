@@ -7,7 +7,7 @@ import { SeasonCount } from './components/SeasonCount';
 import { seasonStore } from './season-store';
 import { ArrowLeft, ArrowRight, ArrowUp, Bookmark, Check, ChevronRight, Clock3, Compass, Heart, Layers3, LoaderCircle, Maximize2, Minus, Play, RefreshCw, Settings2, ShieldCheck, Sparkles, Trash2, Trophy, UserRound, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { Genre, HistoryItem, Library, Series, SeriesDetail, Session, Settings as Preferences } from '../shared/contracts';
+import type { Genre, HistoryItem, Library, Series, SeriesDetail, Session, Settings as Preferences, UpdateCheckSnapshot } from '../shared/contracts';
 import Catalog from './components/Catalog';
 import type { CatalogPage } from './components/Catalog';
 import Account from './components/Account';
@@ -28,7 +28,7 @@ const loadPlayer=()=>import('./components/Player');
 const Player = lazy(loadPlayer);
 
 type Page = CatalogPage | 'favorites' | 'history' | 'account' | 'settings';
-const defaults: Preferences = { theme: 'dark', quality: 'auto', rate: 1, autoplay: true, volume: .8, cacheGB: 4, closeToTray: true, bossKey: 'Ctrl+Shift+B', proxyMode: 'direct', contentGender: 'all' };
+const defaults: Preferences = { theme: 'dark', quality: 'auto', rate: 1, autoplay: true, volume: .8, cacheGB: 4, closeToTray: true, bossKey: 'Ctrl+Shift+B', proxyMode: 'direct', contentGender: 'all', autoCheckUpdate: true };
 const emptyLibrary: Library = { history: [], favorites: [] };
 const nav = [{ id: 'discover', title: '发现', icon: Compass }, { id: 'recommend', title: '为你推荐', icon: Sparkles }, { id: 'rank', title: '排行榜', icon: Trophy }, { id: 'browse', title: '探索片库', icon: Layers3 }];
 
@@ -37,6 +37,8 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [settings, setSettings] = useState<Preferences>(defaults), [library, setLibrary] = useState<Library>(emptyLibrary);
   const [booting, setBooting] = useState(true), [bootError, setBootError] = useState(''), [syncing, setSyncing] = useState(false), [toast, setToast] = useState('');
+  const [updateState, setUpdateState] = useState<UpdateCheckSnapshot | null>(null);
+  const notifiedUpdateVersion = useRef('');
   const [detail, setDetail] = useState<SeriesDetail | null>(null), [detailId, setDetailId] = useState(''), [detailError, setDetailError] = useState(''), [detailLoading, setDetailLoading] = useState(false), [episodeLimit, setEpisodeLimit] = useState(120);
   const [play, setPlay] = useState<{ key:number;detail: SeriesDetail; episode: number; position?: number } | null>(null), [selectedHistory, setSelectedHistory] = useState<HistoryItem | undefined>();
   const playbackSequence=useRef(0);
@@ -92,6 +94,18 @@ export default function App() {
   }, [applySession]);
   useEffect(()=>window.hongguo?.onLibrary(setLibrary),[]);
   useEffect(()=>window.hongguo?.onSettings(setSettings),[]);
+  useEffect(() => {
+    let active = true;
+    window.hongguo?.getUpdateState?.().then(state => { if (active) setUpdateState(state); }).catch(() => {});
+    const unsubscribe = window.hongguo?.onUpdateState?.(state => { if (active) setUpdateState(state); });
+    return () => { active = false; unsubscribe?.(); };
+  }, []);
+  useEffect(() => {
+    const available = updateState?.info?.available ? updateState.info.version : '';
+    if (!available || available === notifiedUpdateVersion.current) return;
+    notifiedUpdateVersion.current = available;
+    if (page !== 'settings') notify(`发现新版本 ${available}，可前往设置查看更新`);
+  }, [updateState, page, notify]);
   useEffect(() => window.hongguo?.onSession(value => {
     sessionRevision.current++;
     applySession(value);
@@ -249,6 +263,7 @@ export default function App() {
   const currentHistory = detail ? selectedHistory?.series.id===detail.series.id?selectedHistory:library.history.find(item => item.series.id === detail.series.id) : undefined;
   const detailTarget = detail && historyPlaybackTarget(detail.episodes, currentHistory);
   const isFavorite = detail ? library.favorites.some(item => item.id === detail.series.id) : false;
+  const updateAvailable = !!updateState?.info?.available;
   const playerView = play && <div className="playback-page" hidden={!playVisible}><Suspense fallback={<PlaybackPlaceholder series={play.detail.series}/>}><Player key={play.key} detail={play.detail} initialEpisode={play.episode} initialPosition={play.position} isActive={playVisible} settings={settings} accountKey={session?.uid || 'local'} onClose={closePlayer} onSettings={playerSettings} onLibrary={playerLibrary} onSeries={playerSeries} /></Suspense></div>;
   return <div className="app-shell app-topnav">
     <main className="app-main"><header className="app-header">
@@ -256,12 +271,12 @@ export default function App() {
       <nav className="top-nav" aria-label="主导航">{nav.map(item => <button key={item.id} aria-label={item.title} aria-current={page === item.id && !playVisible ? 'page' : undefined} className={page === item.id && !playVisible ? 'active' : ''} onClick={() => go(item.id as Page)}><item.icon size={18} /><span>{item.title}</span></button>)}</nav>
       <div className="header-drag-space" />
       <SearchBox inputRef={search} onSearch={value=>{setQuery(value);go('search');}} onSelect={series=>void openDetail(series)}/>
-      <div className="header-tools"><button className={`header-shortcut icon-button ${page === 'history' && !play ? 'active' : ''}`} title="观看历史" aria-label="观看历史" onClick={() => go('history')}><Clock3 size={19} /></button><button className={`header-shortcut icon-button ${page === 'favorites' && !play ? 'active' : ''}`} title="我的收藏" aria-label="我的收藏" onClick={() => go('favorites')}><Heart size={19} /></button><button className={`my-library-button ${drawer ? 'active' : ''}`} aria-label="我的片库" aria-expanded={drawer} onClick={() => setDrawer(value => !value)}><Bookmark size={19} /><span>我的片库</span>{library.history.length > 0 && <i />}</button><button className={`header-account icon-button ${page === 'account' ? 'active' : ''} ${session?.loggedIn ? 'signed-in' : ''}`} aria-label={session?.loggedIn ? '我的账号' : '登录账号'} title={session?.loggedIn ? `${session.nickname || '已登录'} · 账号与同步` : '登录红果账号'} onClick={() => go('account')}><UserRound size={19} />{session?.loggedIn && <i />}</button><button className={`header-settings icon-button ${page === 'settings' ? 'active' : ''}`} onClick={() => go('settings')} aria-label="设置" title="设置"><Settings2 size={19} /></button></div>
+      <div className="header-tools"><button className={`header-shortcut icon-button ${page === 'history' && !play ? 'active' : ''}`} title="观看历史" aria-label="观看历史" onClick={() => go('history')}><Clock3 size={19} /></button><button className={`header-shortcut icon-button ${page === 'favorites' && !play ? 'active' : ''}`} title="我的收藏" aria-label="我的收藏" onClick={() => go('favorites')}><Heart size={19} /></button><button className={`my-library-button ${drawer ? 'active' : ''}`} aria-label="我的片库" aria-expanded={drawer} onClick={() => setDrawer(value => !value)}><Bookmark size={19} /><span>我的片库</span>{library.history.length > 0 && <i />}</button><button className={`header-account icon-button ${page === 'account' ? 'active' : ''} ${session?.loggedIn ? 'signed-in' : ''}`} aria-label={session?.loggedIn ? '我的账号' : '登录账号'} title={session?.loggedIn ? `${session.nickname || '已登录'} · 账号与同步` : '登录红果账号'} onClick={() => go('account')}><UserRound size={19} />{session?.loggedIn && <i />}</button><button className={`header-settings icon-button ${page === 'settings' ? 'active' : ''} ${updateAvailable ? 'has-update' : ''}`} onClick={() => go('settings')} aria-label="设置" title={updateAvailable ? `设置 · 发现新版本 ${updateState?.info?.version}` : '设置'}><Settings2 size={19} />{updateAvailable && <i />}</button></div>
       <div className="window-buttons"><button aria-label="最小化窗口" onClick={() => void window.hongguo?.window('minimize')}><Minus size={17} /></button><button aria-label="最大化或还原窗口" onClick={() => void window.hongguo?.window('maximize')}><Maximize2 size={14} /></button><button className="window-close" aria-label="关闭窗口" onClick={() => void window.hongguo?.window('close')}><X size={19} /></button></div>
     </header>
       {play && !playVisible && <div className="playback-resume-bar"><button aria-label="返回播放" onClick={returnPlayer}><Play size={16}/><span><strong>返回播放</strong><small>{play.detail.series.title}</small><SeasonCount series={play.detail.series} passive/></span><ArrowRight size={16}/></button><span>播放已暂停 · 进度保留</span><button className="icon-button" aria-label="结束播放" title="结束播放" onClick={closePlayer}><X size={16}/></button></div>}
       {/* Playback hides the current page without discarding its list, cursor or local filters. */}
-      <div className="content-scroll" hidden={playVisible} ref={scroll} onScroll={e => { const top = e.currentTarget.scrollTop; if (!playVisible && !restoringScroll.current) scrollPositions.current.set(contentKey, top); setBackToTop(top > 480); }}>{booting ? <Loading text="正在打开你的片库…" /> : bootError ? <Failure text={bootError} retry={boot} /> : (['discover', 'recommend', 'rank', 'browse', 'search'].includes(page) ? <Catalog page={page as CatalogPage} query={query} genre={genre} contentGender={settings.contentGender || 'all'} onGenre={setGenre} favorites={library.favorites} history={recent} accountKey={session?.uid || 'local'} onReady={catalogReady} onOpen={(series, immediate, progress) => void openDetail(series, immediate, progress)} onFavorite={series => void favorite(series)} onPrefetch={prefetchDetail} paused={!!detailId} watchSignal={playVisible ? '' : watchSignal} onNavigate={catalogNavigate} /> : page === 'account' ? !playVisible && <Account onLibrary={afterLogin} notify={notify} /> : page === 'settings' ? !playVisible && <Settings settings={settings} onChange={saveSettings} notify={notify} /> : page === 'history' ? <History key={session?.uid || 'local'} onOpen={(series, immediate, progress)=>void openDetail(series, immediate, progress)} onRemove={removeHistory} onSync={sync} syncing={syncing} revision={historyRevision} notify={notify}/> : <Favorites key={session?.uid || 'local'} items={library.favorites} syncing={syncing} onSync={sync} watchSignal={playVisible ? '' : watchSignal} onOpen={series=>void openDetail(series)} onFavorite={series=>void favorite(series)} onDiscover={()=>go('discover')}/>)}</div>
+      <div className="content-scroll" hidden={playVisible} ref={scroll} onScroll={e => { const top = e.currentTarget.scrollTop; if (!playVisible && !restoringScroll.current) scrollPositions.current.set(contentKey, top); setBackToTop(top > 480); }}>{booting ? <Loading text="正在打开你的片库…" /> : bootError ? <Failure text={bootError} retry={boot} /> : (['discover', 'recommend', 'rank', 'browse', 'search'].includes(page) ? <Catalog page={page as CatalogPage} query={query} genre={genre} contentGender={settings.contentGender || 'all'} onGenre={setGenre} favorites={library.favorites} history={recent} accountKey={session?.uid || 'local'} onReady={catalogReady} onOpen={(series, immediate, progress) => void openDetail(series, immediate, progress)} onFavorite={series => void favorite(series)} onPrefetch={prefetchDetail} paused={!!detailId} watchSignal={playVisible ? '' : watchSignal} onNavigate={catalogNavigate} /> : page === 'account' ? !playVisible && <Account onLibrary={afterLogin} notify={notify} /> : page === 'settings' ? !playVisible && <Settings settings={settings} onChange={saveSettings} notify={notify} updateState={updateState} /> : page === 'history' ? <History key={session?.uid || 'local'} onOpen={(series, immediate, progress)=>void openDetail(series, immediate, progress)} onRemove={removeHistory} onSync={sync} syncing={syncing} revision={historyRevision} notify={notify}/> : <Favorites key={session?.uid || 'local'} items={library.favorites} syncing={syncing} onSync={sync} watchSignal={playVisible ? '' : watchSignal} onOpen={series=>void openDetail(series)} onFavorite={series=>void favorite(series)} onDiscover={()=>go('discover')}/>)}</div>
       {!booting && !bootError && play && <div key={play.key} className="content-scroll playback-scroll" hidden={!playVisible}>{playerView}</div>}
       <button type="button" className={`back-to-top ${backToTopVisible ? 'visible' : ''}`} aria-label="回到顶部" title="回到顶部" aria-hidden={!backToTopVisible} tabIndex={backToTopVisible ? 0 : -1} onClick={scrollToTop}><ArrowUp size={16} /><span>回到顶部</span></button>
     </main>
