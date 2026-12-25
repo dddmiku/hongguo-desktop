@@ -7,7 +7,7 @@ import { SeasonCount } from './components/SeasonCount';
 import { seasonStore } from './season-store';
 import { ArrowLeft, ArrowRight, ArrowUp, Bookmark, Check, ChevronRight, Clock3, Compass, Heart, Layers3, LoaderCircle, Maximize2, Minus, Play, RefreshCw, Settings2, ShieldCheck, Sparkles, Trash2, Trophy, UserRound, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { Genre, HistoryItem, Library, Series, SeriesDetail, Session, Settings as Preferences, UpdateCheckSnapshot } from '../shared/contracts';
+import type { Genre, HistoryItem, Library, Series, SeriesDetail, Session, Settings as Preferences, UpdateCheckSnapshot, UpdateInfo } from '../shared/contracts';
 import Catalog from './components/Catalog';
 import type { CatalogPage } from './components/Catalog';
 import Account from './components/Account';
@@ -38,11 +38,16 @@ export default function App() {
   const [settings, setSettings] = useState<Preferences>(defaults), [library, setLibrary] = useState<Library>(emptyLibrary);
   const [booting, setBooting] = useState(true), [bootError, setBootError] = useState(''), [syncing, setSyncing] = useState(false), [toast, setToast] = useState('');
   const [updateState, setUpdateState] = useState<UpdateCheckSnapshot | null>(null);
-  const notifiedUpdateVersion = useRef('');
+  const windowVisible = useRef(true);
+  const pageRef = useRef(page);
+  const pendingUpdateAnnouncement = useRef<UpdateInfo | null>(null);
+  pageRef.current = page;
   const [detail, setDetail] = useState<SeriesDetail | null>(null), [detailId, setDetailId] = useState(''), [detailError, setDetailError] = useState(''), [detailLoading, setDetailLoading] = useState(false), [episodeLimit, setEpisodeLimit] = useState(120);
   const [play, setPlay] = useState<{ key:number;detail: SeriesDetail; episode: number; position?: number } | null>(null), [selectedHistory, setSelectedHistory] = useState<HistoryItem | undefined>();
+  const playVisibleRef = useRef(false);
   const playbackSequence=useRef(0);
   const [playVisible, setPlayVisible] = useState(false);
+  playVisibleRef.current = playVisible;
   const [backToTop, setBackToTop] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const lastVisibleLibrary = useRef(library);
@@ -101,11 +106,29 @@ export default function App() {
     return () => { active = false; unsubscribe?.(); };
   }, []);
   useEffect(() => {
-    const available = updateState?.info?.available ? updateState.info.version : '';
-    if (!available || available === notifiedUpdateVersion.current) return;
-    notifiedUpdateVersion.current = available;
-    if (page !== 'settings') notify(`发现新版本 ${available}，可前往设置查看更新`);
-  }, [updateState, page, notify]);
+    const offVisibility = window.hongguo?.onVisibility?.(visible => {
+      windowVisible.current = visible;
+      if (!visible) return;
+      const pending = pendingUpdateAnnouncement.current;
+      pendingUpdateAnnouncement.current = null;
+      if (pending && pageRef.current !== 'settings') notify(`发现新版本 ${pending.version}，可前往设置查看更新`);
+    });
+    const offAnnouncement = window.hongguo?.onUpdateAnnouncement?.(announcement => {
+      if (announcement.native) return;
+      if (!windowVisible.current) {
+        pendingUpdateAnnouncement.current = announcement.info;
+        return;
+      }
+      if (pageRef.current !== 'settings') notify(`发现新版本 ${announcement.info.version}，可前往设置查看更新`);
+    });
+    return () => { offVisibility?.(); offAnnouncement?.(); };
+  }, [notify]);
+  useEffect(() => window.hongguo?.onUpdateOpen?.(() => {
+    if (playVisibleRef.current) return;
+    setDrawer(false);
+    setDetailId('');
+    setPage('settings');
+  }), []);
   useEffect(() => window.hongguo?.onSession(value => {
     sessionRevision.current++;
     applySession(value);

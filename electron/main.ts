@@ -4,7 +4,7 @@
  * 由 UpdateCheckScheduler 负责定时节流检测更新并向窗口同步状态。
  * 由 loader 加载，依赖 Electron、Supervisor 和现有应用配置。
  */
-import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, nativeTheme, dialog, screen, net, protocol, session } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, nativeTheme, dialog, screen, net, protocol, session, Notification } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { Store } from './store';
@@ -20,13 +20,14 @@ import { createUpdateFetch, readUpdateInfoWithFallback, UpdateInstaller } from '
 import { UpdateCheckScheduler } from './update-scheduler';
 import {PipWindow} from './pip-window';
 import { applyProxyMode } from './proxy';
-import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Session, Settings, WatchBadgeQuery } from '../shared/contracts';
+import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Session, Settings, UpdateInfo, WatchBadgeQuery } from '../shared/contracts';
 import { COVER_PROTOCOL, decodeCoverProxyUrl } from '../shared/cover-url';
 import { APP_VERSION } from '../shared/meta';
 import { markHotBootOkFromEnv } from './hot-state';
 import { attachRendererRecovery,type RendererRecoveryEvent } from './renderer-recovery';
 
 app.setName('红果桌面');
+app.setAppUserModelId('dev.dddmiku.hongguo.desktop');
 protocol.registerSchemesAsPrivileged([{
   scheme: COVER_PROTOCOL,
   privileges: { standard: true, secure: true, supportFetchAPI: true },
@@ -340,6 +341,33 @@ async function boot(){
       }
     },
   });
+  let rendererReady = false;
+  let pendingUpdateAnnouncement: { info: UpdateInfo; native: boolean } | null = null;
+  const announceUpdate = (info: UpdateInfo) => {
+    if (backgroundQA || !window || window.isDestroyed()) return;
+    const foreground = window.isVisible() && !window.isMinimized() && window.isFocused();
+    let nativeShown = false;
+    if (!foreground && Notification.isSupported()) {
+      try {
+        const notice = new Notification({
+          title: '红果桌面有新版本',
+          body: `${info.version} 已发布，点击查看更新。`,
+          icon: windowIcon(),
+        });
+        notice.on('click', () => {
+          if (!window || window.isDestroyed()) return;
+          window.show();
+          window.focus();
+          window.webContents.send('update:open-settings');
+        });
+        notice.show();
+        nativeShown = true;
+      } catch {}
+    }
+    const payload = { info, native: nativeShown };
+    if (rendererReady) window.webContents.send('update:announcement', payload);
+    else pendingUpdateAnnouncement = payload;
+  };
   updateScheduler = new UpdateCheckScheduler({
     stateFile: path.join(data, 'update-check-state.json'),
     currentVersion: APP_VERSION,
@@ -354,16 +382,26 @@ async function boot(){
     onChange: state => {
       if (window && !window.isDestroyed()) window.webContents.send('update:state-changed', state);
     },
+    onAnnouncement: announceUpdate,
   });
   handle('update:check', () => updateScheduler.checkManual());
   handle('update:state', () => updateScheduler.snapshot());
   handle('update:download', info => updater.download(info));
   ipcMain.on('boot:ready', event => {
-    if (window && !window.isDestroyed() && event.sender === window.webContents) {markHotBootOkFromEnv();rendererRecovery?.markReady();}
+    if (window && !window.isDestroyed() && event.sender === window.webContents) {
+      markHotBootOkFromEnv();
+      rendererRecovery?.markReady();
+      rendererReady = true;
+      if (pendingUpdateAnnouncement) {
+        const pending = pendingUpdateAnnouncement;
+        pendingUpdateAnnouncement = null;
+        window.webContents.send('update:announcement', pending);
+      }
+    }
   });
   nativeTheme.themeSource=store.settings().theme;if(!backgroundQA)try{setBossKey(store.settings());}catch{}
-  await updateScheduler.start();
   await window.loadFile(path.join(appRoot,'dist','index.html'));
+  await updateScheduler.start();
   void supervisor.start().then(()=>initializeServiceState()).catch(()=>{});
   const timer=setInterval(()=>void pump(),5000);timer.unref();
 }

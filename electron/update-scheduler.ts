@@ -2,11 +2,11 @@
  * 桌面端自动检测与定时更新调度器
  * 参考：electron/updater.ts（1.5.39–1.5.44 更新校验与热更新协议）与 TV 端启动检查节流策略。
  * 流程：
- * 1) 读取并校验本地 update-check-state.json（含 ETag、上次检查时间、下次调度与限流冷却截止时间）；
+ * 1) 读取并校验本地 update-check-state.json（含 ETag、上次检查时间、下次调度、限流冷却与已通知版本）；
  * 2) 启动后延迟 20–60 秒随机抖动，若已到调度点则仅向静态 latest.json 发起带 If-None-Match 的条件检查（不打 api.github.com）；
- * 3) 运行期间按 6 小时周期（发现新版本后放宽至 12 小时）叠加随机抖动定时复查；
+ * 3) 运行期间按 15 分钟周期（发现新版本后放宽至 1 小时）叠加随机抖动定时复查；
  * 4) 收到 429/403 限流按 Retry-After / X-RateLimit-Reset 退避 1–24 小时并落盘；普通网络失败按 15m→6h 指数退避；
- * 5) 单飞合并并发检查，下载期间暂停后台检查，结果实时推送给主窗口，发现新版本仅提示不静默安装。
+ * 5) 单飞合并并发检查，下载期间暂停后台检查；每个新版本仅发出一次持久化通知事件，不静默安装。
  * 参数与依赖：依赖 electron/updater.ts、Node fs/promises；全部时钟与随机源可注入用于离线单元测试。
  */
 import fs from 'node:fs/promises';
@@ -22,9 +22,10 @@ import {
 
 export const DEFAULT_STARTUP_DELAY_MIN_MS = 20_000;
 export const DEFAULT_STARTUP_DELAY_MAX_MS = 60_000;
-export const DEFAULT_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
-export const DEFAULT_AVAILABLE_INTERVAL_MS = 12 * 60 * 60_000;
+export const DEFAULT_CHECK_INTERVAL_MS = 15 * 60_000;
+export const DEFAULT_AVAILABLE_INTERVAL_MS = 60 * 60_000;
 export const DEFAULT_FAILURE_BACKOFF_BASE_MS = 15 * 60_000;
+export const DEFAULT_FAILURE_BACKOFF_MAX_MS = 6 * 60 * 60_000;
 export const DEFAULT_MIN_ATTEMPT_GAP_MS = 60_000;
 export const DEFAULT_MANUAL_COOLDOWN_MS = 15_000;
 export const DEFAULT_ONLINE_DELAY_MIN_MS = 15_000;
@@ -44,6 +45,7 @@ interface PersistedUpdateState {
   etag?: string;
   lastModified?: string;
   cachedInfo?: UpdateInfo | null;
+  announcedVersion?: string;
 }
 
 export type UpdateFetcher = (
@@ -59,6 +61,7 @@ export interface UpdateSchedulerOptions {
   request?: typeof fetch;
   isDownloading?: () => boolean;
   onChange?: (snapshot: UpdateCheckSnapshot) => void;
+  onAnnouncement?: (info: UpdateInfo) => void;
   now?: () => number;
   random?: () => number;
   startupDelayMinMs?: number;
@@ -66,6 +69,7 @@ export interface UpdateSchedulerOptions {
   checkIntervalMs?: number;
   availableIntervalMs?: number;
   failureBackoffBaseMs?: number;
+  failureBackoffMaxMs?: number;
   minAttemptGapMs?: number;
   manualCooldownMs?: number;
   onlineDelayMinMs?: number;
@@ -91,6 +95,7 @@ export class UpdateCheckScheduler {
   private readonly fetcher: UpdateFetcher;
   private readonly isDownloading: () => boolean;
   private readonly onChange?: (snapshot: UpdateCheckSnapshot) => void;
+  private readonly onAnnouncement?: (info: UpdateInfo) => void;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly startupDelayMinMs: number;
@@ -98,6 +103,7 @@ export class UpdateCheckScheduler {
   private readonly checkIntervalMs: number;
   private readonly availableIntervalMs: number;
   private readonly failureBackoffBaseMs: number;
+  private readonly failureBackoffMaxMs: number;
   private readonly minAttemptGapMs: number;
   private readonly manualCooldownMs: number;
   private readonly onlineDelayMinMs: number;
@@ -132,6 +138,7 @@ export class UpdateCheckScheduler {
     this.fetcher = options.fetcher ?? ((current, readOptions) => readUpdateInfoWithMeta(current, request, readOptions));
     this.isDownloading = options.isDownloading ?? (() => false);
     this.onChange = options.onChange;
+    this.onAnnouncement = options.onAnnouncement;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
     this.startupDelayMinMs = options.startupDelayMinMs ?? DEFAULT_STARTUP_DELAY_MIN_MS;
@@ -139,6 +146,7 @@ export class UpdateCheckScheduler {
     this.checkIntervalMs = options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS;
     this.availableIntervalMs = options.availableIntervalMs ?? DEFAULT_AVAILABLE_INTERVAL_MS;
     this.failureBackoffBaseMs = options.failureBackoffBaseMs ?? DEFAULT_FAILURE_BACKOFF_BASE_MS;
+    this.failureBackoffMaxMs = options.failureBackoffMaxMs ?? DEFAULT_FAILURE_BACKOFF_MAX_MS;
     this.minAttemptGapMs = options.minAttemptGapMs ?? DEFAULT_MIN_ATTEMPT_GAP_MS;
     this.manualCooldownMs = options.manualCooldownMs ?? DEFAULT_MANUAL_COOLDOWN_MS;
     this.onlineDelayMinMs = options.onlineDelayMinMs ?? DEFAULT_ONLINE_DELAY_MIN_MS;
@@ -162,6 +170,15 @@ export class UpdateCheckScheduler {
     this.started = true;
     await this.loadState();
     this.emit();
+    if (this.enabled && this.state.cachedInfo?.available
+        && this.state.cachedInfo.version !== this.state.announcedVersion) {
+      const pending = this.claimAnnouncement(this.state.cachedInfo);
+      if (pending) {
+        const persistence = this.persistState();
+        this.emitAnnouncement(pending);
+        await persistence;
+      }
+    }
     if (this.enabled) {
       const startupDelay = this.randomBetween(this.startupDelayMinMs, this.startupDelayMaxMs);
       this.schedule(startupDelay);
@@ -238,9 +255,11 @@ export class UpdateCheckScheduler {
         lastModified: this.state.lastModified,
         cached: this.state.cachedInfo,
       });
-      this.applySuccess(result);
+      const announcement = this.applySuccess(result);
       if (this.enabled && this.online) this.schedule(0);
-      await this.persistState();
+      const persistence = this.persistState();
+      if (announcement) this.emitAnnouncement(announcement);
+      await persistence;
       return structuredClone(result.info);
     } catch (error) {
       if (error instanceof UpdateRateLimitedError) {
@@ -287,7 +306,10 @@ export class UpdateCheckScheduler {
           lastModified: this.state.lastModified,
           cached: this.state.cachedInfo,
         });
-        this.applySuccess(result);
+        const announcement = this.applySuccess(result);
+        void this.persistState();
+        this.emit();
+        if (announcement) this.emitAnnouncement(announcement);
       } catch (error) {
         if (error instanceof UpdateRateLimitedError) {
           this.applyRateLimit(error.retryAfterMs);
@@ -311,7 +333,7 @@ export class UpdateCheckScheduler {
     });
   }
 
-  private applySuccess(result: ReadUpdateResult): void {
+  private applySuccess(result: ReadUpdateResult): UpdateInfo | null {
     const now = this.now();
     this.state.lastCheckedAt = now;
     this.state.consecutiveFailures = 0;
@@ -321,6 +343,21 @@ export class UpdateCheckScheduler {
     this.state.lastModified = result.lastModified;
     const baseInterval = result.info.available ? this.availableIntervalMs : this.checkIntervalMs;
     this.state.nextCheckAt = now + this.jitter(baseInterval);
+    return result.info.available ? this.claimAnnouncement(result.info) : null;
+  }
+
+  private claimAnnouncement(info: UpdateInfo): UpdateInfo | null {
+    if (!this.onAnnouncement || !info.available || info.version === this.state.announcedVersion) return null;
+    this.state.announcedVersion = info.version;
+    return structuredClone(info);
+  }
+
+  private emitAnnouncement(info: UpdateInfo): void {
+    try {
+      this.onAnnouncement?.(info);
+    } catch {
+      // Notification failure must never stop future update scheduling.
+    }
   }
 
   private applyRateLimit(retryAfterMs: number): void {
@@ -335,7 +372,7 @@ export class UpdateCheckScheduler {
     const now = this.now();
     this.state.consecutiveFailures = Math.min(this.state.consecutiveFailures + 1, 20);
     const exp = Math.min(this.state.consecutiveFailures - 1, 5);
-    const baseBackoff = Math.min(this.checkIntervalMs, this.failureBackoffBaseMs * (2 ** exp));
+    const baseBackoff = Math.min(this.failureBackoffMaxMs, this.failureBackoffBaseMs * (2 ** exp));
     this.state.nextCheckAt = now + this.jitter(baseBackoff);
   }
 
@@ -409,6 +446,8 @@ export class UpdateCheckScheduler {
         etag: safeHeader(parsed.etag),
         lastModified: safeHeader(parsed.lastModified),
         cachedInfo: validateCachedUpdateInfo(parsed.cachedInfo, this.currentVersion),
+        announcedVersion: typeof parsed.announcedVersion === 'string'
+          && /^\d+(?:\.\d+){1,3}$/.test(parsed.announcedVersion) ? parsed.announcedVersion : undefined,
       };
     } catch {
       // 状态文件缺失或损坏时回落默认状态，不影响启动。

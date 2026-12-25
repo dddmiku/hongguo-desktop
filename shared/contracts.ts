@@ -42,6 +42,7 @@ export interface UpdateInfo {
   available: boolean; version: string; notes: string; url: string; sha256: string;
   size?: number; hot?: UpdateHot; fullRequired?: boolean; fullReason?: string;
 }
+export interface UpdateAnnouncement { info: UpdateInfo; native: boolean; }
 export interface UpdateCheckSnapshot {
   info: UpdateInfo | null;
   checkedAt: number;
@@ -69,6 +70,8 @@ export interface NativeBridge {
   getUpdateState?(): Promise<UpdateCheckSnapshot>;
   onUpdate(callback: (task: UpdateTask) => void): () => void;
   onUpdateState?(callback: (state: UpdateCheckSnapshot) => void): () => void;
+  onUpdateAnnouncement?(callback: (announcement: UpdateAnnouncement) => void): () => void;
+  onUpdateOpen?(callback: () => void): () => void;
   onVisibility(callback: (visible: boolean) => void): () => void;
   onShutdown(callback: () => Promise<void>): () => void;
   onLibrary(callback: (library: Library) => void): () => void;

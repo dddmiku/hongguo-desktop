@@ -2,9 +2,9 @@
  * 桌面端自动检测与定时更新调度器单元测试
  * 参考：electron/update-scheduler.ts、electron/updater.test.ts。
  * 流程：
- * 1) 使用假时钟、可控随机源与临时目录验证启动延迟、6h/12h 定时周期与重启冷却；
+ * 1) 使用假时钟、可控随机源与临时目录验证启动延迟、15m/1h 定时周期与重启冷却；
  * 2) 验证 429/403 限流硬退避（含重启保持与手动拦截）、普通失败指数退避、离线恢复与下载静默；
- * 3) 验证单飞合并、手动短冷却、开关启停与损坏/未来时间戳防御。
+ * 3) 验证单飞合并、手动短冷却、每版本只通知一次、开关启停与损坏/未来时间戳防御。
  * 参数与依赖：Vitest 假定时器与节点临时目录，零公网访问。
  */
 import fs from 'node:fs/promises';
@@ -56,7 +56,7 @@ afterEach(() => {
 });
 
 describe('UpdateCheckScheduler 自动检测与防拉黑策略', () => {
-  it('启动后延迟首次检查，后台仅查静态 feed（不回退 API），之后每 6 小时定时检测', () => inTempDir(async dir => {
+  it('启动后延迟首次检查，后台仅查静态 feed（不回退 API），之后每 15 分钟定时检测', () => inTempDir(async dir => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-25T00:00:00.000Z'));
     const stateFile = path.join(dir, 'update-check-state.json');
@@ -86,11 +86,11 @@ describe('UpdateCheckScheduler 自动检测与防拉黑策略', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher.mock.calls[0][1]).toMatchObject({ allowApiFallback: false });
 
-    // 5 小时 59 分内不重复发请求
+    // 15 分钟内不重复发请求
     await vi.advanceTimersByTimeAsync(DEFAULT_CHECK_INTERVAL_MS - 1000);
     expect(fetcher).toHaveBeenCalledTimes(1);
 
-    // 满 6 小时自动复查，且携带上次 ETag 与 Last-Modified
+    // 满 15 分钟自动复查，且携带上次 ETag 与 Last-Modified
     await vi.advanceTimersByTimeAsync(1000);
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher.mock.calls[1][1]).toMatchObject({
@@ -103,7 +103,7 @@ describe('UpdateCheckScheduler 自动检测与防拉黑策略', () => {
     await scheduler.dispose();
   }));
 
-  it('发现新版本后推送给界面，并将定时复查间隔放宽到 12 小时', () => inTempDir(async dir => {
+  it('发现新版本后只通知一次，并将定时复查间隔放宽到 1 小时', () => inTempDir(async dir => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-25T00:00:00.000Z'));
     const stateFile = path.join(dir, 'update-check-state.json');
@@ -112,25 +112,120 @@ describe('UpdateCheckScheduler 自动检测与防拉黑策略', () => {
       etag: '"etag-v2"',
       notModified: false,
     }));
+    const announcements: UpdateInfo[] = [];
     const scheduler = new UpdateCheckScheduler({
       stateFile,
       currentVersion: '1.5.44',
       enabled: true,
       fetcher,
       random: () => 0.5,
+      onAnnouncement: info => announcements.push(info),
     });
 
     await scheduler.start();
     await vi.advanceTimersByTimeAsync(40_000);
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(scheduler.snapshot().info).toEqual(nextInfo);
+    expect(announcements).toEqual([nextInfo]);
 
     await vi.advanceTimersByTimeAsync(DEFAULT_CHECK_INTERVAL_MS);
     expect(fetcher).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(DEFAULT_AVAILABLE_INTERVAL_MS - DEFAULT_CHECK_INTERVAL_MS);
     expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(announcements).toEqual([nextInfo]);
     await scheduler.dispose();
+  }));
+
+  it('同一版本跨重启不重复通知，发现更高版本时再次通知', () => inTempDir(async dir => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-25T00:00:00.000Z'));
+    const stateFile = path.join(dir, 'update-check-state.json');
+    const firstAnnouncements: UpdateInfo[] = [];
+    const first = new UpdateCheckScheduler({
+      stateFile,
+      currentVersion: '1.5.44',
+      enabled: true,
+      fetcher: vi.fn<UpdateFetcher>(async () => ({ info: nextInfo, notModified: false })),
+      random: () => 0.5,
+      onAnnouncement: info => firstAnnouncements.push(info),
+    });
+    await first.start();
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(firstAnnouncements.map(info => info.version)).toEqual([nextVersion]);
+    await first.dispose();
+
+    const secondAnnouncements: UpdateInfo[] = [];
+    const second = new UpdateCheckScheduler({
+      stateFile,
+      currentVersion: '1.5.44',
+      enabled: true,
+      fetcher: vi.fn<UpdateFetcher>(async () => ({ info: nextInfo, notModified: false })),
+      random: () => 0.5,
+      onAnnouncement: info => secondAnnouncements.push(info),
+    });
+    await second.start();
+    expect(secondAnnouncements).toEqual([]);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(secondAnnouncements).toEqual([]);
+    await second.dispose();
+
+    const newer: UpdateInfo = { ...nextInfo, version: '2.0.1',
+      url: `${REPOSITORY}/releases/download/v2.0.1/hongguo-2.0.1-setup.exe` };
+    const thirdAnnouncements: UpdateInfo[] = [];
+    const third = new UpdateCheckScheduler({
+      stateFile,
+      currentVersion: '1.5.44',
+      enabled: true,
+      fetcher: vi.fn<UpdateFetcher>(async () => ({ info: newer, notModified: false })),
+      random: () => 0.5,
+      onAnnouncement: info => thirdAnnouncements.push(info),
+    });
+    await third.start();
+    expect(thirdAnnouncements).toEqual([]);
+    await vi.advanceTimersByTimeAsync(DEFAULT_AVAILABLE_INTERVAL_MS);
+    expect(thirdAnnouncements).toEqual([newer]);
+    await third.dispose();
+  }));
+
+  it('启动时补发尚未持久化确认的缓存新版，确认后不再重复', () => inTempDir(async dir => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-25T00:00:00.000Z'));
+    const stateFile = path.join(dir, 'update-check-state.json');
+    await fs.writeFile(stateFile, JSON.stringify({
+      schema: 1,
+      lastCheckedAt: Date.now() - 60_000,
+      lastAttemptAt: Date.now() - 60_000,
+      nextCheckAt: Date.now() + 60 * 60_000,
+      blockedUntil: 0,
+      consecutiveFailures: 0,
+      cachedInfo: nextInfo,
+    }), 'utf8');
+    const announcements: UpdateInfo[] = [];
+    const scheduler = new UpdateCheckScheduler({
+      stateFile,
+      currentVersion: '1.5.44',
+      enabled: true,
+      fetcher: vi.fn<UpdateFetcher>(async () => ({ info: nextInfo, notModified: true })),
+      random: () => 0.5,
+      onAnnouncement: info => announcements.push(info),
+    });
+    await scheduler.start();
+    expect(announcements).toEqual([nextInfo]);
+    await scheduler.dispose();
+
+    const again: UpdateInfo[] = [];
+    const restarted = new UpdateCheckScheduler({
+      stateFile,
+      currentVersion: '1.5.44',
+      enabled: true,
+      fetcher: vi.fn<UpdateFetcher>(async () => ({ info: nextInfo, notModified: true })),
+      random: () => 0.5,
+      onAnnouncement: info => again.push(info),
+    });
+    await restarted.start();
+    expect(again).toEqual([]);
+    await restarted.dispose();
   }));
 
   it('跨重启保留上次检查冷却时间，频繁重启不重复请求；升级后自动清除过时更新提示', () => inTempDir(async dir => {
@@ -263,7 +358,7 @@ describe('UpdateCheckScheduler 自动检测与防拉黑策略', () => {
     expect(fetcher).toHaveBeenCalledTimes(3); // 第3次失败 -> 退避 60m
 
     await vi.advanceTimersByTimeAsync(DEFAULT_FAILURE_BACKOFF_BASE_MS * 4);
-    expect(fetcher).toHaveBeenCalledTimes(4); // 成功 -> 重置回 6h
+    expect(fetcher).toHaveBeenCalledTimes(4); // 成功 -> 重置回 15m
 
     await vi.advanceTimersByTimeAsync(DEFAULT_CHECK_INTERVAL_MS - 1000);
     expect(fetcher).toHaveBeenCalledTimes(4);
