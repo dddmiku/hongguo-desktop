@@ -1,3 +1,18 @@
+# 1.5.47 运行时播放线路追踪与官方更新适配验收
+
+2026-12-26（Asia/Shanghai），Windows 10 x64，构建提交 `e43da292f5a5c573d712f909955faa942476eef7`。
+
+- `npm run verify`：类型检查通过，**62 个测试文件 / 722 项通过**；`python -X utf8 -B tools/run-service-tests.py`：**714 项通过，skipped=7**；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。定向回归：`test_api_runtime_config` **15/15**、`test_domestic_signing` **51/51**、`test_media_source_contract` **27/27**。
+- 播放线路运行时追踪：默认每 15 分钟读取 `service/api-runtime.json`；raw 支持真实 HTTP 304 与 ETag/Last-Modified，失败后按 raw GitHub → `ghproxy.net` → `gh-proxy.com` → jsDelivr → fastly.jsDelivr 固定源回退。每个源禁止跳转并核对最终 URL，校验 16 KiB、schema、官方域名/路径、revision 单调与同 revision 防漂移；全部失败保留上次校验缓存与内置线路。
+- 健康学习与路由排序：成功路由前移；只有传输错误或 HTTP 5xx 冷却主机；401/403、风控、取消与 HTTP 200 空响应不误降级或放大请求。未知契约或越界内容整份拒绝，不影响账号、历史、收藏、设置或设备身份。
+- 官方 APK 核对：应用宝最新 `7.5.1.32` / `versionCode 75132`，APK 大小 `165224921` 字节、SHA-256 `ba08662dd6d9a4c763699fb2c76c757414ab30b7bb6073ceec7c8fc4621e9891`，签名证书与旧版一致。播放 host、RPC 路径、gzip 与签名主链路未变；`dr_scene`、`drm_auth` 均为默认关闭的 AB 能力，不强制发送；继续使用已验证的 `74732` 身份契约，不因官方小版本更新强制轮换或重复注册。
+- 新增 `tools/track-official-app.py`，实测可查询应用宝、可选下载、校验证书、扫描 29 个 DEX 的 host/路径/AB 键并输出只读差异摘要；不自动修改清单或提交。
+- 热更新与回归：`release/hongguo-hot-1.5.47.zip` 为 **2,402,096 字节**，SHA-256 **`6152c6a37dc6bdf33eacd128158a66900962029ff5bc0558511bcc5c50f32007`**；`node tools/qa-hot-update.mjs` **5/5 通过**。`node tools/qa-release-playback-smoke.mjs` 通过匿名真实起播、两集 3× 连续解码、自然切集、无终止错误与无云进度上传。
+- 最终安装器 `release/hongguo-1.5.47-setup.exe` 为 **268,097,253 字节**，SHA-256 **`c48b3f258e54a3ac8768c49a9c1c44bb48b5684e34e2904a7164dc535d173fbe`**；`tools/publish.py check` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 发布复验：`tools/verify-current-release.py` 通过，`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`、`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.47 。
+- 本机正式热更新：未强杀正在运行的正式客户端，原子写入 `%APPDATA%\红果桌面\hot\current.json` 指向 `1.5.47-6152c6a37dc6`；`previous.json` 保留 `1.5.45` 单槽回滚目标，新版本目录 104 个文件通过逐文件摘要校验，下次正常重启生效。
+- 边界：未重启或强杀本机正在运行的正式客户端以验证热更新生效；未做完整安装器覆盖正式安装；官方 APK 未逐指令 diff 全部 native `.so`，结论限于静态播放契约、DEX 与签名证据。
+
 # 1.5.46 播放与重启稳定性修复验收
 
 2026-12-25（Asia/Shanghai），Windows 10 x64，构建提交 `2bc61fd07f2d439a1e2a1232a496bf745fe74123`。
