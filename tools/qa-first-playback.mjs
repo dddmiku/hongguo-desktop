@@ -15,6 +15,8 @@ const fixtures=[
   {key:'fortune',query:'无敌财神',title:'无敌财神！我觉醒了唯一隐藏职业',episode:54},
   {key:'fairy-175',query:'我家仙妻不太正经第四季',title:'我家仙妻不太正经第四季',episode:175},
   {key:'brew-128',query:'我在古代造酒',title:'我在古代造酒竟成了国师3D版',episode:128},
+  {key:'god-188',query:'从欺骗神明开始',title:'从欺骗神明开始',episode:188},
+  {key:'buyi',query:'布衣山河',title:'布衣山河',episode:1},
 ];
 const selected=process.argv.includes('--all')?fixtures:process.argv.includes('--pair')?[fixtures[0],fixtures[2]]:[fixtures.find(f=>f.key===process.argv.find(a=>a.startsWith('--fixture='))?.split('=')[1])||fixtures[0]];
 const out=path.join(root,'_work','first-playback',installed?'installed':packaged?'packaged':'source');
