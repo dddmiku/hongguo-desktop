@@ -4,12 +4,11 @@ type Transport=MediaRequestTransport;
 type Payload={seriesId:string;episode:number;quality:string;start:number;acceptHevc?:boolean};
 const aborted=()=>new DOMException('Playback preparation cancelled','AbortError');
 const expired=(error:unknown)=>error instanceof MediaRequestError?error.code==='MEDIA_SESSION_EXPIRED':error instanceof Error&&/播放会话(?:已过期|不存在)|请求的资源不存在或参数不正确/.test(error.message);
-const transientTaskCodes=new Set(['UPSTREAM_TIMEOUT','UPSTREAM_UNAVAILABLE','MEDIA_SOURCE_EMPTY','MEDIA_WEB_UNAVAILABLE','MEDIA_DOWNLOAD_FAILED']);
+const transientTaskCodes=new Set(['UPSTREAM_TIMEOUT','UPSTREAM_UNAVAILABLE','MEDIA_SOURCE_EMPTY','MEDIA_DOWNLOAD_FAILED']);
 const transientTaskMessages=new Set([
   '手机播放接口连接超时，请稍后重试当前集','手机播放接口连接超时，请稍后重试',
   '手机播放接口暂时不可用，请稍后重试当前集','手机播放接口暂时不可用，请稍后重试',
   '手机接口没有返回这集的播放地址，请稍后重试当前集','手机接口没有返回这集的播放地址，请稍后重试',
-  '官网播放线路暂时不可用，请重试当前集','官网播放线路暂时不可用，请稍后重试',
   '各播放线路暂时连接失败，请重试当前集','各播放线路暂时连接失败，请稍后重试',
 ]);
 const safeTaskCode=(value:unknown)=>(typeof value==='string'&&/^[A-Z0-9_]{1,64}$/.test(value)?value:'');

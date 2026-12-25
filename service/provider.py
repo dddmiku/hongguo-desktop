@@ -389,15 +389,10 @@ class Provider:
         self.data_dir = Path(data_dir).resolve()
         self.source_dir = self.data_dir / "source-cache"
         self.source_dir.mkdir(parents=True, exist_ok=True)
-        self._playback_pref_path = self.data_dir / "playback-preference.json"
-        self._playback_pref_lock = threading.RLock()
         self.sdk, self.account = sdk, account
         self.web_search = web_search
         self.source_downloader=SourceDownloader(lambda *args,**kwargs:self.sdk.http_request(*args,**kwargs))
         self.cache = RequestCache()
-        self._mobile_empty_until = 0.0
-        self._playback_preferences = self._load_playback_preferences()
-        self._prefer_website_until = float(self._playback_preferences.get("preferWebsiteUntil") or 0.0)
         self.seasons = SeasonResolver(self.sdk, self.detail_core, self._read,
             search_fallback=web_search.candidates if web_search and callable(getattr(web_search,'candidates',None)) else None,
             store_path=self.data_dir / "season-summary-cache.json")
@@ -436,18 +431,22 @@ class Provider:
             names += ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
         for name in names:
             os.environ.pop(name, None)
-        config = {"api_host": "api5-normal-sinfonlineb.fqnovel.com", "base_query": {
-            "ac": "wifi", "channel": "update_64", "aid": "8662", "app_name": "novelread",
-            "version_code": "73932", "version_name": "7.3.9.32",
+        config = {"api_host": "api5-normal-sinfonlinea.fqnovel.com", "base_query": {
             "device_platform": "android", "os": "android", "ssmix": "a",
-            "device_type": "25053RT47C", "device_brand": "Redmi", "language": "zh",
-            "os_api": "36", "os_version": "16", "manifest_version_code": "73932",
-            "resolution": "1280*2772", "dpi": "520", "update_version_code": "73932",
-            "host_abi": "arm64-v8a", "dragon_device_type": "phone", "pv_player": "73932",
-            "compliance_status": "0", "need_personal_recommend": "1", "player_so_load": "1",
-            "is_android_pad_screen": "0"}, "session_headers": {
-            "user-agent": "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)",
-            "x-tt-store-region": "cn", "x-tt-store-region-src": "did", "passport-sdk-version": "50561"}}
+            "channel": "seo_laxin_pc_android", "aid": "8662", "app_name": "novelread",
+            "version_code": "74732", "version_name": "7.4.7.32",
+            "manifest_version_code": "74732", "update_version_code": "74732",
+            "resolution": "1440*2560", "dpi": "640", "device_type": "V2364A",
+            "device_brand": "vivo", "language": "zh", "os_api": "35", "os_version": "15",
+            "ac": "wifi", "is_64_runtime": "true", "is_64_device": "true",
+            "host_abi": "arm64-v8a", "dragon_device_type": "phone", "pv_player": "74732",
+            "is_x86_device": "false", "compliance_status": "0",
+            "need_personal_recommend": "1", "player_so_load": "1",
+            "is_android_pad_screen": "0", "rom_version": "V417IR release-keys"},
+            "session_headers": {
+                "user-agent": "com.phoenix.read/74732 (Linux; U; Android 15; zh_CN_#Hans; V2364A; Build/V417IR;tt-ok/3.12.13.20)",
+                "x-tt-store-region": "cn-sc", "x-tt-store-region-src": "uid",
+                "passport-sdk-version": "5051452"}}
         (data_dir / "content-config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
         sdk = importlib.import_module("vendor.hongguo")
         sdk.SUPPORTS_RELATED_PLAN = True
@@ -539,41 +538,6 @@ class Provider:
                     break
         threading.Thread(target=refresh_playback_hosts, name="playback-host-config", daemon=True).start()
         return provider
-
-    def _load_playback_preferences(self):
-        try:
-            value = json.loads(self._playback_pref_path.read_text(encoding="utf-8"))
-            if not isinstance(value, dict):
-                return {}
-            until = value.get("preferWebsiteUntil")
-            return {
-                "preferWebsiteUntil": float(until) if isinstance(until, (int, float)) and until > time.time() else 0.0,
-            }
-        except Exception:
-            return {}
-
-    def _save_playback_preferences(self):
-        with self._playback_pref_lock:
-            try:
-                self._playback_pref_path.parent.mkdir(parents=True, exist_ok=True)
-                pending = self._playback_pref_path.with_name(self._playback_pref_path.name + ".part")
-                pending.write_text(json.dumps(self._playback_preferences, ensure_ascii=False), encoding="utf-8")
-                pending.replace(self._playback_pref_path)
-            except Exception:
-                pass
-
-    def _reset_playback_preferences(self):
-        self._mobile_empty_until = 0.0
-        self._prefer_website_until = 0.0
-        with self._playback_pref_lock:
-            self._playback_preferences = {}
-            self._save_playback_preferences()
-        reset = getattr(self.web_search, "reset_fallback_state", None)
-        if callable(reset):
-            try:
-                reset()
-            except Exception:
-                pass
 
     def _read(self, label, loader):
         if self._closed.is_set():
@@ -1499,7 +1463,6 @@ class Provider:
             self.account.clear_mfa()
             self.cache.clear()
             self.seasons.clear()
-            self._reset_playback_preferences()
             self._last_progress.clear()
             return self.session()
 
@@ -1543,7 +1506,6 @@ class Provider:
                 return self.session()
             self.account.save_session(session)
             self.cache.clear()
-            self._reset_playback_preferences()
             self._last_progress.clear()
         return self.session()
 
@@ -1607,7 +1569,6 @@ class Provider:
             result = self._read("完成短信安全验证", lambda: self.account.verify_mfa(mobile, code))
             if result.get("ok"):
                 self.cache.clear()
-                self._reset_playback_preferences()
                 self._last_progress.clear()
                 return self.session()
             if context.get("_origin_identity") != self.account._session_identity(self.account.load_session() or {}):
@@ -1638,7 +1599,6 @@ class Provider:
                 hint = self._login_failure_hint(result, "登录未成功，请检查验证码是否正确或已过期")
                 raise ProviderError("LOGIN_FAILED", hint, 400)
             self.cache.clear()
-            self._reset_playback_preferences()
             self._last_progress.clear()
         return self.session()
 
@@ -1646,7 +1606,6 @@ class Provider:
         with self._write_lock:
             self.account.clear_session()
             self.cache.clear()
-            self._reset_playback_preferences()
             self._last_progress.clear()
         return self.session()
 
@@ -2031,47 +1990,6 @@ class Provider:
 
         return self.cache.get(("compatible-tracks", vid), 600, lambda: self._read("取得兼容播放地址", read))
 
-    def _web_playback_tracks(self, vid, series_id, episode, quality, cancelled):
-        reader = getattr(self.web_search, "playback_tracks", None)
-        if not callable(reader):
-            raise ProviderError("MEDIA_WEB_UNAVAILABLE", "官网播放线路暂时不可用，请重试当前集")
-        load = getattr(self.account, "load_session", None)
-        identity = getattr(self.account, "_session_identity", None)
-        credentials = dict(load() or {}) if callable(load) else {}
-        def fingerprint(session):
-            if callable(identity):
-                return identity(session)
-            return hashlib.sha256(json.dumps([session.get(key, "") for key in ("uid", "cookie", "token")]).encode()).digest()
-        original = fingerprint(credentials)
-        website_credentials = SessionVault(self.data_dir / 'web-session.dpapi').load()
-        if website_credentials.get('ownerIdentity') == original:
-            credentials.update({key:website_credentials[key] for key in ('cookie','token') if website_credentials.get(key)})
-        website_credentials.clear()
-        checked_at = [0.0]
-        def check(force=False):
-            self._cancel(cancelled)
-            now = time.monotonic()
-            if not force and now - checked_at[0] < .25:
-                return
-            checked_at[0] = now
-            if original != fingerprint(dict(load() or {}) if callable(load) else {}):
-                raise ProviderError("ACCOUNT_CHANGED", "账号已切换，请重新播放当前集", 409)
-        check(True)
-        try:
-            tracks = reader(vid, series_id, int(episode), quality, cancelled, session=credentials)
-        except Exception as error:
-            check(True)
-            code = getattr(error, "code", "")
-            if code == "MEDIA_CANCELLED":
-                raise ProviderError("MEDIA_CANCELLED", "播放准备已取消", 409) from None
-            raise ProviderError("MEDIA_WEB_UNAVAILABLE", "官网播放线路暂时不可用，请重试当前集") from None
-        finally:
-            credentials.clear()
-        check(True)
-        if not isinstance(tracks, list) or not tracks:
-            raise ProviderError("MEDIA_WEB_UNAVAILABLE", "官网播放线路暂时不可用，请重试当前集")
-        return tracks, check
-
     def source(self, series_id, episode, quality="auto", cancelled=None) -> Path:
         sid = identifier(series_id)
         if quality not in QUALITIES:
@@ -2131,74 +2049,35 @@ class Provider:
             desired = number(re.sub(r"\D", "", quality), 1080)
             downloaded, track, attempts = False, None, 0
             attempted_urls = set()
-            website = callable(getattr(self.web_search, "playback_tracks", None))
-            mobile_unavailable, last_error = False, None
+            last_error = None
             retryable_models = {"UPSTREAM_TIMEOUT", "UPSTREAM_UNAVAILABLE", "MEDIA_SOURCE_EMPTY"}
-            website_fallback = retryable_models | {"MEDIA_CODEC_UNSUPPORTED"}
             source_check = lambda force=False: self._cancel(cancelled)
-            channels = ("mobile", "mobile-refresh", "website") if website else ("mobile", "mobile-refresh")
-            prefer_website = website and (time.monotonic() < self._mobile_empty_until
-                                          or time.time() < self._prefer_website_until)
-            if prefer_website:
-                channels = ("website", "mobile", "mobile-refresh")
-            downloaded_channel = ""
-            skip_mobile_refresh = False
-            for channel in channels:
+            for channel in ("mobile", "mobile-refresh"):
                 source_check()
-                if channel == "mobile-refresh" and skip_mobile_refresh:
-                    continue
-                if channel == "website":
-                    try:
-                        tracks, source_check = self._web_playback_tracks(target["vid"], sid, episode, quality, cancelled)
-                    except ProviderError as error:
-                        self._cancel(cancelled)
-                        if prefer_website and error.code == "MEDIA_WEB_UNAVAILABLE":
-                            self._mobile_empty_until = 0.0
-                            last_error = error
-                            continue
-                        # A secondary web-session/route denial cannot explain
-                        # why the authenticated mobile model or CDN failed.
-                        # Keep the primary safe cause, but never mask account
-                        # changes or cancellation with an earlier failure.
-                        if error.code == "MEDIA_WEB_UNAVAILABLE" and last_error is not None:
-                            raise last_error from None
-                        raise
-                    budget = 6
-                else:
-                    if mobile_unavailable:
+                model_loaded = False
+                try:
+                    if channel == "mobile-refresh":
+                        # A signed model can outlive its CDN URLs. Re-read the
+                        # model instead of retrying the same cached addresses.
+                        self.cache.invalidate(("compatible-tracks", target["vid"]))
+                        tracks = self._read("更新播放地址", lambda: mobile_tracks(True))
+                    else:
+                        tracks = self._read("取得播放地址", lambda: mobile_tracks(False))
+                    model_loaded = True
+                    tracks = self._compatible_tracks(target["vid"], tracks, cancelled)
+                    if not tracks:
+                        raise ProviderError("MEDIA_CODEC_UNSUPPORTED", "上游暂时没有兼容的播放画质，请稍后重试")
+                except ProviderError as error:
+                    source_check()
+                    last_error = error
+                    if channel == "mobile" and not model_loaded and error.code in retryable_models:
+                        # Empty, timed-out and temporarily unavailable models get
+                        # one fresh app read before the source fails.
                         continue
-                    model_loaded = False
-                    try:
-                        if channel == "mobile-refresh":
-                            # A signed model can outlive its CDN URLs. Re-read the
-                            # model instead of retrying the same cached addresses.
-                            self.cache.invalidate(("compatible-tracks", target["vid"]))
-                            tracks = self._read("更新播放地址", lambda: mobile_tracks(True))
-                        else:
-                            tracks = self._read("取得播放地址", lambda: mobile_tracks(False))
-                        model_loaded = True
-                        tracks = self._compatible_tracks(target["vid"], tracks, cancelled)
-                        if not tracks:
-                            raise ProviderError("MEDIA_CODEC_UNSUPPORTED", "上游暂时没有兼容的播放画质，请稍后重试")
-                    except ProviderError as error:
-                        source_check()
-                        if error.code not in website_fallback:
-                            raise
-                        last_error = error
-                        if website and getattr(error, "empty_model", False):
-                            skip_mobile_refresh = True
-                            mobile_unavailable = True
-                        if not model_loaded and error.code in retryable_models:
-                            # Empty, timed-out and temporarily unavailable models
-                            # get one fresh mobile read before website fallback.
-                            continue
-                        if not website:
-                            raise
-                        mobile_unavailable = True
-                        continue
-                    # Leave room for refreshed mobile backups even when there is
-                    # no website channel; the total is always at most six tries.
-                    budget = min(6, attempts + 2) if website else (3 if channel == "mobile" else 6)
+                    raise
+                # Leave room for refreshed app backups; the total is always at
+                # most six download attempts.
+                budget = 3 if channel == "mobile" else 6
                 # Prefer the requested rendition, then lower compatible renditions
                 # of this same episode. Every track keeps its own decryption data.
                 ordered = sorted(tracks, key=lambda row: (0 if resolution(row) == desired else 1 if resolution(row) <= desired else 2, -resolution(row)))
@@ -2213,7 +2092,7 @@ class Provider:
                         try:
                             encrypted.unlink(missing_ok=True)
                             self.source_downloader.download(url, encrypted, source_check)
-                            downloaded, track, downloaded_channel = True, candidate, channel
+                            downloaded, track = True, candidate
                             break
                         except ProviderError:
                             raise
@@ -2227,21 +2106,6 @@ class Provider:
                     break
             if not downloaded:
                 raise last_error or ProviderError("MEDIA_DOWNLOAD_FAILED", "播放源连接失败，请重试当前集")
-            if downloaded_channel == "website" and (skip_mobile_refresh or prefer_website):
-                now = time.time()
-                with self._playback_pref_lock:
-                    if self._prefer_website_until <= now:
-                        self._mobile_empty_until = time.monotonic() + 180.0
-                        self._prefer_website_until = now + 6 * 3600
-                        self._playback_preferences["preferWebsiteUntil"] = self._prefer_website_until
-                        self._save_playback_preferences()
-            elif downloaded_channel in {"mobile", "mobile-refresh"}:
-                self._mobile_empty_until = 0.0
-                with self._playback_pref_lock:
-                    if self._prefer_website_until or "preferWebsiteUntil" in self._playback_preferences:
-                        self._prefer_website_until = 0.0
-                        self._playback_preferences.pop("preferWebsiteUntil", None)
-                        self._save_playback_preferences()
             source_check(True)
             encryption = track.get("encrypt_info") or {}
             if encryption.get("encrypt"):
@@ -2327,8 +2191,6 @@ class Provider:
             identity_worker.close()
         self.qr_login.close()
         self.seasons.clear()
-        self._mobile_empty_until = 0.0
-        self._prefer_website_until = 0.0
         self.catalog_cache.close()
         self.catalog_responses.close()
         self.detail_responses.close()

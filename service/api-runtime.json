@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "revision": 1,
+  "revision": 2,
   "playbackHosts": [
-    "api5-normal-sinfonlinec.fqnovel.com",
-    "api5-normal-sinfonlineb.fqnovel.com",
     "api5-normal-sinfonlinea.fqnovel.com",
+    "api5-normal-sinfonlineb.fqnovel.com",
+    "api5-normal-sinfonlinec.fqnovel.com",
     "reading.snssdk.com",
     "api3-normal-sinfonlinea.fqnovel.com",
     "api3-normal-sinfonlineb.fqnovel.com",

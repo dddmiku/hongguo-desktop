@@ -321,8 +321,8 @@ def sign_v5(base_url, headers, body=None):
         raise V5SigningError('Owned V5 signing service returned an invalid response')
     raise V5SigningError('Owned V5 signing service is unavailable')
 
-_HQ_DEVICE_TYPE = os.environ.get('HG_DEVICE_TYPE') or 'PGT-AN10'
-_HQ_USER_AGENT = os.environ.get('HG_USER_AGENT') or 'com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)'
+_HQ_DEVICE_TYPE = os.environ.get('HG_DEVICE_TYPE') or 'V2364A'
+_HQ_USER_AGENT = os.environ.get('HG_USER_AGENT') or 'com.phoenix.read/74732 (Linux; U; Android 15; zh_CN_#Hans; V2364A; Build/V417IR;tt-ok/3.12.13.20)'
 try:
     if str(CFG['base_query'].get('device_type') or '').startswith('audit'):
         CFG['base_query']['device_type'] = _HQ_DEVICE_TYPE
@@ -331,7 +331,7 @@ try:
         CFG['session_headers']['user-agent'] = _HQ_USER_AGENT
 except Exception:
     pass
-_API_HOSTS = [h.strip() for h in os.environ.get('HG_API_HOSTS', '').split(',') if h.strip()] or ['api5-normal-sinfonlinec.fqnovel.com', 'api5-normal-sinfonlineb.fqnovel.com', 'api5-normal-sinfonlinea.fqnovel.com', 'reading.snssdk.com', 'api3-normal-sinfonlinea.fqnovel.com', 'api3-normal-sinfonlineb.fqnovel.com', 'api5-normal.fqnovel.com', 'api.fqnovel.com']
+_API_HOSTS = [h.strip() for h in os.environ.get('HG_API_HOSTS', '').split(',') if h.strip()] or ['api5-normal-sinfonlinea.fqnovel.com', 'api5-normal-sinfonlineb.fqnovel.com', 'api5-normal-sinfonlinec.fqnovel.com', 'reading.snssdk.com', 'api3-normal-sinfonlinea.fqnovel.com', 'api3-normal-sinfonlineb.fqnovel.com', 'api5-normal.fqnovel.com', 'api.fqnovel.com']
 _api_host_pref = None
 _PLAYBACK_API_HOSTS = []
 _playback_host_pref = None
@@ -398,6 +398,19 @@ except Exception:
 # value (1, 73932, 74332) -> real model. Keep it for player paths only so other
 # API contracts are unchanged.
 _PLAYBACK_QUERY_PATHS = ('/novel/player/',)
+_PLAYBACK_MODEL_QUERY_PATHS = (
+    '/novel/player/multi_video_model/',
+    '/novel/player/video_model/',
+)
+_PLAYBACK_QUERY_KEYS = (
+    'device_platform', 'os', 'ssmix', 'cdid', 'channel', 'aid', 'app_name',
+    'version_code', 'version_name', 'manifest_version_code', 'update_version_code',
+    'resolution', 'dpi', 'device_type', 'device_brand', 'language', 'os_api',
+    'os_version', 'ac', 'is_64_runtime', 'is_64_device', 'host_abi',
+    'dragon_device_type', 'pv_player', 'is_x86_device', 'compliance_status',
+    'need_personal_recommend', 'player_so_load', 'is_android_pad_screen',
+    'rom_version', 'iid', 'device_id', 'klink_egdi',
+)
 
 def identity_snapshot():
     """Capture the active tuple/profile once; never mutate CFG piecemeal."""
@@ -433,6 +446,8 @@ def build_url(path, extra=None, host=None, identity=None, now_ms=None, include_t
         # Prefer the configured manifest code; fall back to the client version so
         # the parameter is still nonempty for older configs.
         q['manifest_version_code'] = str(q.get('manifest_version_code') or q.get('version_code') or '')
+    if path.startswith(_PLAYBACK_MODEL_QUERY_PATHS):
+        q = {key: q[key] for key in _PLAYBACK_QUERY_KEYS if key in q}
     if include_ticket:
         stamp = int(now_ms) if now_ms is not None else int(time.time() * 1000)
         q['ts'] = str(stamp // 1000)
@@ -476,24 +491,32 @@ def _apply_playback_request_headers(headers, path, now_ms=None):
     """Complete the mobile playback request after session bindings and before signing."""
     if not _is_playback_model_path(path):
         return
-    now = str(int(now_ms) if now_ms is not None else int(time.time() * 1000))
+    stamp = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+    now = str(stamp)
+    headers['accept-encoding'] = 'gzip'
     headers['accept'] = 'application/json; charset=utf-8,application/x-protobuf'
-    headers['content-type'] = 'application/json; charset=UTF-8'
+    headers['content-type'] = 'application/json; charset=utf-8'
     headers['x-xs-from-web'] = '0'
-    headers['x-tt-request-tag'] = 't=0;n=0'
-    headers['sdk-version'] = '2'
-    headers['passport-sdk-version'] = '50561'
-    headers['x-vc-bdturing-sdk-version'] = '3.7.2.cn'
     headers['x-ss-req-ticket'] = now
-    headers['x-tt-dt'] = ''
+    reading_suffix = 100000000 + int(
+        hashlib.sha256(f'{now}:{id(headers)}'.encode()).hexdigest()[:12], 16
+    ) % 900000000
+    headers['x-reading-request'] = f'{now}-{reading_suffix}'
+    headers['x-vc-bdturing-sdk-version'] = '4.0.3.cn'
+    headers['lc'] = '101'
+    headers['sdk-version'] = '2'
+    headers['passport-sdk-version'] = '5051452'
+    headers['x-tt-store-region'] = 'cn-sc'
+    headers['x-tt-store-region-src'] = 'uid'
+    headers.pop('x-tt-request-tag', None)
+    headers.pop('x-tt-dt', None)
 
 
 def _api_once(method, path, body, extra_query, signed=True, host=None):
     snapshot = _request_identity(path)
     now_ms = int(time.time() * 1000)
-    use_v5 = signed and _is_playback_model_path(path)
     url = build_url(path, extra_query, host, identity=snapshot, now_ms=now_ms,
-                    include_ticket=not use_v5, canonical_query=use_v5)
+                    include_ticket=True, canonical_query=False)
     headers = dict(CFG['session_headers'])
     profile = (snapshot or {}).get('protocol_profile') or {}
     if profile.get('user-agent'):
@@ -504,6 +527,14 @@ def _api_once(method, path, body, extra_query, signed=True, host=None):
             value = current.get(source)
             if isinstance(value, str) and value:
                 headers[target] = value
+        if _is_playback_model_path(path) and headers.get('cookie') and (snapshot or {}).get('iid'):
+            parts = []
+            for part in headers['cookie'].split(';'):
+                item = part.strip()
+                if item and not item.lower().startswith('install_id='):
+                    parts.append(item)
+            parts.append('install_id=' + str(snapshot['iid']))
+            headers['cookie'] = '; '.join(parts)
         current.clear()
     if _pool:
         _ua = _pool.current().get('user_agent')
@@ -515,19 +546,15 @@ def _api_once(method, path, body, extra_query, signed=True, host=None):
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        if path.startswith('/novel/player/') and path != '/novel/player/multi_video_model/v1/':
+        if path.startswith('/novel/player/'):
             data = gzip.compress(data, mtime=0)
             headers['content-encoding'] = 'gzip'
         headers['x-ss-stub'] = hashlib.md5(data).hexdigest().upper()
     _apply_playback_request_headers(headers, path, now_ms)
-    if use_v5:
-        proof = sign_v5(url, headers, data)
-        url = proof['url']
-        headers.update(proof['headers'])
-    elif signed:
+    if signed:
         headers.update(sign(url, headers, data))
     try:
-        priority = (use_v5 or path == '/novel/player/multi_video_detail/v1/'
+        priority = (_is_playback_model_path(path) or path == '/novel/player/multi_video_detail/v1/'
                     or path == '/reading/bookapi/plan/v1/')
         SG.throttle.wait(priority=priority)
     except TypeError:
@@ -1153,8 +1180,25 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
         batch = todo[i:i + bs]
         batch_types = {_content_type_for(content_type, str(vid)) for vid in batch}
         batch_content_type = next(iter(batch_types)) if len(batch_types) == 1 else 1004
-        # Verified working 73932 contract: raw JSON body on multi_video_model/v1.
-        body = {'biz_param': {'detail_page_version': 0, 'device_level': 3, 'disable_digg_stat': False, 'need_all_video_definition': True, 'need_mp4_align': False, 'use_os_player': False, 'use_server_dns': False, 'video_platform': 1024}, 'mixed_video_id_map': {str(batch_content_type): batch}}
+        # Captured 7.4.7.32 player contract: V2 scene route with gzip JSON and
+        # native signing. The old multi route remains as a bounded fallback.
+        biz_param = {
+            'detail_page_version': 0,
+            'device_level': 3,
+            'disable_digg_stat': False,
+            'disable_video_relate_book': False,
+            'need_all_video_definition': True,
+            'need_mp4_align': False,
+            'use_os_player': False,
+            'use_server_dns': True,
+            'use_server_dns_scene': 'cold_start_stage',
+            'video_platform': 1024,
+        }
+        body = {
+            'biz_param': biz_param,
+            'mixed_video_id_map': {str(batch_content_type): batch},
+            'dr_scene': 'player',
+        }
         _hq_got = {}
         def collect(value):
             if not isinstance(value, dict):
@@ -1174,7 +1218,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
             return _hq_empty_streak + 1 if _is_empty_ok(error) else 0
 
         try:
-            response = api('POST', '/novel/player/multi_video_model/v1/', body=body,
+            response = api('POST', '/novel/player/multi_video_model/player/v1', body=body,
                 max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
             _hq_empty_streak = 0
             collect(response.get('data') or {})
@@ -1191,10 +1235,18 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
             _hq_empty_streak = _failure_streak(error)
             _hq_got = {}
         if len(_hq_got) < len(batch):
-            modern = {**body, 'dr_scene': 'player',
-                'biz_param': {**body['biz_param'], 'disable_video_relate_book': False}}
+            legacy = {
+                'biz_param': {
+                    'detail_page_version': 0, 'device_level': 3,
+                    'disable_digg_stat': False, 'disable_video_relate_book': False,
+                    'need_all_video_definition': True, 'need_mp4_align': False,
+                    'use_os_player': False, 'use_server_dns': False,
+                    'video_platform': 1024,
+                },
+                'mixed_video_id_map': {str(batch_content_type): batch},
+            }
             try:
-                response = api('POST', '/novel/player/multi_video_model/player/v1', body=modern,
+                response = api('POST', '/novel/player/multi_video_model/v1/', body=legacy,
                     max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
                 _hq_empty_streak = 0
                 collect(response.get('data') or {})

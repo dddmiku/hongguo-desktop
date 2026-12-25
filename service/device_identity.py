@@ -37,8 +37,8 @@ import weakref
 
 
 SCHEMA_VERSION = 1
-REGISTRY_REVISION = 2  # v2 rotates away from the upstream-blocked playback identity once.
-MIGRATABLE_REVISIONS = frozenset((1,))
+REGISTRY_REVISION = 3  # v3 rotates to the current 7.4.7.32 playback-contract identity once.
+MIGRATABLE_REVISIONS = frozenset((1, 2))
 REGISTRATION_LIMIT = 3  # Durable callback reservations, not a remote-POST counter.
 _STATE = "identity_state"
 _INTEGRITY = "identity_integrity"
@@ -52,6 +52,7 @@ _PROFILE_FIELDS = frozenset((
     "sdk_version", "sdk_version_code", "sdk_target_version", "sdk_flavor", "git_hash",
     "ac", "ssmix", "dragon_device_type", "pv_player", "compliance_status",
     "need_personal_recommend", "player_so_load", "is_android_pad_screen",
+    "is_64_runtime", "is_64_device", "is_x86_device",
 ))
 _ERRORS = {
     "IDENTITY_BUSY", "IDENTITY_CORRUPT", "IDENTITY_SCHEMA_UNSUPPORTED",
@@ -89,9 +90,10 @@ class RegistrationResult:
 
     The injected transport must first verify its own endpoint/body contract and
     pass the actual HTTP status. Do not construct this from bundled/local data.
-    Only identifiers survive here; response cookies, tokens and bodies do not.
+    Only identifiers and the bounded registration token survive here; response
+    cookies, credentials and bodies do not.
     """
-    __slots__ = ("_device_id", "_iid")
+    __slots__ = ("_device_id", "_iid", "_klink_egdi")
 
     def __init__(self):
         raise TypeError("Use RegistrationResult.from_response")
@@ -104,9 +106,17 @@ class RegistrationResult:
             raise IdentityError("REGISTRATION_REJECTED")
         device_id = _response_identifier(response, ("device_id_str", "device_id"))
         iid = _response_identifier(response, ("install_id_str", "install_id", "iid"))
+        klink = response.get("klink_egdi", "")
+        if (not isinstance(klink, str) or len(klink) > 256
+                or any(ord(char) < 33 or ord(char) > 126 for char in klink)):
+            raise IdentityError("REGISTRATION_REJECTED")
         result = object.__new__(cls)
-        result._device_id, result._iid = device_id, iid
+        result._device_id, result._iid, result._klink_egdi = device_id, iid, klink
         return result
+
+    @property
+    def klink_egdi(self):
+        return self._klink_egdi
 
     def __repr__(self):
         return "RegistrationResult[private]"
@@ -145,6 +155,11 @@ def _uuid(value):
 
 def _session_valid(value):
     return isinstance(value, str) and 0 < len(value) <= 160 and all(33 <= ord(char) <= 126 for char in value)
+
+
+def _klink_valid(value):
+    return (value is None or (isinstance(value, str) and len(value) <= 256
+            and all(33 <= ord(char) <= 126 for char in value)))
 
 
 def _profile(value):
@@ -338,6 +353,8 @@ class DeviceIdentityStore:
         _profile(record.get("protocol_profile", {}))
         if any(record.get(key) and not _session_valid(record[key]) for key, _ in _SESSION_FIELDS):
             raise IdentityError("IDENTITY_CORRUPT")
+        if not _klink_valid(record.get("klink_egdi")):
+            raise IdentityError("IDENTITY_CORRUPT")
         seed = state.get("seed")
         if (not isinstance(seed, dict) or set(seed) != {"installation_id", "cdid", "req_id"}
                 or not all(_uuid(value) for value in seed.values())):
@@ -356,7 +373,9 @@ class DeviceIdentityStore:
             raise IdentityError("IDENTITY_CORRUPT")
         if phase == "pending_validation":
             candidate = state.get("candidate")
-            if not isinstance(candidate, dict) or _tuple(candidate, cdid_required=True)["cdid"] != seed["cdid"]:
+            if (not isinstance(candidate, dict)
+                    or _tuple(candidate, cdid_required=True)["cdid"] != seed["cdid"]
+                    or not _klink_valid(candidate.get("klink_egdi"))):
                 raise IdentityError("IDENTITY_CORRUPT")
         elif phase == "pending_registration" and "candidate" in state:
             raise IdentityError("IDENTITY_CORRUPT")
@@ -449,7 +468,8 @@ class DeviceIdentityStore:
         return {**_tuple(record, cdid_required=True), "registered": True, "source": "independent",
                 "installation_id": state["seed"]["installation_id"],
                 "protocol_profile": dict(record.get("protocol_profile", {})),
-                **{key: record[key] for key, _ in _SESSION_FIELDS if record.get(key)}}
+                **{key: record[key] for key, _ in _SESSION_FIELDS if record.get(key)},
+                **({"klink_egdi": record["klink_egdi"]} if record.get("klink_egdi") else {})}
 
     def _pending(self, record, require_session_validation):
         legacy = record is not None
@@ -627,6 +647,8 @@ class DeviceIdentityStore:
                             raise IdentityError("REGISTRATION_REJECTED")
                         candidate = {"device_id": _identifier(result._device_id), "iid": _identifier(result._iid),
                                      "cdid": state["seed"]["cdid"]}
+                        if result._klink_egdi:
+                            candidate["klink_egdi"] = result._klink_egdi
                         self._check_candidate(candidate, record)
                     except IdentityError as error:
                         self._fail(record, error.code)

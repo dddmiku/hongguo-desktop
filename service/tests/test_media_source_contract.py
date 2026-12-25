@@ -9,10 +9,9 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import time
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import gzip
@@ -23,7 +22,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "service"))
 from provider import Provider, ProviderError
 from vendor.safeguards import AuthExpiredError, RiskControlError
-from web_search import OfficialWebSearch, WebPlaybackError
 
 SERIES, EPISODE, VID = "12345678", 175, "23456789"
 # Five official contracts, one host each, and at most one fresh source round.
@@ -198,66 +196,44 @@ class SourceContractTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"complete-source-contract-fixture")
         self.assertEqual(len(self.downloaded), 1)
 
-    def test_consecutive_empty_mobile_models_use_website_once_and_persist_preference(self):
+    def test_empty_mobile_models_fail_closed_without_any_website_playback(self):
         physical = Mock(return_value=OfflineResponse())
         self.use_real_sdk_control(physical)
+        legacy_preference = self.data / "playback-preference.json"
+        legacy_preference.write_text(json.dumps({"preferWebsiteUntil": 4102444800}), encoding="utf-8")
+        original_preference = legacy_preference.read_bytes()
+        website = types.SimpleNamespace(
+            playback_tracks=Mock(side_effect=AssertionError("website playback must stay disabled")),
+        )
+        self.provider.web_search = website
+
+        with self.assertRaises(ProviderError) as caught:
+            self.provider.source(SERIES, EPISODE)
+
+        self.assertEqual(caught.exception.code, "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(self.sdk.get_video_tracks.call_count, 2)
+        self.assertEqual(self.sdk.get_video_tracks.call_args.kwargs, {"force": True})
+        self.assertEqual(physical.call_count, 8)
+        website.playback_tracks.assert_not_called()
+        self.assertEqual(legacy_preference.read_bytes(), original_preference)
+        self.assertFalse(list(self.provider.source_dir.glob("*.mp4")))
+
+    def test_web_search_object_never_becomes_a_playback_fallback(self):
+        self.sdk.get_video_tracks.side_effect = RuntimeError("controlled app outage")
         website = types.SimpleNamespace(
             playback_tracks=Mock(return_value=[playable_track()]),
             reset_fallback_state=Mock(),
         )
         self.provider.web_search = website
 
-        source = self.provider.source(SERIES, EPISODE)
+        with self.assertRaises(ProviderError) as caught:
+            self.provider.source(SERIES, EPISODE)
 
-        self.assertTrue(source.is_file())
-        self.assertEqual(self.sdk.get_video_tracks.call_count, 1)
-        self.assertEqual(physical.call_count, 4)
-        website.playback_tracks.assert_called_once()
-        preference = json.loads((self.data / "playback-preference.json").read_text(encoding="utf-8"))
-        self.assertGreater(preference.get("preferWebsiteUntil", 0), 0)
-        self.assertNotIn("websiteFallbackFirst", preference)
+        self.assertEqual(caught.exception.code, "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(self.sdk.get_video_tracks.call_count, 2)
+        website.playback_tracks.assert_not_called()
         website.reset_fallback_state.assert_not_called()
-        self.provider._reset_playback_preferences()
-        website.reset_fallback_state.assert_called_once_with()
-        preference = json.loads((self.data / "playback-preference.json").read_text(encoding="utf-8"))
-        self.assertEqual(preference, {})
-
-    def test_website_preference_does_not_slide_and_mobile_success_clears_it(self):
-        physical = Mock(return_value=OfflineResponse())
-        self.use_real_sdk_control(physical)
-        website = types.SimpleNamespace(
-            playback_tracks=Mock(return_value=[playable_track()]),
-            reset_fallback_state=Mock(),
-        )
-        self.provider.web_search = website
-        first = self.provider.source(SERIES, EPISODE)
-        self.provider.release_source(first)
-        first.unlink()
-        original = self.provider._prefer_website_until
-        self.assertGreater(original, time.time())
-        shortened = original - 600
-        self.provider._prefer_website_until = shortened
-        self.provider._playback_preferences["preferWebsiteUntil"] = shortened
-        self.provider._save_playback_preferences()
-        cooldown = self.provider._mobile_empty_until
-
-        second = self.provider.source(SERIES, EPISODE)
-        self.provider.release_source(second)
-        second.unlink()
-
-        self.assertGreater(website.playback_tracks.call_count, 1)
-        self.assertEqual(self.provider._prefer_website_until, shortened)
-        self.assertEqual(self.provider._mobile_empty_until, cooldown)
-        preference = json.loads((self.data / "playback-preference.json").read_text(encoding="utf-8"))
-        self.assertEqual(preference.get("preferWebsiteUntil"), shortened)
-
-        website.playback_tracks = Mock(side_effect=RuntimeError("controlled website outage"))
-        physical.return_value = self.response_with_track()
-        third = self.provider.source(SERIES, EPISODE)
-        self.provider.release_source(third)
-        self.assertTrue(third.is_file())
-        self.assertEqual(self.provider._prefer_website_until, 0.0)
-        self.assertEqual(json.loads((self.data / "playback-preference.json").read_text(encoding="utf-8")), {})
+        self.assertFalse(self.downloaded)
 
     def test_first_valid_signed_model_stops_before_refresh_or_website_and_cache_is_reused(self):
         physical = Mock(return_value=self.response_with_track())
@@ -276,34 +252,24 @@ class SourceContractTests(unittest.TestCase):
         website.playback_tracks.assert_not_called()
         self.assertEqual(len(self.downloaded), 1)
 
-    def test_primary_mobile_cause_is_not_replaced_by_secondary_website_400_or_403(self):
+    def test_primary_mobile_cause_is_preserved_after_app_refresh(self):
         for primary_code, status in (("UPSTREAM_TIMEOUT", 504), ("UPSTREAM_UNAVAILABLE", 502),
                                      ("MEDIA_SOURCE_EMPTY", 502)):
-            for website_status in (400, 403):
-                with self.subTest(primary=primary_code, website_status=website_status):
-                    safe_message = "本地主源暂时失败: " + primary_code
-                    self.sdk.get_video_tracks.side_effect = ProviderError(primary_code, safe_message, status)
-                    client = Mock()
-                    client.__enter__ = Mock(return_value=client)
-                    client.__exit__ = Mock(return_value=False)
-                    client.post.side_effect = [Mock(status_code=website_status, content=b"fixture-web-denial",
-                        json=Mock(return_value={"error": "OFFLINE_PRIVATE_DIAGNOSTIC_MARKER"})) for _ in range(2)]
-                    self.provider.web_search = OfficialWebSearch()
-                    with patch("web_search.requests.Session", return_value=client), self.assertRaises(ProviderError) as caught:
-                        self.provider.source(SERIES, EPISODE)
-                    self.assertGreaterEqual(client.post.call_count, 1, "the website HTTP denial seam was not exercised")
-                    self.assertLessEqual(client.post.call_count, 2)
-                    self.assertEqual(caught.exception.code, primary_code)
-                    self.assertEqual(caught.exception.status, status)
-                    self.assertIn(primary_code, caught.exception.message)
-                    self.assertNotIn("OFFLINE_PRIVATE_DIAGNOSTIC_MARKER", str(caught.exception))
-                    self.assertFalse(self.downloaded)
-                    self.assertFalse(list(self.provider.source_dir.glob("*.mp4")))
+            with self.subTest(primary=primary_code):
+                self.sdk.get_video_tracks.reset_mock()
+                safe_message = "本地主源暂时失败: " + primary_code
+                self.sdk.get_video_tracks.side_effect = ProviderError(primary_code, safe_message, status)
+                with self.assertRaises(ProviderError) as caught:
+                    self.provider.source(SERIES, EPISODE)
+                self.assertEqual(self.sdk.get_video_tracks.call_count, 2)
+                self.assertEqual(caught.exception.code, primary_code)
+                self.assertEqual(caught.exception.status, status)
+                self.assertIn(primary_code, caught.exception.message)
+                self.assertFalse(self.downloaded)
+                self.assertFalse(list(self.provider.source_dir.glob("*.mp4")))
 
-    def test_failed_mobile_cdn_cause_is_not_replaced_by_secondary_website_failure(self):
+    def test_failed_mobile_cdn_cause_stays_safe_without_any_fallback(self):
         self.provider.source_downloader.download.side_effect = requests.ConnectionError("controlled CDN failure")
-        self.provider.web_search = types.SimpleNamespace(playback_tracks=Mock(side_effect=
-            WebPlaybackError("WEB_PLAYBACK_UNAVAILABLE", "controlled secondary failure")))
         with self.assertRaises(ProviderError) as caught:
             self.provider.source(SERIES, EPISODE)
         self.assertEqual(caught.exception.code, "MEDIA_DOWNLOAD_FAILED")
@@ -336,26 +302,6 @@ class SourceContractTests(unittest.TestCase):
         website.playback_tracks.assert_not_called()
         self.assertFalse(list(self.provider.source_dir.glob("*.mp4")))
         self.assertFalse(list(self.provider.source_dir.glob("*.partial")))
-
-    def test_website_account_or_device_switch_is_terminal_not_masked_by_prior_mobile_outage(self):
-        for changed_key in ("uid", "device_id"):
-            with self.subTest(changed_key=changed_key):
-                current = [{"uid": "qa-account-a", "device_id": "qa-device-a"}]
-                self.provider.account = types.SimpleNamespace(
-                    load_session=lambda: dict(current[0]),
-                    _session_identity=lambda context: (context.get("uid"), context.get("device_id")))
-                self.sdk.get_video_tracks.side_effect = ProviderError("UPSTREAM_UNAVAILABLE", "controlled primary outage", 502)
-
-                def returned(*_args, **_options):
-                    current[0] = {**current[0], changed_key: "qa-context-b"}
-                    return [playable_track()]
-
-                self.provider.web_search = types.SimpleNamespace(playback_tracks=Mock(side_effect=returned))
-                with self.assertRaises(ProviderError) as caught:
-                    self.provider.source(SERIES, EPISODE)
-                self.assertEqual(caught.exception.code, "ACCOUNT_CHANGED")
-                self.assertFalse(self.downloaded)
-                self.assertFalse(list(self.provider.source_dir.glob("*.mp4")))
 
     def test_terminal_mobile_failures_never_refresh_or_fall_back_to_website(self):
         cases = [(ProviderError("INPUT_INVALID", "controlled input failure", 400), "INPUT_INVALID"),
@@ -482,8 +428,8 @@ class SdkHostContractTests(unittest.TestCase):
         self.assertEqual(self.physical.call_count, 14)
         self.assertEqual(self.signer.call_count, 14)
         paths = [urlsplit(call.args[1]).path for call in self.physical.call_args_list]
-        expected = ["/novel/player/multi_video_model/v1/",
-                    "/novel/player/multi_video_model/player/v1",
+        expected = ["/novel/player/multi_video_model/player/v1",
+                    "/novel/player/multi_video_model/v1/",
                     "/novel/player/video_model/v1/",
                     "/reading/bookapi/video_tab/multi_video_model/v1/",
                     "/reading/bookapi/video_tab/video_model/v1/"]
@@ -529,8 +475,8 @@ class SdkHostContractTests(unittest.TestCase):
             self.assertTrue(caught.exception.empty_model)
             paths = [urlsplit(call.args[1]).path for call in self.physical.call_args_list]
             self.assertEqual(paths, [
-                "/novel/player/multi_video_model/v1/",
                 "/novel/player/multi_video_model/player/v1",
+                "/novel/player/multi_video_model/v1/",
                 "/novel/player/video_model/v1/",
                 "/reading/bookapi/video_tab/video_model/v1/",
             ])
@@ -553,8 +499,8 @@ class SdkHostContractTests(unittest.TestCase):
 
         self.assertEqual(result[VID][0]["main_url"], "https://cdn.example/source-contract.mp4")
         self.assertEqual([urlsplit(call.args[1]).path for call in self.physical.call_args_list], [
-            "/novel/player/multi_video_model/v1/",
             "/novel/player/multi_video_model/player/v1",
+            "/novel/player/multi_video_model/v1/",
             "/novel/player/video_model/v1/",
             "/reading/bookapi/video_tab/multi_video_model/v1/",
         ])

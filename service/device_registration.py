@@ -32,13 +32,13 @@ except ImportError:
 
 REGISTRATION_PROFILE = {
     'aid': '8662', 'app_name': 'novelread', 'package': 'com.phoenix.read',
-    'version_code': '73932', 'version_name': '7.3.9.32', 'update_version_code': '73932',
-    'manifest_version_code': '73932', 'channel': 'update_64', 'device_platform': 'android',
-    'device_type': '25053RT47C', 'device_brand': 'Redmi', 'device_manufacturer': 'Xiaomi',
-    'host_abi': 'arm64-v8a', 'os': 'Android', 'os_version': '16', 'os_api': '36',
-    'resolution': '1280*2772', 'dpi': '520', 'language': 'zh',
-    'rom_version': 'BP2A.250605.031.A3', 'passport-sdk-version': '50561',
-    'user-agent': 'com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)',
+    'version_code': '74732', 'version_name': '7.4.7.32', 'update_version_code': '74732',
+    'manifest_version_code': '74732', 'channel': 'seo_laxin_pc_android', 'device_platform': 'android',
+    'device_type': 'V2364A', 'device_brand': 'vivo', 'device_manufacturer': 'vivo',
+    'host_abi': 'arm64-v8a', 'os': 'Android', 'os_version': '15', 'os_api': '35',
+    'resolution': '1440*2560', 'dpi': '640', 'language': 'zh',
+    'rom_version': 'V417IR release-keys', 'passport-sdk-version': '5051452',
+    'user-agent': 'com.phoenix.read/74732 (Linux; U; Android 15; zh_CN_#Hans; V2364A; Build/V417IR;tt-ok/3.12.13.20)',
     'sdk_version_code': '403024451', 'sdk_target_version': '30',
     'sdk_version': '6.18.0', 'sdk_flavor': 'cnInner', 'git_hash': '30e8a4b',
 }
@@ -170,25 +170,25 @@ class DeviceRegistrar:
                 'aid': int(profile.get('aid') or 8662),
                 'app_name': profile.get('app_name') or 'novelread',
                 'package': profile.get('package') or 'com.phoenix.read',
-                'app_version': profile.get('version_name') or '7.3.9.32',
-                'version_code': int(profile.get('version_code') or 73932),
-                'update_version_code': int(profile.get('update_version_code') or 73932),
-                'manifest_version_code': int(profile.get('manifest_version_code') or 73932),
+                'app_version': profile.get('version_name') or '7.4.7.32',
+                'version_code': int(profile.get('version_code') or 74732),
+                'update_version_code': int(profile.get('update_version_code') or 74732),
+                'manifest_version_code': int(profile.get('manifest_version_code') or 74732),
                 'sdk_version': profile.get('sdk_version') or '6.18.0',
                 'device_platform': profile.get('device_platform') or 'android',
                 'os': 'Android' if str(profile.get('os') or '').lower() == 'android' else profile.get('os') or 'Android',
-                'os_version': profile.get('os_version') or '16',
-                'os_api': int(profile.get('os_api') or 36),
-                'device_model': profile.get('device_type') or '25053RT47C',
-                'device_brand': profile.get('device_brand') or 'Redmi',
-                'device_manufacturer': profile.get('device_manufacturer') or 'Xiaomi',
-                'density_dpi': int(profile.get('dpi') or 520),
+                'os_version': profile.get('os_version') or '15',
+                'os_api': int(profile.get('os_api') or 35),
+                'device_model': profile.get('device_type') or 'V2364A',
+                'device_brand': profile.get('device_brand') or 'vivo',
+                'device_manufacturer': profile.get('device_manufacturer') or 'vivo',
+                'density_dpi': int(profile.get('dpi') or 640),
                 'display_density': 'mdpi',
-                'resolution': str(profile.get('resolution') or '1280*2772').replace('*', 'x'),
+                'resolution': str(profile.get('resolution') or '1440*2560').replace('*', 'x'),
                 'language': profile.get('language') or 'zh',
                 'timezone': 8,
                 'access': profile.get('ac') or 'wifi',
-                'channel': profile.get('channel') or 'update_64',
+                'channel': profile.get('channel') or 'seo_laxin_pc_android',
                 'cdid': seed['cdid'],
                 'openudid': hashlib.sha256((str(installation) + '/openudid').encode()).hexdigest()[:16],
             }
@@ -198,7 +198,7 @@ class DeviceRegistrar:
                 'aid': str(header['aid']), 'app_name': header['app_name'],
             })
             status, response = self.post(url, payload, {'Content-Type': 'application/json; charset=utf-8',
-                                                        'User-Agent': profile.get('user-agent', 'com.phoenix.read/73932')})
+                                                        'User-Agent': profile.get('user-agent', 'com.phoenix.read/74732')})
             return RegistrationResult.from_response(response, http_status=status)
         header = {key: profile[key] for key in ('aid', 'channel', 'package', 'app_name', 'sdk_version',
                   'sdk_flavor', 'git_hash', 'os_version') if key in profile}
@@ -239,7 +239,7 @@ class DeviceRegistrar:
 class CandidateTransport:
     """Read-only probes signed under an explicit immutable candidate snapshot."""
     ALLOWED = frozenset(('/reading/bookapi/bookmall/tab/v', '/novel/player/multi_video_detail/v1/',
-        '/novel/player/multi_video_model/v1/',
+        '/novel/player/multi_video_model/v1/', '/novel/player/multi_video_model/player/v1',
         '/reading/bookapi/video_tab/video_model/v1/', '/reading/user/info/v',
         '/reading/bookapi/read_history/list/v', '/reading/bookapi/bookshelf/video/list/v'))
 
@@ -265,14 +265,13 @@ class CandidateTransport:
         if query and any(key in protected for key in query):
             raise IdentityError('SESSION_VALIDATION_FAILED')
         omitted = {'package', 'user-agent', 'sdk_version', 'sdk_version_code', 'sdk_target_version', 'sdk_flavor', 'git_hash'}
-        use_v5 = self._playback_model_path(path)
+        playback = self._playback_model_path(path)
         values = {**self.sdk.CFG['base_query'], **{key: value for key, value in profile.items() if key not in omitted},
                   **{key: self.candidate[key] for key in ('device_id', 'iid', 'cdid')}, **(query or {})}
-        if use_v5:
-            url = 'https://' + self.sdk.HOST + path + '?' + self._canonical_query(values)
-        else:
-            values['_rticket'] = str(int(time.time() * 1000))
-            url = 'https://' + self.sdk.HOST + path + '?' + urlencode(values)
+        now_ms = int(time.time() * 1000)
+        values['ts'] = str(now_ms // 1000)
+        values['_rticket'] = str(now_ms)
+        url = 'https://' + self.sdk.HOST + path + '?' + urlencode(values)
         headers = dict(self.sdk.CFG.get('session_headers') or {})
         # Never inherit the active account from global request state.
         for key in tuple(headers):
@@ -284,28 +283,26 @@ class CandidateTransport:
             for source, target in (('cookie', 'cookie'), ('token', 'x-tt-token')):
                 if session.get(source):
                     headers[target] = session[source]
+            if playback and headers.get('cookie'):
+                parts = []
+                for part in headers['cookie'].split(';'):
+                    item = part.strip()
+                    if item and not item.lower().startswith('install_id='):
+                        parts.append(item)
+                parts.append('install_id=' + self.candidate['iid'])
+                headers['cookie'] = '; '.join(parts)
         payload = None
         if body is not None:
             encoded = json.dumps(body, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-            if use_v5:
-                # Verified raw JSON playback contract: no gzip and one shared byte buffer.
-                payload = encoded
-                headers['x-ss-stub'] = hashlib.md5(payload).hexdigest().upper()
-            else:
-                payload = gzip.compress(encoded, mtime=0)
-                headers.update({'content-type': 'application/json; charset=utf-8', 'content-encoding': 'gzip',
-                                'x-ss-stub': hashlib.md5(payload).hexdigest().upper()})
+            payload = gzip.compress(encoded, mtime=0)
+            headers.update({'content-type': 'application/json; charset=utf-8', 'content-encoding': 'gzip',
+                            'x-ss-stub': hashlib.md5(payload).hexdigest().upper()})
+        if playback:
+            apply_headers = getattr(self.sdk, '_apply_playback_request_headers', None)
+            if callable(apply_headers):
+                apply_headers(headers, path, now_ms)
         try:
-            if use_v5:
-                apply_headers = getattr(self.sdk, '_apply_playback_request_headers', None)
-                if callable(apply_headers):
-                    apply_headers(headers, path)
-                proof = self.sdk.sign_v5(url, headers, payload)
-                url = proof['url']
-                headers.update(proof['headers'])
-            else:
-                headers.update(self.sdk.sign(url, headers, payload))
-            headers.pop('accept-encoding', None)
+            headers.update(self.sdk.sign(url, headers, payload))
             response = self.sdk.http_request(method, url, data=payload, headers=headers,
                                              timeout=(5, 15), allow_redirects=False)
             if response.status_code != 200:
@@ -439,14 +436,18 @@ class CandidateValidator:
             model_body = {
                 'biz_param': {
                     'detail_page_version': 0, 'device_level': 3, 'disable_digg_stat': False,
+                    'disable_video_relate_book': False,
                     'need_all_video_definition': True, 'need_mp4_align': False,
-                    'use_os_player': False, 'use_server_dns': False, 'video_platform': 1024,
+                    'use_os_player': False, 'use_server_dns': True,
+                    'use_server_dns_scene': 'cold_start_stage', 'video_platform': 1024,
                 },
                 'mixed_video_id_map': {str(content_type): [vid]},
+                'dr_scene': 'player',
             }
             model = None
             try:
-                result = read('POST', '/novel/player/multi_video_model/v1/', body=model_body)
+                result = read('POST', '/novel/player/multi_video_model/player/v1',
+                              body=model_body, session=session)
                 model = _candidate_video_model(result, vid)
             except Exception:
                 model = None

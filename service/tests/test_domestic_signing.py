@@ -31,6 +31,15 @@ def v5_namespace(namespace):
 def functions(file,names,namespace):
     tree=ast.parse(file.read_text(encoding='utf-8'))
     names=set(names)
+    for node in tree.body:
+        if (isinstance(node,ast.Assign) and len(node.targets)==1
+                and isinstance(node.targets[0],ast.Name)
+                and node.targets[0].id in {
+                    '_PLAYBACK_MODEL_QUERY_PATHS','_PLAYBACK_QUERY_KEYS','_PLAYBACK_QUERY_PATHS'}):
+            try:
+                namespace.setdefault(node.targets[0].id,ast.literal_eval(node.value))
+            except (ValueError,TypeError):
+                pass
     if names & {'_api_once', 'build_url'}:
         names.update({'identity_snapshot', 'identity_query'})
     if 'get_video_tracks' in names:
@@ -78,7 +87,11 @@ class SigningTests(unittest.TestCase):
         self.adapter=Mock();self.adapter.post.side_effect=post
         self.http=Mock(return_value=self.response)
         def build_url(path,*args,**kwargs):
-            return 'https://reading.snssdk.com'+path+'?device_id=1234567890123456'
+            url='https://reading.snssdk.com'+path+'?device_id=1234567890123456'
+            if kwargs.get('include_ticket',True):
+                now=int(kwargs.get('now_ms') or time.time()*1000)
+                url+=f'&ts={now//1000}&_rticket={now}'
+            return url
         self.namespace=v5_namespace(functions(ROOT/'service/vendor/hongguo.py',{'sign','sign_v5','_api_once'},{
             'base64':base64,'gzip':gzip,'hashlib':hashlib,'json':json,'time':time,
             'SIGN_SERVERS':['http://127.0.0.1:1'],'SIGN_TOKEN':TEST_SIGN_TOKEN,
@@ -91,80 +104,82 @@ class SigningTests(unittest.TestCase):
             'RiskControlError':type('RiskControlError',(Exception,),{}),
             'AuthExpiredError':type('AuthExpiredError',(Exception,),{})}))
 
-    def test_playback_uses_v5_signer_with_the_exact_compressed_body(self):
+    def test_playback_uses_native_signer_with_the_exact_compressed_body(self):
         body={'dr_scene':'player','mixed_video_id_map':{'1004':['12345678']}}
         self.namespace['_api_once']('POST','/novel/player/multi_video_model/player/v1',body,None)
         sent=self.http.call_args.kwargs
-        signer_url,payload=self.sign_posts[-1]
-        self.assertTrue(signer_url.endswith('/sign-v5'))
+        signer_url,payload,headers=self.local_sign_requests[-1]
+        self.assertTrue(signer_url.endswith('/sign'))
         self.assertEqual(base64.b64decode(payload['body_base64']),sent['data'])
         self.assertEqual(json.loads(gzip.decompress(sent['data'])),body)
         self.assertEqual(sent['headers']['content-encoding'],'gzip')
         self.assertEqual(sent['headers']['x-ss-stub'],hashlib.md5(sent['data']).hexdigest().upper())
-        self.assertEqual(sent['headers']['x-ss-req-ticket'],'1800000000003')
-        self.assertTrue(sent['headers']['x-medusa'])
+        self.assertEqual(sent['headers']['x-ss-req-ticket'],payload['url'].split('_rticket=')[-1])
+        self.assertTrue(sent['headers']['X-Gorgon'])
+        self.assertEqual(headers.get('Authorization'),'Bearer '+TEST_SIGN_TOKEN)
 
     def test_signs_the_exact_compressed_bytes_sent_to_the_player_route(self):
-        self.test_playback_uses_v5_signer_with_the_exact_compressed_body()
+        self.test_playback_uses_native_signer_with_the_exact_compressed_body()
 
-    def test_verified_raw_multi_model_route_signs_raw_json_and_v5_headers(self):
+    def test_player_route_uses_gzip_body_and_current_mobile_headers(self):
         body={'biz_param':{'detail_page_version':0,'device_level':3,'disable_digg_stat':False,
               'need_all_video_definition':True,'need_mp4_align':False,'use_os_player':False,
               'use_server_dns':False,'video_platform':1024},'mixed_video_id_map':{'1004':['12345678']}}
         self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',body,None)
         sent=self.http.call_args.kwargs
-        signer_url,signed=self.sign_posts[-1]
-        self.assertTrue(signer_url.endswith('/sign-v5'))
-        self.assertEqual(set(signed['headers']),{'x-ss-stub'})
-        self.assertEqual(base64.b64decode(signed['body_base64']),sent['data'])
-        self.assertEqual(self.http.call_args.args[1],
-            'https://reading.snssdk.com/novel/player/multi_video_model/v1/?device_id=1234567890123456'
-            '&ts=1800000000&_rticket=1800000000003')
-        self.assertEqual(json.loads(sent['data'].decode('utf-8')),body)
-        self.assertNotIn('content-encoding',sent['headers'])
+        signer_url,payload,_headers=self.local_sign_requests[-1]
+        self.assertTrue(signer_url.endswith('/sign'))
+        self.assertEqual(payload['headers']['x-ss-stub'],sent['headers']['x-ss-stub'])
+        self.assertEqual(base64.b64decode(payload['body_base64']),sent['data'])
+        self.assertTrue(self.http.call_args.args[1].startswith(
+            'https://reading.snssdk.com/novel/player/multi_video_model/v1/?device_id=1234567890123456&ts='))
+        self.assertEqual(json.loads(gzip.decompress(sent['data'])),body)
+        self.assertEqual(sent['headers']['content-encoding'],'gzip')
         self.assertEqual(sent['headers']['x-ss-stub'],hashlib.md5(sent['data']).hexdigest().upper())
         for key,value in {
             'accept':'application/json; charset=utf-8,application/x-protobuf',
-            'content-type':'application/json; charset=UTF-8',
-            'x-xs-from-web':'0','x-tt-request-tag':'t=0;n=0','sdk-version':'2',
-            'passport-sdk-version':'50561','x-vc-bdturing-sdk-version':'3.7.2.cn','x-tt-dt':'',
+            'accept-encoding':'gzip',
+            'content-type':'application/json; charset=utf-8',
+            'x-xs-from-web':'0','sdk-version':'2',
+            'passport-sdk-version':'5051452','x-vc-bdturing-sdk-version':'4.0.3.cn',
+            'x-tt-store-region':'cn-sc','x-tt-store-region-src':'uid','lc':'101',
         }.items():
             self.assertEqual(sent['headers'][key],value)
-        self.assertEqual(sent['headers']['x-ss-req-ticket'],'1800000000003')
-        self.assertEqual(sent['headers']['x-khronos'],'1800000000')
+        self.assertRegex(sent['headers']['x-reading-request'],r'^\d{13}-\d{9}$')
+        self.assertNotIn('x-tt-request-tag',sent['headers'])
+        self.assertNotIn('x-tt-dt',sent['headers'])
+        self.assertEqual(sent['headers']['x-ss-req-ticket'],payload['url'].split('_rticket=')[-1])
 
-    def test_playback_signer_never_receives_session_credentials(self):
+    def test_playback_signer_receives_current_install_cookie_not_stale_install_id(self):
         self.namespace['session_loader']=lambda:{'cookie':'fixture-cookie','token':'fixture-'+'session'}
+        self.namespace['committed_identity_loader']=lambda:{
+            'device_id':'1234567890123456','iid':'2345678901234567','protocol_profile':{}}
         self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',{'fixture':True},None)
-        _url,payload=self.sign_posts[-1]
-        self.assertEqual(payload['headers'],{'x-ss-stub':hashlib.md5(b'{"fixture":true}').hexdigest().upper()})
-        self.assertNotIn('fixture-cookie',json.dumps(payload))
-        self.assertNotIn('fixture-session',json.dumps(payload))
+        sent=self.http.call_args.kwargs
+        cookie=sent['headers']['cookie']
+        self.assertIn('fixture-cookie',cookie)
+        self.assertIn('install_id=2345678901234567',cookie)
+        self.assertIn('session',sent['headers']['x-tt-token'])
+        _url,payload,_headers=self.local_sign_requests[-1]
+        self.assertEqual(payload['headers']['x-ss-stub'],sent['headers']['x-ss-stub'])
 
-    def test_playback_signer_failure_is_explicit_and_never_falls_back_to_old_signer(self):
+    def test_playback_native_signer_failure_is_explicit_and_never_sends_http(self):
         def fail(url,**_kwargs):
-            if url.endswith('/sign-v5'):
-                self.sign_posts.append((url,{}))
-                raise OSError('fixture unavailable')
-            raise AssertionError('legacy signer must not be called for playback')
+            self.sign_posts.append((url,{}))
+            raise OSError('fixture unavailable')
         self.adapter.post.side_effect=fail
-        with self.assertRaisesRegex(V5SigningError,'unavailable'):
+        with self.assertRaisesRegex(RuntimeError,'unavailable'):
             self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',{'fixture':True},None)
         self.http.assert_not_called()
         self.assertEqual(len(self.sign_posts),1)
+        self.assertTrue(self.sign_posts[0][0].endswith('/sign'))
 
-    def test_playback_signer_rejects_ticket_mismatch_before_sending_http(self):
-        def post(url,**kwargs):
-            payload=kwargs['json'];body=base64.b64decode(payload['body_base64'])
-            result=v5_response(payload['url'],body)
-            result['headers']['x-ss-req-ticket']='1800000000004'
-            response=Mock();response.json.return_value=result
-            self.sign_posts.append((url,payload))
-            return response
-        self.adapter.post.side_effect=post
-        with self.assertRaisesRegex(V5SigningError,'invalid response'):
-            self.namespace['_api_once']('POST','/novel/player/multi_video_model/v1/',{'fixture':True},None)
-        self.http.assert_not_called()
+    def test_playback_never_uses_portable_v5_signer(self):
+        self.namespace['_api_once']('POST','/novel/player/multi_video_model/player/v1',
+                                    {'fixture':True},None)
+        self.assertEqual(self.sign_posts,[])
+        self.assertEqual(len(self.local_sign_requests),1)
+        self.assertTrue(self.local_sign_requests[0][0].endswith('/sign'))
 
     def test_v5_request_validation_rejects_noncanonical_or_duplicate_query(self):
         self.adapter.post.reset_mock()
@@ -672,12 +687,12 @@ class PlaybackQueryTests(unittest.TestCase):
         url = self.build({'aid': '8662', 'version_code': '73932'}, now_ms=1234567)
         self.assertTrue(url.endswith('&ts=1234&_rticket=1234567'))
 
-    def test_playback_query_encoding_matches_mobile_encodeURIComponent(self):
+    def test_playback_query_restricts_keys_and_encodes_resolution(self):
         url = self.build({'resolution': '1280*2772', 'note': "!*'()"})
         self.assertIn('resolution=1280*2772', url)
-        self.assertIn('note=%21*%27%28%29', url)
+        self.assertNotIn('note=', url)
 
-    def test_playback_base_url_omits_ticket_until_v5_tuning(self):
+    def test_playback_base_url_omits_ticket_when_requested(self):
         namespace = functions(ROOT/'service/vendor/hongguo.py', {'build_url'}, {
             'CFG': {'base_query': {'aid': '8662', 'version_code': '73932', 'resolution': '1280*2772'}}, '_pool': None,
             'HOST': 'model-0.example',
@@ -687,7 +702,7 @@ class PlaybackQueryTests(unittest.TestCase):
         url = namespace['build_url']('/novel/player/multi_video_model/v1/', include_ticket=False,
                                      canonical_query=True)
         self.assertEqual(url, 'https://model-0.example/novel/player/multi_video_model/v1/'
-                              '?aid=8662&version_code=73932&resolution=1280*2772&manifest_version_code=73932')
+                              '?aid=8662&version_code=73932&manifest_version_code=73932&resolution=1280*2772')
 
 
 class ModelRouteTests(unittest.TestCase):
@@ -702,18 +717,21 @@ class ModelRouteTests(unittest.TestCase):
             'UpstreamResponseError':upstream,
             '_HQEmptyResponse':type('EmptyResponse',(),{'status_code':200,'content':b''})})
 
-    def test_verified_raw_multi_model_is_selected_for_the_requested_video_only(self):
+    def test_captured_player_route_is_primary_and_selected_for_the_requested_video_only(self):
         vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
         api=Mock(return_value={'data':{'1004':{vid:{'video_model':json.dumps(model)},'87654321':{'video_model':json.dumps(model)}}}})
         namespace=self.namespace(api)
         result=namespace['get_video_tracks']([vid],force=True)
         self.assertEqual(set(result),{vid});api.assert_called_once()
-        self.assertEqual(api.call_args.args,('POST','/novel/player/multi_video_model/v1/'))
+        self.assertEqual(api.call_args.args,('POST','/novel/player/multi_video_model/player/v1'))
         self.assertEqual(api.call_args.kwargs['body']['mixed_video_id_map'],{'1004':[vid]})
+        self.assertEqual(api.call_args.kwargs['body']['dr_scene'],'player')
         self.assertEqual(api.call_args.kwargs['body']['biz_param'],{
             'detail_page_version':0,'device_level':3,'disable_digg_stat':False,
+            'disable_video_relate_book':False,
             'need_all_video_definition':True,'need_mp4_align':False,'use_os_player':False,
-            'use_server_dns':False,'video_platform':1024})
+            'use_server_dns':True,'use_server_dns_scene':'cold_start_stage',
+            'video_platform':1024})
 
     def test_v5_signer_failure_is_fatal_and_does_not_scan_fallback_contracts(self):
         api=Mock(side_effect=V5SigningError('Owned V5 signing service is unavailable'))
@@ -742,8 +760,8 @@ class ModelRouteTests(unittest.TestCase):
         result=namespace['get_video_tracks']([vid],force=True,content_type='comic_series')
         self.assertEqual(result[vid][0]['main_url'],'https://cdn.example/video.mp4')
         paths=[call.args[1] for call in api.call_args_list]
-        self.assertEqual(paths,['/novel/player/multi_video_model/v1/',
-                                '/novel/player/multi_video_model/player/v1',
+        self.assertEqual(paths,['/novel/player/multi_video_model/player/v1',
+                                '/novel/player/multi_video_model/v1/',
                                 '/novel/player/video_model/v1/'])
         self.assertEqual(api.call_args.kwargs['body'],{
             'video_id':vid,'content_type':1004,'biz_param':{

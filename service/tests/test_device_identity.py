@@ -8,6 +8,7 @@ import json
 import io
 import multiprocessing
 import os
+import requests
 import sys
 import tempfile
 import threading
@@ -99,6 +100,27 @@ class DeviceIdentityTests(unittest.TestCase):
         self.assertEqual(len(self.registrations), 2)
         self.assertEqual(first.status()["phase"], "committed")
 
+    def test_registration_persists_klink_egdi_for_followup_requests(self):
+        directory = self.root / "klink"
+        token = "K" * 56
+
+        def register(seed):
+            return RegistrationResult.from_response(
+                {"device_id": "6011", "install_id": "6101", "klink_egdi": token},
+                http_status=200)
+
+        committed = DeviceIdentityStore(directory).ensure_identity(register)
+        self.assertEqual(token, committed["klink_egdi"])
+        reloaded = DeviceIdentityStore(directory).ensure_identity(register)
+        self.assertEqual(token, reloaded["klink_egdi"])
+        record = json.loads((directory / "desktop-device.json").read_text(encoding="utf-8"))
+        self.assertEqual(token, record["klink_egdi"])
+        with self.assertRaises(IdentityError) as failure:
+            RegistrationResult.from_response(
+                {"device_id": "6011", "install_id": "6101", "klink_egdi": "bad\nvalue"},
+                http_status=200)
+        self.assertEqual(failure.exception.code, "REGISTRATION_REJECTED")
+
     def legacy(self, directory):
         directory.mkdir(parents=True, exist_ok=True)
         previous = {"device_id": "401", "iid": "501", "cdid": str(uuid.uuid4()),
@@ -185,7 +207,7 @@ class DeviceIdentityTests(unittest.TestCase):
         vendor = types.ModuleType('vendor')
         vendor.__path__ = [str(service / 'vendor')]
         vendor.hongguo = types.SimpleNamespace(_API_HOSTS=())
-        modules = {'vendor': vendor, 'vendor.hongguo': vendor.hongguo, 'requests': Mock()}
+        modules = {'vendor': vendor, 'vendor.hongguo': vendor.hongguo, 'requests': requests}
         with patch.object(sys, 'path', [str(service), *sys.path]), patch.dict(os.environ), \
                 patch.dict(sys.modules, modules):
             sys.modules.pop('vendor.desktop_account', None)
@@ -339,8 +361,40 @@ class DeviceIdentityTests(unittest.TestCase):
         self.assertEqual(active['device_id'], original['device_id'])
         self.assertEqual(active['protocol_profile'], old_profile)
         migration = json.loads(store.path.read_text(encoding='utf-8'))['identity_state']
-        self.assertEqual(migration['registry_revision'], 2)
+        self.assertEqual(migration['registry_revision'], 3)
         self.assertEqual(migration['migrated_from_revision'], 1)
+
+        committed = store.ensure_identity(self.register, lambda candidate: True,
+                                          require_session_validation=True)
+        self.assertEqual(len(self.registrations), 2)
+        self.assertNotEqual(committed['device_id'], original['device_id'])
+        self.assertNotEqual(committed['iid'], original['iid'])
+        self.assertEqual(committed['protocol_profile'], new_profile)
+        self.assertEqual(committed['normal_session_id'], original['normal_session_id'])
+        self.assertEqual(committed['cold_start_session_id'], original['cold_start_session_id'])
+        repeated = DeviceIdentityStore(directory, profile=new_profile).ensure_identity(self.register)
+        self.assertEqual(repeated['device_id'], committed['device_id'])
+        self.assertEqual(len(self.registrations), 2)
+
+    def test_revision_two_identity_rotates_to_revision_three_once(self):
+        directory = self.root / 'revision-two-migration'
+        old_profile = {'version_code': '73932', 'version_name': '7.3.9.32'}
+        original = DeviceIdentityStore(directory, profile=old_profile).ensure_identity(self.register)
+        record = json.loads(DeviceIdentityStore(directory).path.read_text(encoding='utf-8'))
+        record['identity_state']['registry_revision'] = 2
+        payload = self.reseal(record)
+        (directory / 'desktop-device.json').write_bytes(payload)
+        (directory / 'desktop-device.json.bak').write_bytes(payload)
+
+        new_profile = {'version_code': '74732', 'version_name': '7.4.7.32',
+                       'channel': 'seo_laxin_pc_android'}
+        store = DeviceIdentityStore(directory, profile=new_profile)
+        store.prepare(require_session_validation=True)
+        self.assertEqual(store.status()['phase'], 'pending_registration')
+        self.assertEqual(store.active_identity()['device_id'], original['device_id'])
+        migration = json.loads(store.path.read_text(encoding='utf-8'))['identity_state']
+        self.assertEqual(migration['registry_revision'], 3)
+        self.assertEqual(migration['migrated_from_revision'], 2)
 
         committed = store.ensure_identity(self.register, lambda candidate: True,
                                           require_session_validation=True)

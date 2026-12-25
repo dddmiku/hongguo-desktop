@@ -32,7 +32,7 @@ async function clearProfile(){
 await clearProfile();
 await mkdir(profile,{recursive:true});
 await writeFile(owner,JSON.stringify({kind:ownerKind}));
-for(const name of ['account-session.dpapi','desktop-device.json','web-session.dpapi']){
+for(const name of ['account-session.dpapi','desktop-device.json']){
   const source=path.join(process.env.APPDATA,'红果桌面',name);
   if(existsSync(source))await copyFile(source,path.join(profile,name));
 }

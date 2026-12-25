@@ -7,12 +7,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
-import hashlib
 import re
 import threading
 import time
 import requests
-from urllib.parse import urlsplit
 import network
 from rank_metadata import season_summary
 
@@ -20,11 +18,6 @@ ORIGIN='https://hongguoduanju.com'
 
 class WebSearchError(RuntimeError):
     pass
-
-class WebPlaybackError(RuntimeError):
-    def __init__(self,code,message):
-        self.code=code
-        super().__init__(message)
 
 class OfficialWebSearch:
     _SNAPSHOT_TTL=60
@@ -38,18 +31,6 @@ class OfficialWebSearch:
         self._snapshots=OrderedDict()
         self._snapshot_sequence=0
         self._snapshot_active={}
-        self._play_info_denied={}
-        self._force_fallback=False
-        self.last_play_info_denied=False
-
-    def set_fallback_first(self, enabled=True):
-        self._force_fallback=bool(enabled)
-
-    def reset_fallback_state(self):
-        with self._snapshot_lock:
-            self._play_info_denied.clear()
-            self._force_fallback=False
-            self.last_play_info_denied=False
 
     def _get(self,path,query):
         query=str(query or '').strip()
@@ -104,7 +85,6 @@ class OfficialWebSearch:
                            'intro':str(video.get('series_intro') or '')[:2000],
                            'category':video.get('category') or [],'score':video.get('score') or ''})
         return result
-
     def _prune_snapshots(self,now):
         for query,state in list(self._snapshots.items()):
             self._prune_sources(state,now)
@@ -269,77 +249,3 @@ class OfficialWebSearch:
                 label=chinese(number) if use_chinese else str(number)
                 if not probe(base_query+'第'+label+'季'):return result
         return result
-
-    def playback_tracks(self,vid,series_id,episode,quality,cancelled=None,*,session=None):
-        """Read this exact episode; anonymous web denial does not prove app entitlement."""
-        if not re.fullmatch(r'\d{8,24}',str(vid)) or not re.fullmatch(r'\d{8,24}',str(series_id)):
-            raise ValueError('播放参数不正确')
-        def check():
-            if cancelled and cancelled():raise WebPlaybackError('MEDIA_CANCELLED','已取消播放准备')
-        credentials=session or {}
-        headers={'User-Agent':'Mozilla/5.0','Referer':ORIGIN+'/player/'+str(series_id),'Origin':ORIGIN}
-        if credentials.get('cookie'):headers['Cookie']=credentials['cookie']
-        if credentials.get('token'):headers['x-tt-token']=credentials['token']
-        for item in str(credentials.get('cookie') or '').split(';'):
-            name,_,value=item.strip().partition('=')
-            if name=='passport_csrf_token':headers['x-tt-passport-csrf-token']=value
-        cred_key=hashlib.sha256(f"{credentials.get('cookie') or ''}\0{credentials.get('token') or ''}".encode('utf-8')).hexdigest()
-        with self._snapshot_lock:
-            prefer_fallback=self._force_fallback or self._play_info_denied.get(cred_key,0.0)>time.monotonic()
-        paths=('/api/video/protected/fallback-play-info','/api/video/protected/play-info') if prefer_fallback else ('/api/video/protected/play-info','/api/video/protected/fallback-play-info')
-        tracks=[];seen=set()
-        play_info_unusable=False
-        for path in paths:
-            check()
-            is_play_info=path.endswith('/play-info')
-            tracks_before=len(tracks)
-            body={'item_id':str(vid)}
-            if path.endswith('/play-info'):body.update(series_id=str(series_id),definition=quality if quality!='auto' else '720p')
-            try:
-                client=requests.Session();network.configure_session(client)
-                with client:
-                    response=client.post(ORIGIN+path,params={'aid':'8662'},json=body,headers=headers,timeout=(4,8),allow_redirects=False)
-                # The anonymous website route can reject this desktop request
-                # for web-session, anti-bot or client-policy reasons. A generic
-                # HTTP 401/403 does not establish that this episode is locked
-                # in the user's signed-in mobile app.
-                if response.status_code in (401,403):
-                    continue
-                if response.status_code!=200 or len(response.content)>1024*1024:continue
-                value=response.json();check()
-                if not isinstance(value,dict) or value.get('base_resp',{}).get('StatusCode') not in (None,0):continue
-                playable=value.get('legacy_play_info') or value
-                if not isinstance(playable,dict):continue
-                address=str(playable.get('main_url') or '')
-                parsed=urlsplit(address)
-                host=parsed.hostname or ''
-                # Authorization stays within official search/playback and first-party VOD hosts.
-                if parsed.scheme!='https' or parsed.username or parsed.password or not any(
-                    host==domain or host.endswith('.'+domain) for domain in ('qznovelvod.com','snssdk.com','bytevod.com','bytedance.com','douyinvod.com','bytecdn.cn')):continue
-                try:
-                    dimensions=[int(playable.get(key) or 0) for key in ('width','height')]
-                    dimensions=[value for value in dimensions if value>0]
-                    short=min(dimensions) if dimensions else 0
-                    actual=360 if short<=360 else 480 if short<=480 else 540 if short<=540 else 720 if short<=720 else 1080
-                except (ValueError,TypeError):actual=720
-                if address not in seen:
-                    seen.add(address)
-                    tracks.append({'video_meta':{'definition':str(actual)+'p','codec_type':'h264','size':0},
-                         'main_url':address,'encrypt_info':{'encrypt':False},'_official_channel':'website'})
-            except (requests.RequestException,ValueError,TypeError):continue
-            finally:
-                if is_play_info and len(tracks)==tracks_before:
-                    play_info_unusable=True
-            if tracks and prefer_fallback and path.endswith('/fallback-play-info'):
-                break
-        check()
-        if tracks:
-            with self._snapshot_lock:
-                if not prefer_fallback:
-                    if play_info_unusable:
-                        self._play_info_denied[cred_key]=time.monotonic()+180.0
-                    else:
-                        self._play_info_denied.pop(cred_key,None)
-                self.last_play_info_denied=bool(play_info_unusable or prefer_fallback)
-            return tracks
-        raise WebPlaybackError('WEB_PLAYBACK_UNAVAILABLE','官网播放线路暂时不可用，请重试当前集')

@@ -11,7 +11,6 @@ import requests
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'service'))
 from provider import Provider,ProviderError
-from web_search import OfficialWebSearch, WebPlaybackError
 from vendor.safeguards import AuthExpiredError, RiskControlError
 
 def track(url,definition='1080p',**backups):
@@ -216,81 +215,40 @@ class PlaybackChannelTests(unittest.TestCase):
         self.assertEqual(retry.read_bytes(), b'new-source')
         self.provider.release_source(retry)
 
-    def test_official_website_rescues_unavailable_mobile_model_for_the_same_episode(self):
-        self.sdk.get_video_tracks.side_effect=RuntimeError('controlled unavailable mobile model')
-        website=types.SimpleNamespace(playback_tracks=Mock(return_value=[self.fresh]))
-        self.provider.web_search=website
-        source=self.provider.source('12345678',54)
-        self.assertTrue(source.is_file())
-        self.assertEqual(self.sdk.get_video_tracks.call_count,2)
-        self.assertEqual(self.sdk.get_video_tracks.call_args.kwargs,{'force':True})
-        website.playback_tracks.assert_called_once()
-        self.assertEqual(website.playback_tracks.call_args.args[:4],('23456789','12345678',54,'auto'))
-        self.assertEqual(self.urls,['https://backup.example/fresh.mp4'])
+    def test_unavailable_app_model_never_calls_a_legacy_website_object(self):
+        self.sdk.get_video_tracks.side_effect = RuntimeError('controlled unavailable mobile model')
+        website = types.SimpleNamespace(
+            playback_tracks=Mock(side_effect=AssertionError('website playback is removed')))
+        self.provider.web_search = website
 
-    def test_website_gets_download_budget_after_mobile_channels_and_refresh_are_dead(self):
-        self.sdk.get_video_tracks.return_value={'23456789':[track('https://cdn.example/expired-main.mp4',
-            backup_url_1='https://cdn.example/expired-backup.mp4',backup_url='https://cdn.example/expired-more.mp4')]}
-        self.provider.web_search=types.SimpleNamespace(playback_tracks=Mock(return_value=[self.fresh]))
-        source=self.provider.source('12345678',54)
-        self.assertTrue(source.is_file());self.assertLessEqual(len(self.urls),6)
-        self.assertIn('https://backup.example/fresh.mp4',self.urls)
-        self.provider.web_search.playback_tracks.assert_called_once()
+        with self.assertRaises(ProviderError) as caught:
+            self.provider.source('12345678', 54)
 
-    def test_website_http_denial_is_not_reported_as_an_episode_permission_failure(self):
-        self.sdk.get_video_tracks.side_effect=RuntimeError('controlled mobile outage')
-        self.provider.web_search=OfficialWebSearch()
-        responses=[]
-        for _ in range(2):
-            response=Mock(status_code=403,content=b'bounded',json=Mock(return_value={'error':'browser_access_denied'}))
-            responses.append(response)
-        client=Mock();client.__enter__=Mock(return_value=client);client.__exit__=Mock(return_value=False)
-        client.post.side_effect=responses
-        with patch('web_search.requests.Session',return_value=client),self.assertRaises(ProviderError) as caught:
-            self.provider.source('12345678',54)
-        self.assertEqual(caught.exception.code,'UPSTREAM_UNAVAILABLE')
-        self.assertNotIn('权限',caught.exception.message)
-        self.assertEqual(client.post.call_count,2)
-        self.assertFalse(self.urls);self.assertFalse(list(self.provider.source_dir.glob('*.mp4')))
-        # If mobile model calls succeeded without a concrete failure cause, a
-        # failed website channel must still report its own safe error code.
-        self.sdk.get_video_tracks.reset_mock(side_effect=True)
-        self.sdk.get_video_tracks.return_value={'23456789':[track(None)]}
-        client.post.reset_mock(side_effect=True)
-        client.post.side_effect=[Mock(status_code=403,content=b'bounded',
-            json=Mock(return_value={'error':'browser_access_denied'})) for _ in range(2)]
-        with patch('web_search.requests.Session',return_value=client),self.assertRaises(ProviderError) as no_primary:
-            self.provider.source('12345678',54)
-        self.assertEqual(no_primary.exception.code,'MEDIA_WEB_UNAVAILABLE')
-        self.assertNotIn('权限',no_primary.exception.message)
-        self.assertEqual(self.sdk.get_video_tracks.call_count,2)
-        self.assertEqual(client.post.call_count,2)
-        self.assertFalse(self.urls);self.assertFalse(list(self.provider.source_dir.glob('*.mp4')))
-
-    def test_legacy_website_restricted_signal_is_not_trusted_as_mobile_entitlement(self):
-        self.sdk.get_video_tracks.side_effect=RuntimeError('controlled mobile outage')
-        self.provider.web_search=types.SimpleNamespace(playback_tracks=Mock(side_effect=
-            WebPlaybackError('WEB_PLAYBACK_RESTRICTED','unverified website rejection')))
-        with self.assertRaises(ProviderError) as caught:self.provider.source('12345678',54)
-        self.assertEqual(caught.exception.code,'UPSTREAM_UNAVAILABLE')
-        self.assertNotIn('权限',caught.exception.message)
-
-    def test_web_account_switch_discards_the_previous_accounts_playback_source(self):
-        self.sdk.get_video_tracks.side_effect=RuntimeError('controlled mobile outage')
-        current=[{'uid':'first','cookie':'synthetic-account-context'}]
-        account=types.SimpleNamespace(load_session=lambda:dict(current[0]),_session_identity=lambda session:session.get('uid',''))
-        self.provider.account=account
-        def returned(*args,**options):current[0]={'uid':'second'};return[self.fresh]
-        self.provider.web_search=types.SimpleNamespace(playback_tracks=Mock(side_effect=returned))
-        with self.assertRaises(ProviderError) as caught:self.provider.source('12345678',54)
-        self.assertEqual(caught.exception.code,'ACCOUNT_CHANGED')
+        self.assertEqual(caught.exception.code, 'UPSTREAM_UNAVAILABLE')
+        self.assertEqual(self.sdk.get_video_tracks.call_count, 2)
+        self.assertEqual(self.sdk.get_video_tracks.call_args.kwargs, {'force': True})
+        website.playback_tracks.assert_not_called()
         self.assertFalse(self.urls)
+        self.assertFalse(list(self.provider.source_dir.glob('*.mp4')))
 
-    def test_website_error_details_and_upstream_credentials_never_enter_the_ui(self):
-        self.sdk.get_video_tracks.side_effect=RuntimeError('controlled mobile outage')
-        self.provider.web_search=types.SimpleNamespace(playback_tracks=Mock(side_effect=WebPlaybackError('unexpected','synthetic-sensitive-value')))
-        with self.assertRaises(ProviderError) as caught:self.provider.source('12345678',54)
-        self.assertNotIn('synthetic-sensitive-value',str(caught.exception))
-        self.assertEqual(caught.exception.code,'UPSTREAM_UNAVAILABLE')
+    def test_app_model_refresh_gets_the_remaining_download_budget_without_website(self):
+        stale = track('https://cdn.example/expired-main.mp4',
+            backup_url_1='https://cdn.example/expired-backup.mp4',
+            backup_url='https://cdn.example/expired-more.mp4')
+        self.sdk.get_video_tracks.side_effect = [
+            {'23456789': [stale]},
+            {'23456789': [self.fresh]},
+        ]
+        website = types.SimpleNamespace(
+            playback_tracks=Mock(side_effect=AssertionError('website playback is removed')))
+        self.provider.web_search = website
+
+        source = self.provider.source('12345678', 54)
+
+        self.assertTrue(source.is_file())
+        self.assertLessEqual(len(self.urls), 6)
+        self.assertIn('https://backup.example/fresh.mp4', self.urls)
+        self.assertEqual(self.sdk.get_video_tracks.call_count, 2)
+        website.playback_tracks.assert_not_called()
 
 if __name__=='__main__':unittest.main()
