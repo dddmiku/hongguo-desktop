@@ -1,3 +1,15 @@
+# 1.5.48 在线更新主动广播验收
+
+2026-12-26（Asia/Shanghai），Windows 10 x64，构建提交 `e4c723ff97c0ef557614f741dbf61ddc9f5a8e0b`。
+
+- `npm run verify`：类型检查通过，**62 个测试文件 / 724 项通过**（新增 15 分钟调度、每版本一次通知、跨重启去重、更高版本再次通知与启动补发回归）；`node tools/qa-page-layout.mjs`：**24 个视图全部 overflow=[]、collisions=0、clipped=[]**。
+- 在线广播：运行期约每 15 分钟条件检查静态 `latest.json`，发现新版后等待 1 小时复查后续版本，网络恢复后 15–30 秒补查；沿用 ETag / Last-Modified、直连↔代理换线与失败/限流退避。每个版本只通知一次并写入 `update-check-state.json`，窗口在前台时页内提示，隐藏/最小化/未聚焦时发 Windows 系统通知；通知点击恢复窗口，播放中不切走页面。不会静默下载或安装。
+- 热更新与播放回归：`release/hongguo-hot-1.5.48.zip` 为 **2,402,903 字节**，SHA-256 **`87608b0b89cf459b97c5f19c70a10894a9f789f00ebfcb8358fbaf810d34a8c4`**；`node tools/qa-hot-update.mjs` **5/5 通过**；`node tools/qa-release-playback-smoke.mjs --exe=...` 通过匿名真实起播、两集 3× 连续解码、自然切集、无终止错误与无云进度上传。
+- 最终安装器 `release/hongguo-1.5.48-setup.exe` 为 **268,098,738 字节**，SHA-256 **`ed2f0a6ce100a9aa717d28408773c86811cf5bc8749220cae72c4d68c33a4357`**；`tools/publish.py check` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 发布复验：`tools/verify-current-release.py` 通过，`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`、`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.48 。
+- 本机正式热更新：未强杀正在运行的正式客户端，原子写入 `%APPDATA%\红果桌面\hot\current.json` 指向 `1.5.48-87608b0b89cf`；`previous.json` 保留 `1.5.47` 单槽回滚目标，新版本目录 104 个文件通过逐文件摘要校验，下次正常重启生效。
+- 边界：未重启正式客户端；1.5.47 及更早版本仍使用旧 6 小时调度，需先升级到 1.5.48 一次，后续新版才按 15 分钟在线广播。
+
 # 1.5.47 运行时播放线路追踪与官方更新适配验收
 
 2026-12-26（Asia/Shanghai），Windows 10 x64，构建提交 `e43da292f5a5c573d712f909955faa942476eef7`。
