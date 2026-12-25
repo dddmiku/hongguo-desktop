@@ -4,8 +4,8 @@ The manifest can reorder official API hosts, reorder or replace known playback
 route contracts, and update a small allowlist of playback request headers. It
 never carries URLs, query strings, credentials, signing material or executable
 code. Invalid or unreachable updates preserve the last validated cache and the
-baked-in defaults. Raw GitHub is preferred; two pinned jsDelivr endpoints are
-only used as validated, no-redirect fallbacks.
+baked-in defaults. Raw GitHub is preferred; pinned ghproxy and jsDelivr
+mirrors are only used as validated, no-redirect fallbacks.
 """
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ except ImportError:
 MANIFEST_URL = "https://raw.githubusercontent.com/dddmiku/hongguo-desktop/main/service/api-runtime.json"
 MANIFEST_HOST = "raw.githubusercontent.com"
 MANIFEST_CDN_URLS = (
+    "https://ghproxy.net/https://raw.githubusercontent.com/dddmiku/hongguo-desktop/main/service/api-runtime.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/dddmiku/hongguo-desktop/main/service/api-runtime.json",
     "https://cdn.jsdelivr.net/gh/dddmiku/hongguo-desktop@main/service/api-runtime.json",
     "https://fastly.jsdelivr.net/gh/dddmiku/hongguo-desktop@main/service/api-runtime.json",
 )

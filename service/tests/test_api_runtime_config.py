@@ -59,7 +59,7 @@ class ApiRuntimeConfigTests(unittest.TestCase):
         opener.assert_not_called()
         hosts=load_playback_hosts(self.data,self.builtin,opener=opener,now=1000+7*60*60)
         self.assertEqual(hosts[0],'api5-normal-sinfonlinec.fqnovel.com')
-        self.assertEqual(opener.call_count,3)
+        self.assertEqual(opener.call_count,len(MANIFEST_SOURCES))
         self.assertEqual([call.args[0] for call in opener.call_args_list],
                          [url for url,_conditional in MANIFEST_SOURCES])
 
@@ -182,14 +182,15 @@ class ApiRuntimeConfigTests(unittest.TestCase):
         self.assertIsNone(cache['etag'])
         self.assertIsNone(cache['lastModified'])
 
-    def test_invalid_raw_and_missing_primary_cdn_fall_back_to_fastly_cdn(self):
+    def test_invalid_raw_and_missing_mirrors_fall_back_to_last_cdn(self):
         calls=[]
+        last_source=MANIFEST_SOURCES[-1][0]
         def opener(url,**kwargs):
             calls.append((url,dict(kwargs)))
             if url==MANIFEST_URL:
                 return self.response({'schemaVersion':1,'revision':4,
                                       'playbackHosts':['attacker.example']},url=url)
-            if url==MANIFEST_CDN_URLS[0]:
+            if url!=last_source:
                 return self.response({},url=url,status=404)
             return self.response({'schemaVersion':1,'revision':5,
                                   'playbackHosts':['api5-normal-sinfonlinec.fqnovel.com'],
