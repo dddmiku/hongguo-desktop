@@ -965,16 +965,26 @@ class Provider:
         if not 1 <= len(query) <= 80 or any(ord(char) < 32 for char in query):
             raise ProviderError('INPUT_INVALID', '请输入 1–80 个字的剧名', 400)
         def load():
+            mobile_result, mobile_error = None, None
+            try:
+                read = getattr(self.sdk, 'suggestions', None)
+                rows = self._read('搜索短剧', lambda: read(query, max_items=8) if read else self.sdk.search(query, max_items=8))
+                mobile_result = {'items': rank_results(query, self._list(rows), limit=8), 'source': 'mobile',
+                                 **({'warning': '部分搜索结果暂未补齐'} if not getattr(rows, 'complete', True) else {})}
+                if mobile_result['items']:
+                    return mobile_result
+            except Exception as error:
+                mobile_error = error
             if self.web_search is not None:
                 try:
                     rows = self._list(self.web_search.suggestions(query, max_items=8))
-                    return {'items': rank_results(query, rows, limit=8), 'source': 'official-web'}
+                    if rows:
+                        return {'items': rank_results(query, rows, limit=8), 'source': 'official-web'}
                 except Exception:
                     pass
-            read = getattr(self.sdk, 'suggestions', None)
-            rows = self._read('搜索短剧', lambda: read(query, max_items=8) if read else self.sdk.search(query, max_items=8))
-            return {'items': rank_results(query, self._list(rows), limit=8), 'source': 'mobile',
-                    **({'warning': '部分搜索结果暂未补齐'} if not getattr(rows, 'complete', True) else {})}
+            if mobile_error is not None:
+                raise mobile_error
+            return mobile_result or {'items': [], 'source': 'mobile'}
         return self.cache.get(('suggestions', query), 30, load, cacheable=lambda result: 'warning' not in result)
 
     def rank(self, board="hot", genre="short_play", cursor="", refresh=False, limit=None,

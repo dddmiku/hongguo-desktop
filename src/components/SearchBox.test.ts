@@ -1,6 +1,6 @@
 import {describe,expect,it,vi} from 'vitest';
 import type {NativeBridge,Series} from '../../shared/contracts';
-import {requestSearchSuggestions,searchText,suggestionQuery} from './SearchBox';
+import {readSuggestionCache,requestSearchSuggestions,searchText,suggestionQuery} from './SearchBox';
 const series=(number:number):Series=>({id:String(12345678+number),title:`作品${number}`,cover:'',intro:'',totalEpisodes:30,tags:['爱情'],actors:[]});
 const bridge=(request:(route:string,options?:unknown)=>Promise<unknown>)=>({request} as Pick<NativeBridge,'request'>);
 
@@ -9,6 +9,13 @@ describe('顶部搜索建议读取边界',()=>{
     expect(suggestionQuery('红')).toBe('');expect(suggestionQuery('，？ ')).toBe('');
     expect(suggestionQuery(' 红果 ')).toBe('红果');expect(suggestionQuery('a')).toBe('a');expect(suggestionQuery('2')).toBe('2');
     expect(searchText('红\n果')).toBe('红果');
+  });
+  it('同一关键词的短期缓存可直接复用，过期后重新请求',()=>{
+    const cache=new Map([['000',{items:[series(0)],expires:1300}]]);
+    expect(readSuggestionCache(cache,'000',1000)).toEqual([series(0)]);
+    expect(readSuggestionCache(cache,'000',1300)).toBeUndefined();
+    expect(cache.has('000')).toBe(false);
+    expect(readSuggestionCache(cache,'00',1000)).toBeUndefined();
   });
   it('请求使用编码关键词、15秒上限，并去重最多展示八部作品',async()=>{
     const request=vi.fn(async()=>({items:[series(0),series(0),...Array.from({length:12},(_,index)=>series(index+1))]}));

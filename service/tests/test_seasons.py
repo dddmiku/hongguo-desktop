@@ -1629,14 +1629,14 @@ class SeasonTests(unittest.TestCase):
         summary = resolver.summaries([CURRENT, NEXT, THIRD])
 
         self.assertEqual(summary, {
-            CURRENT: {"seasonCount": 3},
-            NEXT: {"seasonCount": 3},
-            THIRD: {"seasonCount": 3},
+            CURRENT: {"seasonCount": 3, "seasonVerified": True},
+            NEXT: {"seasonCount": 3, "seasonVerified": True},
+            THIRD: {"seasonCount": 3, "seasonVerified": True},
         })
         self.assertEqual(sdk.api.call_count, calls_before)
         detail.assert_not_called()
         summary[CURRENT]["seasonCount"] = 99
-        self.assertEqual(resolver.summaries([CURRENT]), {CURRENT: {"seasonCount": 3}})
+        self.assertEqual(resolver.summaries([CURRENT]), {CURRENT: {"seasonCount": 3, "seasonVerified": True}})
 
     def test_summaries_fetches_missed_ids_via_single_batch_detail_and_projects_variants(self):
         fifth = "56789012"
@@ -1830,6 +1830,35 @@ class SeasonTests(unittest.TestCase):
         resolved = resolver.resolve(released_id)
         self.assertEqual(resolved["status"], "none")
 
+    def test_released_season_with_only_upcoming_next_is_single_overview(self):
+        released_id = "12900101"
+        upcoming_id = "12900102"
+        rows = [
+            metadata(released_id, "合成漫剧第一季", season=1, album=ALBUM, kind=1004, total_episode=12),
+            {**metadata(upcoming_id, "合成漫剧第二季", season=2, album="", kind=1007, total_episode=0),
+             "is_multi_season": True},
+        ]
+        resolver, sdk, _ = self.resolver(rows)
+        sdk.SUPPORTS_RELATED_PLAN = True
+        base_api = sdk.api.side_effect
+        def api(method, path, **kwargs):
+            if method == "GET" and path == "/reading/bookapi/plan/v1/":
+                return {"code": 0, "data": [{"show_type": 547, "cell_name": "相关作品", "has_more": False,
+                    "video_data": [{
+                        "series_id": upcoming_id, "title": "合成漫剧第二季", "episode_cnt": 0,
+                        "season_index": 2, "content_type": 1007, "tag_info": {"text": "第2季"},
+                    }]}]}
+            return base_api(method, path, **kwargs)
+        sdk.api.side_effect = api
+        overview = resolver.overview(released_id)
+        self.assertEqual(overview["status"], "single")
+        self.assertEqual([item["season"] for item in overview["seasons"]], [1])
+        self.assertTrue(overview["complete"])
+        self.assertEqual(resolver.summaries([released_id]), {
+            released_id: {"seasonCount": 1, "seasonVerified": True},
+        })
+        self.assertEqual(resolver.resolve(released_id)["status"], "none")
+
     def test_related_plan_resolves_complete_family_with_upcoming_and_persists_summary(self):
         upcoming_id = "12900002"
         third_id = "12900003"
@@ -1863,24 +1892,26 @@ class SeasonTests(unittest.TestCase):
 
             self.assertTrue(summary["complete"])
             self.assertEqual(summary["source"], "official")
-            self.assertEqual([item["season"] for item in summary["seasons"]], [1, 2, 3])
-            self.assertEqual(summary["seasons"][1]["series"]["totalEpisodes"], 0)
+            self.assertEqual([item["season"] for item in summary["seasons"]], [1, 3])
+            self.assertEqual(summary["seasons"][1]["series"]["totalEpisodes"], 18)
             search_calls = [call for call in sdk.api.call_args_list
                             if call.args[0] == "GET" and call.args[1] == "/reading/bookapi/search/tab/v"]
             self.assertEqual(search_calls, [])
             self.assertEqual(sdk.api.call_count, 2)  # current detail + related plan only
             detail.assert_not_called()
             self.assertEqual(resolver.summaries([CURRENT, upcoming_id, third_id]), {
-                CURRENT: {"seasonCount": 3}, upcoming_id: {"seasonCount": 3}, third_id: {"seasonCount": 3},
+                CURRENT: {"seasonCount": 2, "seasonVerified": True},
+                upcoming_id: {"seasonCount": 2, "seasonVerified": True},
+                third_id: {"seasonCount": 2, "seasonVerified": True},
             })
             self.assertEqual(sdk.api.call_count, 2)
             self.assertEqual(resolver.resolve(CURRENT)["status"], "none")
-            self.assertEqual(resolver.overview(CURRENT)["seasons"][1]["series"]["totalEpisodes"], 0)
+            self.assertEqual([item["season"] for item in resolver.overview(CURRENT)["seasons"]], [1, 3])
             self.assertTrue(store_path.is_file())
 
             restarted, restarted_sdk, _ = self.resolver(rows, store_path=store_path)
             self.assertEqual(restarted.summaries([CURRENT, upcoming_id, third_id]), {
-                CURRENT: {"seasonCount": 3}, upcoming_id: {"seasonCount": 3}, third_id: {"seasonCount": 3},
+                CURRENT: {"seasonCount": 2}, upcoming_id: {"seasonCount": 2}, third_id: {"seasonCount": 2},
             })
             restarted_sdk.api.assert_not_called()
 
@@ -1913,7 +1944,9 @@ class SeasonTests(unittest.TestCase):
         self.assertEqual(result["currentSeason"], 2)
         self.assertEqual([item["season"] for item in result["seasons"]], [1, 2, 3])
         self.assertEqual(resolver.summaries([first_id, current_id, third_id]), {
-            first_id: {"seasonCount": 3}, current_id: {"seasonCount": 3}, third_id: {"seasonCount": 3},
+            first_id: {"seasonCount": 3, "seasonVerified": True},
+            current_id: {"seasonCount": 3, "seasonVerified": True},
+            third_id: {"seasonCount": 3, "seasonVerified": True},
         })
 
     def test_related_plan_rejects_unrelated_family_and_non_explicit_pagination_end(self):

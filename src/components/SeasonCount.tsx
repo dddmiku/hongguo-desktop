@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import type { Series } from '../../shared/contracts';
-import { compactSeasonText, displaySeasonInfo, genreTags, listedSeasons, summarySeasons, validSeriesId } from '../season-info';
+import { compactSeasonText, displaySeasonInfo, genreTags, summarySeasons, validSeriesId, visibleSeasonInfo } from '../season-info';
 import { seasonStore } from '../season-store';
 
 const watchers = new WeakMap<Element, (visible: boolean) => void>();
@@ -33,13 +33,15 @@ function observe(target: Element, id: string) {
 }
 
 export function SeasonCount({ series, passive = false, compact = false }: { series: Series; passive?: boolean; compact?: boolean }) {
-  const id = series.id, direct = listedSeasons(series), listed = summarySeasons(series);
+  const id = series.id, listed = summarySeasons(series);
   const subscribe = useCallback((notify: () => void) => seasonStore.subscribe(id, notify), [id]);
   const cached = useSyncExternalStore(subscribe, () => seasonStore.get(id), () => undefined);
-  const info = displaySeasonInfo(listed, cached);
+  const info = visibleSeasonInfo(displaySeasonInfo(listed, cached));
   const text = compact ? compactSeasonText(info) : (info?.text || '');
   const node = useRef<HTMLSpanElement>(null);
-  const lookup = !passive && !direct && validSeriesId(id) && typeof window !== 'undefined' && !!window.hongguo?.seasonSummaries;
+  // Explicit upstream labels can still count an upcoming season, so they also
+  // enter the shared store and get replaced by the playable-season overview.
+  const lookup = !passive && validSeriesId(id) && typeof window !== 'undefined' && !!window.hongguo?.seasonSummaries;
   useEffect(() => {
     if (lookup && node.current) return observe(node.current, id);
   }, [lookup, id]);

@@ -10,6 +10,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeBridge, SeasonOverview, SeasonSummary, Series } from '../shared/contracts';
+import { visibleSeasonInfo } from './season-info';
 import { SeasonStore } from './season-store';
 
 type MockBridge = Pick<NativeBridge, 'seasonSummaries' | 'request'>;
@@ -90,7 +91,7 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     expect(seasonSummaries).toHaveBeenCalledTimes(2);
   });
 
-  it('对带 seasonIndex 或缺季数的多季项立现临时提示，并在批查空闲 300ms 后按受限并发发轻量 summary 补查', async () => {
+  it('未核实多季项不展示“多季”，显式更新标签也进入轻量 summary 核实并排除预约季', async () => {
     const idCount = '10000001';
     const idLabel = '10000002';
     const idSingle = '10000003';
@@ -102,8 +103,9 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     const pendingA = deferred<SeasonOverview>();
     const pendingB = deferred<SeasonOverview>();
     const pendingC = deferred<SeasonOverview>();
+    const pendingLabel = deferred<SeasonOverview>();
     const seasonSummaries = vi.fn(async () => ({
-      [idCount]: { seasonCount: 3 },
+      [idCount]: { seasonCount: 3, seasonVerified: true },
       [idLabel]: { seasonLabel: '第2季上新', multiSeason: true },
       [idSingle]: { multiSeason: false },
       [idMultiA]: { multiSeason: true, seasonIndex: 17 },
@@ -112,6 +114,7 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
       [idMultiC]: { multiSeason: true },
     }));
     const request = vi.fn((route: string) => {
+      if (route.includes(idLabel)) return pendingLabel.promise;
       if (route.includes(idMultiA)) return pendingA.promise;
       if (route.includes(idMultiB)) return pendingB.promise;
       if (route.includes(idMultiC)) return pendingC.promise;
@@ -132,10 +135,10 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     expect(store.get(idCount)).toEqual({ count: 3, text: '共3季', kind: 'total' });
     expect(store.get(idLabel)).toEqual({ count: 2, text: '第2季上新', kind: 'latest' });
     expect(store.get(idSingle)).toBeUndefined();
-    // 批量返回后立刻展示官方 seasonIndex 下界或「多季」，无需等待概览
-    expect(store.get(idMultiA)).toEqual({ count: 17, text: '至少17季', kind: 'floor' });
-    expect(store.get(idMultiB)).toEqual({ count: 0, text: '多季', kind: 'multi' });
-    expect(store.get(idMultiC)).toEqual({ count: 0, text: '多季', kind: 'multi' });
+    // 仅凭 multiSeason/seasonIndex 不展示标签，避免把预约季算进“多季”
+    expect(store.get(idMultiA)).toBeUndefined();
+    expect(store.get(idMultiB)).toBeUndefined();
+    expect(store.get(idMultiC)).toBeUndefined();
     expect(request).not.toHaveBeenCalled();
 
     // 离屏项在延迟到期前离开视口
@@ -145,29 +148,53 @@ describe('SeasonStore 批量合并、补查与共享缓存', () => {
     await vi.advanceTimersByTimeAsync(250);
     expect(request).not.toHaveBeenCalled();
 
-    // 到达 300ms 按并发上限 4 发起全部 3 个轻量 summary 补查（含 floor 项 idMultiA 与 multi 项 idMultiB/C）
+    // 到达 300ms 按并发上限 4 发起显式标签与 multi 项的轻量 summary 补查
     await vi.advanceTimersByTimeAsync(50);
-    expect(request).toHaveBeenCalledTimes(3);
-    expect(request).toHaveBeenNthCalledWith(1, `/catalog/series/${idMultiA}/seasons?summary=true`, { timeout: 90000 });
-    expect(request).toHaveBeenNthCalledWith(2, `/catalog/series/${idMultiB}/seasons?summary=true`, { timeout: 90000 });
-    expect(request).toHaveBeenNthCalledWith(3, `/catalog/series/${idMultiC}/seasons?summary=true`, { timeout: 90000 });
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(request).toHaveBeenNthCalledWith(1, `/catalog/series/${idLabel}/seasons?summary=true`, { timeout: 90000 });
+    expect(request).toHaveBeenNthCalledWith(2, `/catalog/series/${idMultiA}/seasons?summary=true`, { timeout: 90000 });
+    expect(request).toHaveBeenNthCalledWith(3, `/catalog/series/${idMultiB}/seasons?summary=true`, { timeout: 90000 });
+    expect(request).toHaveBeenNthCalledWith(4, `/catalog/series/${idMultiC}/seasons?summary=true`, { timeout: 90000 });
 
-    // 三个请求均在途时不会重复发起
+    // 四个请求均在途时不会重复发起
     await vi.advanceTimersByTimeAsync(2000);
-    expect(request).toHaveBeenCalledTimes(3);
+    expect(request).toHaveBeenCalledTimes(4);
 
+    pendingLabel.resolve(makeOverview(idLabel, [{ season: 1, id: idLabel }]));
     pendingA.resolve(makeOverview(idMultiA, Array.from({ length: 17 }, (_, i) => ({ season: i + 1, id: i === 16 ? idMultiA : String(10000300 + i) }))));
     pendingB.resolve(makeOverview(idMultiB, [{ season: 1, id: idMultiB }, { season: 2, id: '10000052' }, { season: 3, id: '10000053' }]));
     pendingC.resolve(makeOverview(idMultiC, Array.from({ length: 5 }, (_, i) => ({ season: i + 1, id: i === 4 ? idMultiC : String(10000200 + i) }))));
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(2000);
 
-    // 离屏项、已有精确数量、非多季项均不会触发概览请求；floor 与 multi 项全部升级为精确总季数
-    expect(request).toHaveBeenCalledTimes(3);
+    // 列表写“第2季上新”但概览只有一季可播时，核实结果覆盖旧标签且不展示季数徽标
+    expect(store.get(idLabel)).toEqual({ count: 1, text: '共1季', kind: 'total' });
+    expect(visibleSeasonInfo(store.get(idLabel))).toBeUndefined();
+    // 离屏项、已有精确数量、非多季项均不会触发概览请求；其余项升级为精确总季数
+    expect(request).toHaveBeenCalledTimes(4);
     expect(store.get(idMultiA)).toEqual({ count: 17, text: '共17季', kind: 'total' });
     expect(store.get(idMultiB)).toEqual({ count: 3, text: '共3季', kind: 'total' });
     expect(store.get('10000053')).toEqual({ count: 3, text: '共3季', kind: 'total' });
     expect(store.get(idMultiC)).toEqual({ count: 5, text: '共5季', kind: 'total' });
+  });
+
+  it('显式“共10季”经概览核实只有9个可播季后改为“共9季”', async () => {
+    const id = '40000001';
+    const seasonSummaries = vi.fn(async () => ({ [id]: { seasonLabel: '共10季' } }));
+    const request = vi.fn(async () => makeOverview(id, Array.from({ length: 9 }, (_, i) => ({
+      season: i + 1,
+      id: i === 8 ? id : String(40000100 + i),
+    }))));
+    const store = new SeasonStore(() => ({ seasonSummaries, request } as MockBridge));
+
+    store.enter(id);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(store.get(id)).toEqual({ count: 10, text: '共10季', kind: 'total' });
+    await vi.advanceTimersByTimeAsync(300);
+    await Promise.resolve();
+
+    expect(request).toHaveBeenCalledWith(`/catalog/series/${id}/seasons?summary=true`, { timeout: 90000 });
+    expect(store.get(id)).toEqual({ count: 9, text: '共9季', kind: 'total' });
   });
 
   it('overview() 支持并发复用、强制刷新、同系列官方季回写与订阅通知', async () => {

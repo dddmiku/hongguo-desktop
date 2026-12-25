@@ -6,12 +6,14 @@ from pathlib import Path
 import sys
 import unittest
 import warnings
+from concurrent.futures import CancelledError
 from unittest.mock import Mock, patch
 
 import requests
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'service'))
+from device_identity import IdentityError
 
 
 def cell(sid, title):
@@ -21,6 +23,15 @@ def cell(sid, title):
 def page(rows, *, more=False, offset=0, passback=''):
     return {'code': 0, 'search_tabs': [{'tab_type': 29, 'data': rows, 'has_more': more,
             'next_offset': offset, 'passback': passback, 'search_id': 'synthetic-search'}]}
+
+
+def suggest_item(sid, title, *, word_type=2, episode_count=100, video=True):
+    item = {'name': title, 'keyword': sid, 'word_type': word_type,
+            'sub_title_list': [{'content': '第1季'}]}
+    if video:
+        item['video_data'] = {'series_id': sid, 'title': title, 'episode_cnt': episode_count,
+                              'cover': 'https://example.invalid/poster.jpg', 'content_type': 1004}
+    return item
 
 
 class SearchPagingTests(unittest.TestCase):
@@ -85,12 +96,79 @@ class SearchPagingTests(unittest.TestCase):
         self.assertEqual(result['passback'], 'next')
         self.assertTrue(result['complete'])
 
-    def test_search_suggestions_read_only_one_episode_tab_page(self):
-        self.api.return_value = page([self.first, self.second], more=True, offset=10)
-        result = self.sdk.suggestions('觉醒伪神', max_items=1)
-        self.assertEqual(len(result), 1)
+    def test_suggestions_use_fast_endpoint_and_keep_only_verified_series(self):
+        self.api.return_value = {'data': {'query_result_v2': [
+            suggest_item(self.first['book_id'], '觉醒伪神：神明弃我我自为神'),
+            suggest_item(self.second['book_id'], '带视频卡片的联想词', word_type=1),
+            suggest_item('87654321', '纯联想词', word_type=1, video=False),
+            suggest_item(self.second['book_id'], '没有剧集字段', video=False),
+        ]}}
+        result = self.sdk.suggestions('觉醒伪神', max_items=8)
+        self.assertEqual([row['series_id'] for row in result],
+                         [self.first['book_id'], self.second['book_id']])
+        self.assertEqual(result[0]['episode_cnt'], 100)
+        self.assertFalse(result.complete)
         self.assertEqual(self.api.call_count, 1)
-        self.assertEqual(self.api.call_args.kwargs['extra_query']['tab_type'], '29')
+        self.assertEqual(self.api.call_args.args[1], '/reading/bookapi/search/suggest/v')
+        self.assertEqual(self.api.call_args.kwargs['extra_query'], {
+            'q': '觉醒伪神', 'tab_name': 'feed', 'tab_type': '29', 'search_source': '1',
+            'bookshelf_search_plan': '4', 'count': '8'})
+
+    def test_suggestions_accept_verified_zero_episode_book_without_inventing_data(self):
+        self.api.return_value = {'data': {'query_result_v2': [
+            suggest_item(self.second['book_id'], '第二季', episode_count=0),
+        ]}}
+        result = self.sdk.suggestions('觉醒伪神', max_items=8)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['episode_cnt'], 0)
+        self.assertTrue(result.complete)
+
+    def test_suggestions_accept_numeric_series_id_and_normalize_to_string(self):
+        self.api.return_value = {'data': {'query_result_v2': [
+            suggest_item(7720195283367234584, '数字标识作品'),
+        ]}}
+        result = self.sdk.suggestions('数字标识作品', max_items=8)
+        self.assertEqual(result[0]['series_id'], '7720195283367234584')
+        self.assertTrue(result.complete)
+
+    def test_suggestions_do_not_retry_auth_risk_identity_or_cancelled_errors(self):
+        errors = [
+            self.sdk.AuthExpiredError('synthetic auth'),
+            self.sdk.RiskControlError('synthetic risk'),
+            IdentityError('IDENTITY_NOT_COMMITTED'),
+            CancelledError('synthetic cancel'),
+        ]
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                self.api.reset_mock()
+                self.api.side_effect = error
+                with self.assertRaises(type(error)):
+                    self.sdk.suggestions('觉醒伪神', max_items=8)
+                self.assertEqual(self.api.call_count, 1)
+
+    def test_suggestions_fall_back_to_tab_when_suggest_has_no_verified_series(self):
+        self.api.side_effect = [
+            {'data': {'query_result_v2': [
+                suggest_item('87654321', '纯联想词', word_type=1, video=False),
+                suggest_item(self.second['book_id'], '缺少视频字段', video=False),
+            ]}},
+            page([self.first, self.second], more=True, offset=10),
+        ]
+        result = self.sdk.suggestions('觉醒伪神', max_items=8)
+        self.assertEqual([row['series_id'] for row in result],
+                         [self.first['book_id'], self.second['book_id']])
+        self.assertTrue(result.complete)
+        self.assertEqual([call.args[1] for call in self.api.call_args_list],
+                         ['/reading/bookapi/search/suggest/v', '/reading/bookapi/search/tab/v'])
+
+    def test_suggestions_fall_back_to_tab_when_suggest_request_fails(self):
+        self.api.side_effect = [requests.Timeout('synthetic failure'),
+                                page([self.first, self.second], more=True, offset=10)]
+        result = self.sdk.suggestions('觉醒伪神', max_items=8)
+        self.assertEqual([row['series_id'] for row in result],
+                         [self.first['book_id'], self.second['book_id']])
+        self.assertEqual(self.api.call_count, 2)
+        self.assertEqual(self.api.call_args_list[1].args[1], '/reading/bookapi/search/tab/v')
 
     def test_drama_tab_identity_wins_over_selected_index_and_response_order(self):
         self.api.return_value = {'selected_tab_idx': 0, 'search_tabs': [

@@ -9,7 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SeasonOverview, Series } from '../shared/contracts';
 import { seasonNumber } from '../shared/season-number';
-import { compactSeasonText, displaySeasonInfo, displaySeasonText, genreTags, listedSeasons, overviewSeasons, readSeasonLabel, summarySeasons, validSeriesId } from './season-info';
+import { compactSeasonText, displaySeasonInfo, displaySeasonText, genreTags, listedSeasons, overviewSeasons, readSeasonLabel, summarySeasons, validSeriesId, visibleSeasonInfo } from './season-info';
 
 const makeSeries = (id: string, title = '测试剧'): Series => ({
   id, title, cover: '', intro: '', totalEpisodes: 60, tags: [], actors: [],
@@ -127,15 +127,21 @@ describe('overviewSeasons 与 displaySeasonText', () => {
       seriesId: s1.id, status: 'found', source: 'official', currentSeason: 1, complete: true,
       seasons: [{ season: 1, series: s1 }, { season: 3, series: s3 }],
     };
-    expect(overviewSeasons(gapFound)).toEqual({ count: 3, text: '至少3季', kind: 'floor' });
+    expect(overviewSeasons(gapFound)).toEqual({ count: 2, text: '共2季', kind: 'total' });
     expect(compactSeasonText({ count: 9, text: '更新至第9季', kind: 'latest' })).toBe('更至9季');
     expect(compactSeasonText({ count: 11, text: '第11季上新', kind: 'latest' })).toBe('11季上新');
     expect(compactSeasonText({ count: 17, text: '至少17季', kind: 'floor' })).toBe('17季+');
     expect(compactSeasonText({ count: 4, text: '共4季', kind: 'total' })).toBe('共4季');
     expect(compactSeasonText({ count: 0, text: '多季', kind: 'multi' })).toBe('多季');
-    expect(summarySeasons({ multiSeason: true, seasonIndex: 17 })).toEqual({ kind: 'floor', count: 17, text: '至少17季' });
-    expect(summarySeasons({ multiSeason: true })).toEqual({ kind: 'multi', count: 0, text: '多季' });
+    expect(summarySeasons({ multiSeason: true, seasonIndex: 17 })).toBeUndefined();
+    expect(summarySeasons({ multiSeason: true })).toBeUndefined();
     expect(displaySeasonInfo({ kind: 'floor', count: 17, text: '至少17季' }, { kind: 'total', count: 17, text: '共17季' })).toEqual({ kind: 'total', count: 17, text: '共17季' });
+    expect(displaySeasonInfo({ kind: 'latest', count: 2, text: '更新至第2季' }, { kind: 'total', count: 1, text: '共1季' }))
+      .toEqual({ kind: 'total', count: 1, text: '共1季' });
+    expect(displaySeasonInfo({ kind: 'total', count: 10, text: '共10季' }, { kind: 'total', count: 9, text: '共9季' }))
+      .toEqual({ kind: 'total', count: 9, text: '共9季' });
+    expect(visibleSeasonInfo({ kind: 'total', count: 1, text: '共1季' })).toBeUndefined();
+    expect(visibleSeasonInfo({ kind: 'total', count: 9, text: '共9季' })).toEqual({ kind: 'total', count: 9, text: '共9季' });
   });
 
   it('遇到模糊、缺当季、重号、错配或单季未补齐时返回 undefined', () => {
@@ -156,7 +162,7 @@ describe('overviewSeasons 与 displaySeasonText', () => {
     }
   });
 
-  it('displaySeasonText 在已核实全集不落后时优先采用核实值，否则保留列表文案', () => {
+  it('displaySeasonText 优先采用排除预约季后的已核实全集，未核实完整时保留列表文案', () => {
     const listed3 = { count: 3, text: '更新至第3季', kind: 'latest' as const };
     const listed4 = { count: 4, text: '第4季上新', kind: 'latest' as const };
     const verified3 = { count: 3, text: '共3季', kind: 'total' as const };
@@ -167,6 +173,6 @@ describe('overviewSeasons 与 displaySeasonText', () => {
     expect(displaySeasonText(undefined, partial3)).toBe('已找到3季');
     expect(displaySeasonText(listed3, verified3)).toBe('共3季');
     expect(displaySeasonText(listed3, partial3)).toBe('更新至第3季');
-    expect(displaySeasonText(listed4, verified3)).toBe('第4季上新');
+    expect(displaySeasonText(listed4, verified3)).toBe('共3季');
   });
 });

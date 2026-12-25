@@ -815,7 +815,7 @@ def _cover_tags(d):
             out.append(t)
     return out
 
-def _parse_search_cell(cell):
+def _parse_search_cell(cell, *, allow_unreleased=False):
     """从搜索的一个cell解析剧集条目; 非剧集(无集数)或无id返回 None。"""
     sid = cell.get('book_id') or cell.get('search_result_id')
     if not sid:
@@ -828,10 +828,10 @@ def _parse_search_cell(cell):
         vdata = {}
     inner = vdata.get('video_detail') or {}
     ep = vd.get('episode_cnt') or vdata.get('episode_cnt') or inner.get('episode_cnt') or 0
-    if not ep:
+    if not ep and not allow_unreleased:
         return None
     hl = cell.get('search_high_light', {}).get('title', {}).get('text')
-    title = re.sub('<[^>]+>', '', hl or vd.get('series_title') or vdata.get('title') or inner.get('series_title') or '')
+    title = re.sub('<[^>]+>', '', str(hl or vd.get('series_title') or vdata.get('title') or inner.get('series_title') or '')).strip()[:200]
     from rank_metadata import season_summary
     summary = season_summary(vd) or season_summary(inner) or season_summary(vdata) or season_summary(cell)
     return {**summary, 'series_id': sid, 'title': title, 'episode_cnt': ep, 'score': vdata.get('score') or inner.get('score') or '', 'play_cnt': vdata.get('play_cnt') or inner.get('series_play_cnt') or 0, 'hot': vdata.get('rec_text') or '', 'copyright': vdata.get('copyright') or '', 'cover': vdata.get('cover') or inner.get('series_cover') or '', 'intro': (inner.get('series_intro') or vd.get('series_intro') or '')[:60], 'vid': vdata.get('vid') or '', 'duration': vdata.get('duration') or 0, 'horiz_cover': vdata.get('horiz_cover') or '', 'cover_tags': _cover_tags(vdata)}
@@ -879,10 +879,121 @@ def search_page(query, *, offset=0, passback='', search_id=''):
             'hasMore': has_more, 'complete': complete}
 
 
+def _suggest_episode_count(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        count = int(str(value).strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return count if 0 <= count <= 100000 else None
+
+
+class SuggestResponseError(RuntimeError):
+    """The suggest endpoint returned an unusable response shape."""
+
+
+def _parse_suggest_item(item):
+    """Return (row, valid_series_item) for one query_result_v2 suggestion.
+
+    Rich ``video_data`` rows can arrive under either word type; text-only rows
+    are skipped, while a Book without verified video fields marks the result
+    incomplete instead of being guessed into a drama.
+    """
+    if not isinstance(item, dict):
+        return None, False
+    vdata = item.get('video_data')
+    if isinstance(vdata, list):
+        vdata = vdata[0] if vdata else None
+    if not isinstance(vdata, dict):
+        # A plain autocomplete word is expected; a Book without video_data is
+        # incomplete and should not be silently treated as a successful page.
+        return None, item.get('word_type') != 2
+    sid = vdata.get('series_id')
+    if isinstance(sid, bool) or not isinstance(sid, (str, int)):
+        return None, False
+    if isinstance(sid, int):
+        sid = str(sid)
+    if not re.fullmatch(r'[0-9]{8,24}', sid):
+        return None, False
+    episode_count = _suggest_episode_count(vdata.get('episode_cnt'))
+    if episode_count is None:
+        return None, False
+    raw_title = vdata.get('title') or item.get('name')
+    if not isinstance(raw_title, str):
+        return None, False
+    title = re.sub('<[^>]+>', '', raw_title).strip()
+    if not title:
+        return None, False
+    detail = {'episode_cnt': episode_count, 'series_title': title[:200],
+              'series_intro': str(vdata.get('video_desc') or '')[:2000]}
+    cell = {'book_id': sid, 'video_data': vdata, 'video_detail': detail,
+            'sub_title_list': item.get('sub_title_list') or []}
+    try:
+        row = _parse_search_cell(cell, allow_unreleased=True)
+    except (AttributeError, TypeError, ValueError):
+        return None, False
+    if not row or not row.get('title'):
+        return None, False
+    row['episode_cnt'] = episode_count
+    if not row.get('cover'):
+        pic_url = item.get('pic_url')
+        if isinstance(pic_url, str) and pic_url.startswith('https://'):
+            row['cover'] = pic_url
+    return row, True
+
+
+def _suggest_rows(query, limit):
+    from search import SearchRows
+    params = {'q': query, 'tab_name': 'feed', 'tab_type': '29', 'search_source': '1',
+              'bookshelf_search_plan': '4', 'count': str(limit)}
+    response = api('GET', '/reading/bookapi/search/suggest/v', extra_query=params)
+    data = response.get('data') if isinstance(response, dict) else None
+    raw = data.get('query_result_v2') if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        raise SuggestResponseError('Search suggestions response is unavailable')
+    items, seen, complete = [], set(), True
+    for raw_item in raw:
+        try:
+            row, valid = _parse_suggest_item(raw_item)
+        except (AttributeError, TypeError, ValueError):
+            row, valid = None, False
+        if not valid:
+            complete = False
+            continue
+        if row is None:
+            continue
+        sid = str(row.get('series_id') or '')
+        if sid in seen:
+            continue
+        seen.add(sid)
+        items.append(row)
+        if len(items) >= limit:
+            break
+    return SearchRows(items, complete=complete)
+
+
 def suggestions(query, max_items=8):
-    """Public suggestions use one drama tab page and do not start pagination."""
+    """Fast official suggestion lookup with a bounded legacy tab fallback.
+
+    The suggest endpoint returns rich Book rows first and lightweight text
+    hints afterwards. Only Book rows with a numeric series id and episode
+    field are accepted as playable drama suggestions. When no such row exists
+    (or the endpoint fails), the previous drama tab lookup preserves results.
+    """
     from search import SearchRows
     limit = max(1, min(int(max_items), 12))
+    query = str(query or '').strip()
+    if not 1 <= len(query) <= 80 or any(ord(char) < 32 for char in query):
+        raise ValueError('Invalid search query')
+    try:
+        rows = _suggest_rows(query, limit)
+    except (requests.RequestException, OSError, ValueError, TypeError,
+            AttributeError, KeyError, UpstreamResponseError, SuggestResponseError):
+        page = search_page(query)
+        return SearchRows(page['items'][:limit], complete=page['complete'])
+    if rows:
+        return rows
     page = search_page(query)
     return SearchRows(page['items'][:limit], complete=page['complete'])
 

@@ -1,7 +1,7 @@
 /**
  * 红果桌面季数共享：参考 /catalog/series/:id/seasons 和季数摘要 IPC。
- * 可见项合并为每批最多 20 个 ID；缺精确总数的多季项（含 seasonIndex 下界）
- * 在批查空闲后以受限并发补查轻量 summary，避免串行等待。
+ * 可见项合并为每批最多 20 个 ID；任何来自上游的季数/上新/多季提示都可能把
+ * 预约季算进去，因此在批查空闲后以受限并发补查轻量 summary，避免串行等待。
  * 详情、播放和列表复用同一份按作品 ID 限时保存的结果，换账号时丢弃旧请求。
  * 输入 NativeBridge，依赖浏览器定时器；不保存播放进度、原始响应或搜索记录。
  */
@@ -84,11 +84,15 @@ export class SeasonStore {
           for (const id of ids) {
             if (this.reads.has(id) || (this.cache.get(id)?.version ?? 0) > version) continue;
             const hint = result?.[id], info = listedSeasons(hint);
-            if (info) this.put(id, info, version, 600000);
-            else if (hint?.multiSeason === true) {
+            if (info) {
+              this.put(id, info, version, 600000);
+              // Raw seasonCount/seasonLabel can include an unreleased season.
+              // Keep the immediate hint, then verify it against the overview.
+              if (hint?.seasonVerified !== true && this.visible.has(id)) this.multi.add(id);
+            } else if (hint?.multiSeason === true) {
               const provisional = summarySeasons(hint);
               if (provisional) this.put(id, displaySeasonInfo(this.get(id), provisional), version, 120000);
-              // Queue lightweight summary overview for multi-season items lacking an exact total (including floor like 2季+).
+              // Queue lightweight summary overview for multi-season items lacking an exact total.
               if (this.visible.has(id) && (!provisional || provisional.kind === 'multi' || provisional.kind === 'floor')) this.multi.add(id);
             } else if (!this.get(id)) this.put(id, undefined, version, 60000);
           }

@@ -19,6 +19,13 @@ export const suggestionQuery=(value:string)=>{
   const query=searchText(value);
   return /[a-z0-9]/i.test(query)||[...query].filter(char=>/\p{L}/u.test(char)).length>=2?query:'';
 };
+type CachedSuggestions={items:Series[];expires:number};
+export const readSuggestionCache=(cache:Map<string,CachedSuggestions>,query:string,now=Date.now())=>{
+  const entry=cache.get(query);
+  if(!entry)return undefined;
+  if(entry.expires<=now){cache.delete(query);return undefined;}
+  return entry.items;
+};
 
 /** The bridge cannot cancel IPC in flight; the local signal rejects late replies before presentation. */
 export async function requestSearchSuggestions(bridge:Pick<NativeBridge,'request'>,query:string,signal:AbortSignal){
@@ -36,7 +43,7 @@ function Match({title,query}:{title:string;query:string}){
 }
 
 export default function SearchBox({inputRef,onSearch,onSelect}:Props){
-  const input=useRef<HTMLInputElement|null>(null),generation=useRef(0),pending=useRef<AbortController|null>(null),composingNow=useRef(false);
+  const input=useRef<HTMLInputElement|null>(null),generation=useRef(0),pending=useRef<AbortController|null>(null),composingNow=useRef(false),suggestionsCache=useRef(new Map<string,CachedSuggestions>());
   const [value,setValue]=useState(''),[focused,setFocused]=useState(false),[dismissed,setDismissed]=useState(false),[composing,setComposing]=useState(false),[retry,setRetry]=useState(0);
   const [result,setResult]=useState<Result|null>(null),[selected,setSelected]=useState(-1);
   const listId=useId(),query=suggestionQuery(value);
@@ -50,16 +57,21 @@ export default function SearchBox({inputRef,onSearch,onSelect}:Props){
 
   useEffect(()=>{
     cancel();setSelected(-1);
-    if(!expanded)return;
+    if(!expanded||!query)return;
+    const cached=readSuggestionCache(suggestionsCache.current,query);
+    if(cached){setResult({query,phase:'ready',items:cached,error:''});return;}
     const request=++generation.current,abort=new AbortController();pending.current=abort;
     setResult({query,phase:'loading',items:[],error:''});
     const timer=setTimeout(()=>{
       void requestSearchSuggestions(window.hongguo,query,abort.signal).then(rows=>{
-        if(generation.current===request&&!abort.signal.aborted)setResult({query,phase:'ready',items:rows,error:''});
+        if(generation.current===request&&!abort.signal.aborted){
+          suggestionsCache.current.set(query,{items:rows,expires:Date.now()+30000});
+          setResult({query,phase:'ready',items:rows,error:''});
+        }
       }).catch(error=>{
         if(generation.current===request&&!abort.signal.aborted)setResult({query,phase:'error',items:[],error:message(error)||'暂时没能加载搜索结果，请重试。'});
       });
-    },300);
+    },180);
     return()=>{clearTimeout(timer);abort.abort();if(generation.current===request)generation.current++;};
   },[expanded,query,value,retry,cancel]);
   useEffect(()=>{window.addEventListener('blur',close);return()=>{window.removeEventListener('blur',close);cancel();};},[close,cancel]);
@@ -88,7 +100,7 @@ export default function SearchBox({inputRef,onSearch,onSelect}:Props){
       onCompositionStart={()=>{composingNow.current=true;setComposing(true);cancel();}}
       onCompositionEnd={event=>{composingNow.current=false;setValue(event.currentTarget.value);setComposing(false);setDismissed(false);}}
       onKeyDown={key}/>
-    {value?<button type="button" className="search-clear" aria-label="清除搜索关键词" onPointerDown={event=>event.preventDefault()} onClick={()=>{cancel();setValue('');setResult(null);setSelected(-1);setDismissed(false);input.current?.focus();}}><X size={14}/></button>:<kbd>Ctrl K</kbd>}
+    {value?<button type="button" className="search-clear" aria-label="清除搜索关键词" onPointerDown={event=>event.preventDefault()} onClick={()=>{cancel();suggestionsCache.current.clear();setValue('');setResult(null);setSelected(-1);setDismissed(false);input.current?.focus();}}><X size={14}/></button>:<kbd>Ctrl K</kbd>}
     <button className="search-submit" aria-label="搜索" type="submit"><ArrowRight size={16}/></button>
     {expanded&&<div className="search-suggestions" data-query={query}>
       <div className="search-suggestions-heading"><span>搜索结果</span><small>{loading?'正在搜索':items.length?`${items.length} 部作品`:''}</small></div>

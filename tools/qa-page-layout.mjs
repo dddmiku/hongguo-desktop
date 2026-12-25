@@ -193,12 +193,15 @@ try {
   await wait('.catalog-rank .series-stats'); await capture('rank');
   if (!baseline) {
     const first = page.locator('.catalog-rank .series-card').first();
-    await expect(first.locator('.season-count')).toHaveText('更至6季');
-    await expect(first.locator('.season-count')).toHaveAttribute('title', '更新至第6季');
+    await expect(first.locator('.season-count')).toHaveText('共6季');
+    await expect(first.locator('.season-count')).not.toHaveAttribute('title', '更新至第6季');
     await expect(first.locator('.card-seasons-watched')).toHaveText('看到第2季');
     await expect(first.locator('.series-meta')).toContainText('奇幻');
     check('季数与观看进度分别呈现，榜单名次保留', await first.locator('.rank-number').innerText() === '01');
-    check('推荐榜数据没有逐卡请求全部季', await page.evaluate(() => layoutFixture.overviews.every(id => ['81000011', '81000012'].includes(id))));
+    check('季数核实请求按卡片去重且数量受视口限制', await page.evaluate(() => {
+      const ids = layoutFixture.overviews;
+      return ids.length > 0 && new Set(ids).size === ids.length && ids.length <= 24;
+    }));
     await click('.catalog-rank .card-favorite');
     await expect(first.locator('.card-favorite')).not.toHaveClass(/saved/);
     await click('.catalog-rank .card-favorite');

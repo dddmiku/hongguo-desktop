@@ -161,6 +161,12 @@ def _official(meta):
     return (album, index) if enabled and _ID.fullmatch(album) and index else None
 
 
+def _released_indexes(bundle):
+    """Only seasons with playable episodes count as released seasons for tags."""
+    return sorted(number for number, member in bundle["members"]
+                  if _integer(member["series"].get("totalEpisodes")) > 0)
+
+
 def _needs_identity_detail(current, candidate):
     """Supplement only plausible identity omissions; a title never proves a link."""
     official = _official(current)
@@ -276,7 +282,7 @@ class SeasonResolver:
             return
         try:
             raw = json.loads(self._store_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or raw.get("version") != 1:
+            if not isinstance(raw, dict) or raw.get("version") != 2:
                 return
             entries = raw.get("entries")
             if not isinstance(entries, dict):
@@ -305,8 +311,12 @@ class SeasonResolver:
                 for sid, summary in updates.items():
                     if not isinstance(sid, str) or not _ID.fullmatch(sid) or not isinstance(summary, dict) or not summary:
                         continue
+                    summary = dict(summary)
+                    # Freshness is an in-memory property. A persisted count is only
+                    # a hint after restart and must be revalidated by the client.
+                    summary.pop("seasonVerified", None)
                     self._summary_store.pop(sid, None)
-                    self._summary_store[sid] = (now, dict(summary))
+                    self._summary_store[sid] = (now, summary)
                 while len(self._summary_store) > 2048:
                     self._summary_store.popitem(last=False)
                 snapshot = {sid: {"at": at, "summary": summary}
@@ -315,7 +325,7 @@ class SeasonResolver:
             try:
                 self._store_path.parent.mkdir(parents=True, exist_ok=True)
                 part = self._store_path.with_name(self._store_path.name + ".part")
-                part.write_text(json.dumps({"version": 1, "entries": snapshot}, ensure_ascii=False), encoding="utf-8")
+                part.write_text(json.dumps({"version": 2, "entries": snapshot}, ensure_ascii=False), encoding="utf-8")
                 part.replace(self._store_path)
             except Exception:
                 pass
@@ -387,10 +397,11 @@ class SeasonResolver:
                 bundle = entry[1]
                 if bundle["ambiguous"] or not bundle["safe"]:
                     continue
-                indexes = sorted(number for number, _ in bundle["members"])
-                if (bundle["complete"] and len(indexes) > 1
-                        and indexes == list(range(1, len(indexes) + 1))):
-                    result[sid] = {"seasonCount": len(indexes)}
+                indexes = _released_indexes(bundle)
+                all_indexes = sorted(number for number, _ in bundle["members"])
+                contiguous = all_indexes == list(range(1, len(all_indexes) + 1))
+                if bundle["complete"] and contiguous and indexes:
+                    result[sid] = {"seasonCount": len(indexes), "seasonVerified": True}
                 elif bundle["current"]["season_summary"] and (
                         "seasonCount" in bundle["current"]["season_summary"]
                         or "seasonLabel" in bundle["current"]["season_summary"]):
@@ -524,11 +535,12 @@ class SeasonResolver:
                     self.values.popitem(last=False)
                 flight.update(bundle=bundle, deadline=expires)
                 if expires > now and not flight["superseded"] and not bundle["ambiguous"] and bundle["safe"]:
-                    indexes = sorted(number for number, _ in bundle["members"])
+                    indexes = _released_indexes(bundle)
+                    all_indexes = sorted(number for number, _ in bundle["members"])
+                    contiguous = all_indexes == list(range(1, len(all_indexes) + 1))
                     persist_summary = None
-                    if (bundle.get("complete", True) and len(indexes) > 1
-                            and indexes == list(range(1, len(indexes) + 1))):
-                        persist_summary = {"seasonCount": len(indexes)}
+                    if bundle.get("complete", True) and contiguous and indexes:
+                        persist_summary = {"seasonCount": len(indexes), "seasonVerified": True}
                     elif len(indexes) > 1 and max(indexes) <= 999:
                         persist_summary = {"multiSeason": True, "seasonIndex": max(indexes)}
                     if persist_summary:
@@ -910,8 +922,10 @@ class SeasonResolver:
                 hinted_count = _season_number(match.group(1))
         if isinstance(hinted_count, int) and not isinstance(hinted_count, bool) and hinted_count != total:
             return None
+        released = sum(1 for _, member in members if member["series"]["totalEpisodes"] > 0)
+        summary = {"seasonCount": released} if released > 1 else {}
         for _, member in members:
-            member["season_summary"] = {"seasonCount": total}
+            member["season_summary"] = deepcopy(summary)
             if member["series"]["totalEpisodes"] == 0:
                 member["total_complete"] = True
         bundle = {
@@ -1087,6 +1101,8 @@ class SeasonResolver:
             # a later known season or immediately repeat the failed detail read.
             bundle["members"] = [(number, member) for number, member in bundle["members"]
                                  if member["id"] not in unavailable]
+        seasons = [item for item in seasons
+                   if item["series"]["totalEpisodes"] > 0 or item["series"]["id"] == sid]
         status = "ambiguous" if bundle["ambiguous"] else "found" if len(seasons) > 1 else "single"
         return {"seriesId": sid, "status": status,
                 "source": bundle["source"] if status != "single" else None,

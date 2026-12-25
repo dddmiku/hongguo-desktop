@@ -34,16 +34,9 @@ export function listedSeasons(series?: SeasonSummary & { tags?: string[] }): Sea
   }
 }
 
-/** Include official multi-season / season-index hints from batch summaries while full verification runs. */
+/** Only explicit listed totals/labels are safe to show before the playable-season overview is verified. */
 export function summarySeasons(series?: SeasonSummary & { tags?: string[] }): SeasonInfo | undefined {
-  const direct = listedSeasons(series);
-  if (direct) return direct;
-  if (!series) return;
-  const idx = series.seasonIndex;
-  if (typeof idx === 'number' && Number.isInteger(idx) && idx > 1 && idx <= 999) {
-    return { kind: 'floor', count: idx, text: '至少' + idx + '季' };
-  }
-  if (series.multiSeason === true) return { kind: 'multi', count: 0, text: '多季' };
+  return listedSeasons(series);
 }
 
 /** Keep update text out of genre rows and Discovery topic grouping, including old cached entries. */
@@ -64,7 +57,10 @@ export function overviewSeasons(result: SeasonOverview): SeasonInfo | undefined 
     ids.add(row.series.id); indexes.add(row.season);
   }
   if (!ids.has(result.seriesId) || (result.status === 'single') !== (ids.size === 1)) return;
-  if (result.complete === true && Math.max(...indexes) === ids.size) return total(ids.size);
+  // A complete single-season result is still authoritative: it must be able to
+  // replace an old "更新至第 2 季"/"多季" hint whose later season is only upcoming.
+  if (ids.size === 1) return result.complete === true ? total(1) : undefined;
+  if (result.complete === true) return total(ids.size);
   const highest = Math.max(...indexes);
   if (ids.size > 1 && highest === ids.size) return { kind: 'partial', count: ids.size, text: '已找到' + ids.size + '季' };
   if (highest > 1) return { kind: 'floor', count: highest, text: '至少' + highest + '季' };
@@ -76,13 +72,20 @@ const RANK: Record<SeasonInfo['kind'], number> = { total: 5, latest: 4, partial:
 export function displaySeasonInfo(listed?: SeasonInfo, verified?: SeasonInfo): SeasonInfo | undefined {
   if (!listed) return verified;
   if (!verified) return listed;
-  if (verified.kind === 'total') return verified.count >= listed.count ? verified : listed;
+  // The verified total already excludes non-current upcoming seasons, so it
+  // wins even when the upstream listing counted an unreleased season.
+  if (verified.kind === 'total') return verified;
   if (listed.kind === 'total' || listed.kind === 'latest') {
     return verified.count > listed.count && RANK[verified.kind] >= RANK[listed.kind] ? verified : listed;
   }
   if (verified.count > listed.count) return verified;
   if (verified.count < listed.count) return listed;
   return RANK[verified.kind] >= RANK[listed.kind] ? verified : listed;
+}
+
+/** A verified one-season total is useful for replacing stale hints, but is not a useful badge. */
+export function visibleSeasonInfo(info?: SeasonInfo): SeasonInfo | undefined {
+  return info && (info.kind !== 'total' || info.count > 1) ? info : undefined;
 }
 
 /** Compact pill text for narrow poster cards; full wording stays in tooltip/title. */

@@ -6,7 +6,14 @@
 import type {MediaRequestResult} from './media-request';
 export type Genre = 'short_play' | 'comic_series' | 'ai_series';
 export interface SeriesCast { name: string; role?: string; kind?: string; avatar?: string; }
-export interface SeasonSummary { seasonCount?: number; seasonLabel?: string; seasonIndex?: number; multiSeason?: boolean; }
+export interface SeasonSummary {
+  seasonCount?: number;
+  /** True only when the service computed seasonCount from a fresh, complete family snapshot. */
+  seasonVerified?: boolean;
+  seasonLabel?: string;
+  seasonIndex?: number;
+  multiSeason?: boolean;
+}
 export interface Series extends SeasonSummary {
   id: string; title: string; cover: string; intro: string; totalEpisodes: number; tags: string[]; actors: string[]; score?: string;
   recommendText?: string; heatText?: string; likeText?: string; favoriteText?: string;

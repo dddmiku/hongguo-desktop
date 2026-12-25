@@ -94,13 +94,16 @@ try{
  await page.screenshot({path:path.join(work,'search-suggestions.png')});
   await page.goto(origin+'/app.html');await page.locator('.discovery-hero-actions').getByRole('button',{name:'立即播放',exact:true}).click();await page.waitForSelector('.app-media-marker');
   await page.evaluate(()=>window.__qa.player=document.querySelector('.app-media-marker'));
+  const beforeMounts=await page.evaluate(()=>window.__qa.mounts);
   await input().fill('搜索');await page.getByRole('option',{name:'查看 搜索找到的新故事',exact:true}).waitFor({timeout:4000});await page.getByRole('option',{name:'查看 搜索找到的新故事',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('.detail-copy h2')?.textContent==='搜索找到的新故事');
-  check('实际App建议回调打开对应详情并保留原播放状态',await page.evaluate(()=>document.querySelector('.app-media-marker')===window.__qa.player&&window.__qa.player.dataset.active==='true'&&window.__qa.mounts===1&&!window.__qa.requests.some(route=>route.startsWith('/catalog/search?'))));
+  const appState=await page.evaluate(()=>({same:document.querySelector('.app-media-marker')===window.__qa.player,active:window.__qa.player?.dataset.active,mounts:window.__qa.mounts,searchRequests:window.__qa.requests.filter(route=>route.startsWith('/catalog/search?'))}));
+  check('实际App建议回调打开对应详情并保留原播放状态',appState.same&&appState.active==='true'&&appState.mounts===beforeMounts&&appState.searchRequests.length===0,{...appState,beforeMounts});
   await page.getByRole('dialog').getByLabel('关闭',{exact:true}).click();await page.keyboard.press('Control+k');
   check('实际App原Ctrl K快捷键仍聚焦独立搜索组件',await input().evaluate(node=>document.activeElement===node&&node.selectionStart===0&&node.selectionEnd===node.value.length));
   await input().fill('完整搜索');await input().press('Enter');await page.getByRole('heading',{name:'“完整搜索” 的搜索结果',exact:true}).waitFor({timeout:4000});
-  check('实际App提交进入完整搜索页并提供返回原播放入口',await page.evaluate(()=>window.__qa.requests.includes('/catalog/search?q='+encodeURIComponent('完整搜索'))&&document.querySelector('.app-media-marker')===window.__qa.player&&window.__qa.player.dataset.active==='false'&&window.__qa.mounts===1)&&await page.getByRole('button',{name:'返回播放',exact:true}).count()===1);
+  const submitState=await page.evaluate(()=>({request:window.__qa.requests.includes('/catalog/search?q='+encodeURIComponent('完整搜索')),same:document.querySelector('.app-media-marker')===window.__qa.player,active:window.__qa.player?.dataset.active,mounts:window.__qa.mounts}));
+  check('实际App提交进入完整搜索页并提供返回原播放入口',submitState.request&&submitState.same&&submitState.active==='false'&&submitState.mounts===beforeMounts&&await page.getByRole('button',{name:'返回播放',exact:true}).count()===1,{...submitState,beforeMounts});
   await page.keyboard.press('Control+k');await input().fill('搜索');await page.getByRole('option',{name:'查看 搜索找到的新故事',exact:true}).waitFor({timeout:4000});await page.screenshot({path:path.join(work,'search-suggestions-app.png')});
  check('独立测试窗口隐藏静音，无渲染异常',errors.length===0&&await instance.evaluate(({BrowserWindow,webContents})=>BrowserWindow.getAllWindows().every(window=>!window.isVisible())&&webContents.getAllWebContents().every(contents=>contents.isAudioMuted())));
 }catch(error){checks.push({name:'实时搜索下拉验收',ok:false,errorType:error.name,message:error.message});console.error(error.name+': '+error.message);process.exitCode=1;}

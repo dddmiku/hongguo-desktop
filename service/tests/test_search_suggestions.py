@@ -24,25 +24,32 @@ class SearchSuggestionsTests(unittest.TestCase):
         self.web=types.SimpleNamespace(suggestions=Mock(return_value=[item(n) for n in range(8)]),search=Mock())
         self.provider=Provider(Path(self.temp.name),self.sdk,web_search=self.web);self.addCleanup(self.provider.close)
 
-    def test_anonymous_official_web_suggestions_are_bounded_and_cached(self):
+    def test_mobile_suggestions_are_bounded_and_cached(self):
         for _ in range(2):
             result=self.provider.search_suggestions('无敌财神')
-            self.assertEqual(len(result['items']),8);self.assertEqual(result['source'],'official-web')
-        self.web.suggestions.assert_called_once_with('无敌财神',max_items=8)
-        self.sdk.suggestions.assert_not_called()
+            self.assertEqual(len(result['items']),8);self.assertEqual(result['source'],'mobile')
+        self.sdk.suggestions.assert_called_once_with('无敌财神',max_items=8)
+        self.web.suggestions.assert_not_called()
 
-    def test_web_failure_uses_mobile_drama_suggestions(self):
-        self.web.suggestions.side_effect=RuntimeError('controlled unavailable')
+    def test_mobile_failure_uses_official_web_suggestions(self):
+        self.sdk.suggestions.side_effect=RuntimeError('controlled unavailable')
         result=self.provider.search_suggestions('无敌财神')
-        self.assertEqual(result['source'],'mobile');self.assertEqual(len(result['items']),8)
+        self.assertEqual(result['source'],'official-web');self.assertEqual(len(result['items']),8)
+        self.web.suggestions.assert_called_once_with('无敌财神',max_items=8)
         self.sdk.suggestions.assert_called_once_with('无敌财神',max_items=8)
 
+    def test_mobile_empty_result_uses_official_web_suggestions(self):
+        self.sdk.suggestions.return_value=SearchRows([],complete=True)
+        result=self.provider.search_suggestions('无敌财神')
+        self.assertEqual(result['source'],'official-web');self.assertEqual(len(result['items']),8)
+        self.web.suggestions.assert_called_once_with('无敌财神',max_items=8)
+
     def test_partial_suggestions_can_retry_without_cached_failure(self):
-        self.web.suggestions.side_effect=RuntimeError('controlled unavailable')
         self.sdk.suggestions.side_effect=[SearchRows([item(0)],complete=False),SearchRows([item(0),item(1)])]
         self.assertIn('warning',self.provider.search_suggestions('无敌财神'))
         self.assertEqual(len(self.provider.search_suggestions('无敌财神')['items']),2)
         self.assertEqual(self.sdk.suggestions.call_count,2)
+        self.web.suggestions.assert_not_called()
 
     def test_suggestion_route_remains_authenticated_and_passes_query(self):
         client=TestClient(create_app(self.provider,'a'*64))
