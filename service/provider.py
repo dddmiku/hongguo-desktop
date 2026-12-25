@@ -32,7 +32,10 @@ import network
 import danmaku as danmaku_contract
 import rank_metadata
 from favorite_sync import set_favorite as reconcile_favorite
-from api_runtime_config import cached_playback_hosts, load_playback_hosts
+from api_runtime_config import (
+    DEFAULT_REFRESH_SECONDS, cached_playback_config, cached_playback_hosts,
+    load_playback_config, load_playback_hosts,
+)
 from progress_contract import build_playback_progress_item, build_progress_item, epoch_seconds, mobile_position_seconds
 from source_download import SourceDownloader
 from seasons import SeasonResolver
@@ -457,10 +460,21 @@ class Provider:
         # Never honor a stale legacy proxy override; HG_PROXY_MODE is the only
         # desktop network policy, including for a process that reused a module.
         sdk.HONGGUO_PROXY = ""
-        # Load only previously validated host priorities synchronously, then
-        # refresh the small data-only manifest in the background. A GitHub
-        # outage never blocks service startup or prevents use of built-in routes.
-        sdk._PLAYBACK_API_HOSTS = cached_playback_hosts(data_dir, sdk._API_HOSTS)
+        # Load only previously validated route data synchronously, then refresh
+        # the small data-only manifest in the background. A GitHub outage never
+        # blocks service startup or prevents use of built-in routes.
+        runtime_config = cached_playback_config(data_dir, sdk._API_HOSTS)
+
+        def install_playback_runtime(config):
+            configure = getattr(sdk, "configure_playback_runtime", None)
+            if callable(configure):
+                configure(config)
+                return
+            sdk._PLAYBACK_API_HOSTS = list(config.get("playbackHosts") or [])
+            sdk._PLAYBACK_ROUTES = [dict(route) for route in config.get("playbackRoutes") or []]
+            sdk._PLAYBACK_PROFILE = dict(config.get("playbackProfile") or {})
+
+        install_playback_runtime(runtime_config)
         account = importlib.import_module("vendor.desktop_account")
         sdk.FEED_MAX_PAGES = 4
         # The category endpoint now returns an empty HTTP 200 when unsigned.
@@ -529,12 +543,15 @@ class Provider:
             # The store's credential-free status exposes a recoverable error.
             pass
         def refresh_playback_hosts():
+            delay = runtime_config.get("refreshSeconds") or DEFAULT_REFRESH_SECONDS
             while not provider._closed.is_set():
                 try:
-                    sdk._PLAYBACK_API_HOSTS = load_playback_hosts(data_dir, sdk._API_HOSTS)
+                    updated = load_playback_config(data_dir, sdk._API_HOSTS)
+                    install_playback_runtime(updated)
+                    delay = updated.get("refreshSeconds") or DEFAULT_REFRESH_SECONDS
                 except Exception:
-                    pass
-                if provider._closed.wait(6 * 60 * 60):
+                    delay = min(delay, 60)
+                if provider._closed.wait(delay):
                     break
         threading.Thread(target=refresh_playback_hosts, name="playback-host-config", daemon=True).start()
         return provider

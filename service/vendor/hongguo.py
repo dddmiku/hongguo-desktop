@@ -335,6 +335,137 @@ _API_HOSTS = [h.strip() for h in os.environ.get('HG_API_HOSTS', '').split(',') i
 _api_host_pref = None
 _PLAYBACK_API_HOSTS = []
 _playback_host_pref = None
+_PLAYBACK_ROUTES = []
+_PLAYBACK_PROFILE = {}
+_playback_route_health = {}
+_playback_host_health = {}
+
+
+def _default_playback_routes():
+    return [
+        {'id': 'player', 'kind': 'player_bucket', 'method': 'POST',
+         'path': '/novel/player/multi_video_model/player/v1'},
+        {'id': 'multi', 'kind': 'multi_bucket', 'method': 'POST',
+         'path': '/novel/player/multi_video_model/v1/'},
+        {'id': 'single', 'kind': 'single', 'method': 'POST',
+         'path': '/novel/player/video_model/v1/'},
+        {'id': 'tab-multi', 'kind': 'video_tab_multi', 'method': 'GET',
+         'path': '/reading/bookapi/video_tab/multi_video_model/v1/'},
+        {'id': 'tab-single', 'kind': 'video_tab_single', 'method': 'GET',
+         'path': '/reading/bookapi/video_tab/video_model/v1/'},
+    ]
+
+
+def _playback_route_snapshot():
+    """Return a per-request copy of configured routes, learned order first."""
+    configured = globals().get('_PLAYBACK_ROUTES') or []
+    routes = [dict(route) for route in configured
+              if isinstance(route, dict) and route.get('kind') in
+              ('player_bucket', 'multi_bucket', 'single', 'video_tab_multi', 'video_tab_single')]
+    if not routes:
+        routes = _default_playback_routes()
+    health = globals().get('_playback_route_health')
+    if not isinstance(health, dict) or not any(
+            isinstance(item, dict) and item.get('successAt', 0) > 0 for item in health.values()):
+        return routes
+    now = time.time()
+    indexed = list(enumerate(routes))
+
+    def rank(item):
+        index, route = item
+        state = health.get(route.get('id'), {})
+        if not isinstance(state, dict):
+            state = {}
+        failed = float(state.get('failUntil') or 0) > now
+        return (1 if failed else 0, -float(state.get('successAt') or 0), index)
+
+    return [route for _, route in sorted(indexed, key=rank)]
+
+
+def _note_playback_route(route_id, success):
+    if not isinstance(route_id, str) or not route_id:
+        return
+    health = globals().setdefault('_playback_route_health', {})
+    if not isinstance(health, dict):
+        health = {}
+        globals()['_playback_route_health'] = health
+    now = time.time()
+    old = health.get(route_id) if isinstance(health.get(route_id), dict) else {}
+    if success:
+        health[route_id] = {'successAt': now, 'failUntil': 0.0}
+    else:
+        failures = min(int(old.get('failures') or 0) + 1, 6)
+        health[route_id] = {
+            'successAt': float(old.get('successAt') or 0),
+            'failures': failures,
+            'failUntil': now + min(1800, 60 * (2 ** (failures - 1))),
+        }
+    if len(health) > 32:
+        for key, _ in sorted(health.items(), key=lambda item: float(
+                (item[1] or {}).get('successAt') or 0))[:-32]:
+            health.pop(key, None)
+
+
+def _note_playback_host(host, success):
+    if not isinstance(host, str) or not host:
+        return
+    health = globals().setdefault('_playback_host_health', {})
+    if not isinstance(health, dict):
+        health = {}
+        globals()['_playback_host_health'] = health
+    now = time.time()
+    old = health.get(host) if isinstance(health.get(host), dict) else {}
+    if success:
+        health[host] = {'successAt': now, 'failUntil': 0.0}
+    else:
+        failures = min(int(old.get('failures') or 0) + 1, 6)
+        health[host] = {
+            'successAt': float(old.get('successAt') or 0),
+            'failures': failures,
+            'failUntil': now + min(1800, 60 * (2 ** (failures - 1))),
+        }
+    if len(health) > 64:
+        for key, _ in sorted(health.items(), key=lambda item: float(
+                (item[1] or {}).get('successAt') or 0))[:-64]:
+            health.pop(key, None)
+
+
+def _playback_host_transport_failure(error):
+    """Only network/5xx failures inform host health; empty 200 and auth do not."""
+    if isinstance(error, requests.RequestException):
+        return True
+    if isinstance(error, UpstreamResponseError):
+        diagnostic = getattr(error, 'diagnostic', None)
+        status = diagnostic.get('http_status') if isinstance(diagnostic, dict) else None
+        return isinstance(status, int) and not isinstance(status, bool) and status >= 500
+    return False
+
+
+def configure_playback_runtime(config):
+    """Install validated runtime routing data without replacing identity state."""
+    global _PLAYBACK_API_HOSTS, _PLAYBACK_ROUTES, _PLAYBACK_PROFILE
+    if not isinstance(config, dict):
+        return False
+    hosts = config.get('playbackHosts')
+    routes = config.get('playbackRoutes')
+    profile = config.get('playbackProfile')
+    if isinstance(hosts, (list, tuple)):
+        copied_hosts = [str(host) for host in hosts if isinstance(host, str) and host]
+        if copied_hosts != _PLAYBACK_API_HOSTS:
+            globals()['_playback_host_health'] = {}
+        _PLAYBACK_API_HOSTS = copied_hosts
+    if isinstance(routes, (list, tuple)):
+        copied = [dict(route) for route in routes if isinstance(route, dict)]
+        if copied != _PLAYBACK_ROUTES:
+            globals()['_playback_route_health'] = {}
+        _PLAYBACK_ROUTES = copied
+    if isinstance(profile, dict):
+        headers = profile.get('headers')
+        _PLAYBACK_PROFILE = {
+            **{key: value for key, value in profile.items() if key in ('versionCode', 'versionName')},
+            **({'headers': dict(headers)} if isinstance(headers, dict) else {}),
+        }
+    return True
 
 def _api_hosts_ordered():
     """主机尝试顺序: 上次成功的最前, 其次配置的主机, 再其它镜像。"""
@@ -360,7 +491,15 @@ def playback_host_snapshot():
         ordered.append(_playback_host_pref)
     ordered.extend(_PLAYBACK_API_HOSTS or [])
     ordered.extend(_api_hosts_ordered())
-    return _copy_playback_host_snapshot(list(dict.fromkeys(ordered)))
+    hosts=list(dict.fromkeys(ordered))
+    health=globals().get('_playback_host_health')
+    if (_playback_host_pref and isinstance(health,dict)
+            and isinstance(health.get(_playback_host_pref),dict)
+            and float(health[_playback_host_pref].get('failUntil') or 0) > time.time()
+            and _playback_host_pref in hosts):
+        hosts.remove(_playback_host_pref)
+        hosts.append(_playback_host_pref)
+    return _copy_playback_host_snapshot(hosts)
 
 def _hq_apply_device_identity():
     path = os.path.join(os.environ['HG_DATA_DIR'], 'desktop-device.json')
@@ -510,6 +649,16 @@ def _apply_playback_request_headers(headers, path, now_ms=None):
     headers['x-tt-store-region-src'] = 'uid'
     headers.pop('x-tt-request-tag', None)
     headers.pop('x-tt-dt', None)
+    profile = globals().get('_PLAYBACK_PROFILE')
+    extra = profile.get('headers') if isinstance(profile, dict) else None
+    if isinstance(extra, dict):
+        for name, value in extra.items():
+            if (isinstance(name, str) and name in {
+                    'accept', 'accept-encoding', 'content-type', 'lc', 'passport-sdk-version',
+                    'sdk-version', 'x-vc-bdturing-sdk-version', 'x-xs-from-web',
+                    'x-tt-store-region', 'x-tt-store-region-src'}
+                    and isinstance(value, str) and value and len(value) <= 200):
+                headers[name] = value
 
 
 def _api_once(method, path, body, extra_query, signed=True, host=None):
@@ -614,6 +763,8 @@ def api(method, path, body=None, extra_query=None, max_retries=3, signed=True,
         for attempt in range(max_retries):
             try:
                 j = _api_once(method, path, body, extra_query, signed=signed, host=host)
+                if _is_playback_model_path(path):
+                    _note_playback_host(host, True)
                 if _api_host_pref != host:
                     _api_host_pref = host
                     pass
@@ -644,6 +795,8 @@ def api(method, path, body=None, extra_query=None, max_retries=3, signed=True,
                 time.sleep(wait)
             except (requests.RequestException, ValueError, UpstreamResponseError) as e:
                 last = e
+                if _is_playback_model_path(path) and _playback_host_transport_failure(e):
+                    _note_playback_host(host, False)
                 pass
                 if not desktop:
                     time.sleep(1.5 * (attempt + 1))
@@ -1217,125 +1370,154 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
         def _failure_streak(error):
             return _hq_empty_streak + 1 if _is_empty_ok(error) else 0
 
-        try:
-            response = api('POST', '/novel/player/multi_video_model/player/v1', body=body,
-                max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
-            _hq_empty_streak = 0
-            collect(response.get('data') or {})
-            for _hq_v in batch:
-                if str(_hq_v) in _hq_got:
-                    continue
-                model = _single_video_model(response, str(_hq_v))
-                if isinstance(model, dict) and video_model_tracks(model):
-                    _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
-        except (RiskControlError, AuthExpiredError, V5SigningError):
-            raise
-        except Exception as error:
-            _raise_if_identity_error(error)
-            _hq_empty_streak = _failure_streak(error)
-            _hq_got = {}
-        if len(_hq_got) < len(batch):
-            legacy = {
-                'biz_param': {
-                    'detail_page_version': 0, 'device_level': 3,
-                    'disable_digg_stat': False, 'disable_video_relate_book': False,
-                    'need_all_video_definition': True, 'need_mp4_align': False,
-                    'use_os_player': False, 'use_server_dns': False,
-                    'video_platform': 1024,
-                },
-                'mixed_video_id_map': {str(batch_content_type): batch},
-            }
-            try:
-                response = api('POST', '/novel/player/multi_video_model/v1/', body=legacy,
-                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
-                _hq_empty_streak = 0
-                collect(response.get('data') or {})
-            except (RiskControlError, AuthExpiredError, V5SigningError):
-                raise
-            except Exception as error:
-                _raise_if_identity_error(error)
-                _hq_empty_streak = _failure_streak(error)
-                pass
-        for _hq_v in batch:
-            if str(_hq_v) in _hq_got:
+        legacy = {
+            'biz_param': {
+                'detail_page_version': 0, 'device_level': 3,
+                'disable_digg_stat': False, 'disable_video_relate_book': False,
+                'need_all_video_definition': True, 'need_mp4_align': False,
+                'use_os_player': False, 'use_server_dns': False,
+                'video_platform': 1024,
+            },
+            'mixed_video_id_map': {str(batch_content_type): batch},
+        }
+        routes = _playback_route_snapshot()
+        for _route in routes:
+            _kind, _path = _route.get('kind'), _route.get('path')
+            if not isinstance(_path, str) or not _path.startswith('/'):
                 continue
-            # 74732 clients also call the signed single-model route. It accepts
-            # one video and an explicit content_type, so use it before the
-            # older batch/tab fallbacks and accept only this exact episode.
-            try:
-                response = api('POST', '/novel/player/video_model/v1/',
-                    body=_playback_single_body(str(_hq_v), _content_type_for(content_type, str(_hq_v))),
-                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
-                _hq_empty_streak = 0
-                model = _single_video_model(response, str(_hq_v))
-                if isinstance(model, dict) and video_model_tracks(model):
-                    _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
-            except (RiskControlError, AuthExpiredError, V5SigningError):
-                raise
-            except Exception as error:
-                _raise_if_identity_error(error)
-                _hq_empty_streak = _failure_streak(error)
-                pass
-        for _hq_v in batch:
-            if str(_hq_v) in _hq_got:
-                continue
-            if _hq_empty_streak < 2:
-                # The current player-model route may return HTTP 200 with an empty
-                # body. Try the signed video_tab multi-model route, and only accept
-                # a model keyed by this exact requested vid.
+            if _kind == 'player_bucket':
+                before = len(_hq_got)
                 try:
-                    _hq_j = api('GET', '/reading/bookapi/video_tab/multi_video_model/v1/',
-                        extra_query={'video_id': str(_hq_v), 'video_id_type': '0',
-                            'device_level': '1', 'need_all_video_definition': '1',
-                            'need_mp4_align': '0', 'use_os_player': '0',
-                            'video_platform': '1024', 'source': '0', 'from_video_id': ''},
+                    response = api('POST', _path, body=body,
                         max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
                     _hq_empty_streak = 0
-                    _hq_data = _hq_j.get('data') if isinstance(_hq_j, dict) else None
-                    if isinstance(_hq_data, dict):
-                        _hq_rows = _hq_data.get('video_model_data')
-                        if not isinstance(_hq_rows, dict):
-                            _hq_rows = _hq_data
-                        _hq_entry = _hq_rows.get(str(_hq_v)) if isinstance(_hq_rows, dict) else None
-                        _hq_model = _hq_entry.get('video_model') if isinstance(_hq_entry, dict) else None
-                        if isinstance(_hq_model, str):
-                            try:
-                                _hq_model = json.loads(_hq_model)
-                            except ValueError:
-                                _hq_model = None
-                        if isinstance(_hq_model, dict) and video_model_tracks(_hq_model):
-                            _hq_got[str(_hq_v)] = {'video_model': json.dumps(_hq_model, ensure_ascii=False)}
+                    collect(response.get('data') or {})
+                    for _hq_v in batch:
+                        if str(_hq_v) in _hq_got:
+                            continue
+                        model = _single_video_model(response, str(_hq_v))
+                        if isinstance(model, dict) and video_model_tracks(model):
+                            _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
+                    _note_playback_route(_route.get('id'), len(_hq_got) > before)
                 except (RiskControlError, AuthExpiredError, V5SigningError):
                     raise
                 except Exception as error:
                     _raise_if_identity_error(error)
                     _hq_empty_streak = _failure_streak(error)
-            if str(_hq_v) in _hq_got:
-                continue
-            try:
-                _hq_j = api('GET', '/reading/bookapi/video_tab/video_model/v1/',
-                    extra_query={'video_id': str(_hq_v), 'need_all_video_definition': '1'},
-                    max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
-                _hq_empty_streak = 0
-                _hq_vm = (_hq_j.get('data') or {}).get('video_model')
-                if _hq_vm:
-                    _hq_got[str(_hq_v)] = {'video_model': _hq_vm}
-            except (RiskControlError, AuthExpiredError, V5SigningError):
-                raise
-            except Exception as error:
-                _raise_if_identity_error(error)
-                _hq_empty_streak = _failure_streak(error)
-                continue
-        if not _hq_got and force and host_snapshot:
+                    _note_playback_route(_route.get('id'), False)
+            elif _kind == 'multi_bucket':
+                if len(_hq_got) >= len(batch):
+                    continue
+                before = len(_hq_got)
+                try:
+                    response = api('POST', _path, body=legacy,
+                        max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                    _hq_empty_streak = 0
+                    collect(response.get('data') or {})
+                    _note_playback_route(_route.get('id'), len(_hq_got) > before)
+                except (RiskControlError, AuthExpiredError, V5SigningError):
+                    raise
+                except Exception as error:
+                    _raise_if_identity_error(error)
+                    _hq_empty_streak = _failure_streak(error)
+                    _note_playback_route(_route.get('id'), False)
+            elif _kind == 'single':
+                _attempted = _succeeded = False
+                for _hq_v in batch:
+                    if str(_hq_v) in _hq_got:
+                        continue
+                    _attempted = True
+                    try:
+                        response = api('POST', _path,
+                            body=_playback_single_body(str(_hq_v), _content_type_for(content_type, str(_hq_v))),
+                            max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                        _hq_empty_streak = 0
+                        model = _single_video_model(response, str(_hq_v))
+                        if isinstance(model, dict) and video_model_tracks(model):
+                            _hq_got[str(_hq_v)] = {'video_model': json.dumps(model, ensure_ascii=False)}
+                            _succeeded = True
+                    except (RiskControlError, AuthExpiredError, V5SigningError):
+                        raise
+                    except Exception as error:
+                        _raise_if_identity_error(error)
+                        _hq_empty_streak = _failure_streak(error)
+                if _attempted:
+                    _note_playback_route(_route.get('id'), _succeeded)
+            elif _kind == 'video_tab_multi':
+                _attempted = _succeeded = False
+                for _hq_v in batch:
+                    if str(_hq_v) in _hq_got or _hq_empty_streak >= 2:
+                        continue
+                    _attempted = True
+                    try:
+                        _hq_j = api('GET', _path,
+                            extra_query={'video_id': str(_hq_v), 'video_id_type': '0',
+                                'device_level': '1', 'need_all_video_definition': '1',
+                                'need_mp4_align': '0', 'use_os_player': '0',
+                                'video_platform': '1024', 'source': '0', 'from_video_id': ''},
+                            max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                        _hq_empty_streak = 0
+                        _hq_data = _hq_j.get('data') if isinstance(_hq_j, dict) else None
+                        if isinstance(_hq_data, dict):
+                            _hq_rows = _hq_data.get('video_model_data')
+                            if not isinstance(_hq_rows, dict):
+                                _hq_rows = _hq_data
+                            _hq_entry = _hq_rows.get(str(_hq_v)) if isinstance(_hq_rows, dict) else None
+                            _hq_model = _hq_entry.get('video_model') if isinstance(_hq_entry, dict) else None
+                            if isinstance(_hq_model, str):
+                                try:
+                                    _hq_model = json.loads(_hq_model)
+                                except ValueError:
+                                    _hq_model = None
+                            if isinstance(_hq_model, dict) and video_model_tracks(_hq_model):
+                                _hq_got[str(_hq_v)] = {'video_model': json.dumps(_hq_model, ensure_ascii=False)}
+                                _succeeded = True
+                    except (RiskControlError, AuthExpiredError, V5SigningError):
+                        raise
+                    except Exception as error:
+                        _raise_if_identity_error(error)
+                        _hq_empty_streak = _failure_streak(error)
+                if _attempted:
+                    _note_playback_route(_route.get('id'), _succeeded)
+            elif _kind == 'video_tab_single':
+                _attempted = _succeeded = False
+                for _hq_v in batch:
+                    if str(_hq_v) in _hq_got:
+                        continue
+                    _attempted = True
+                    try:
+                        _hq_j = api('GET', _path,
+                            extra_query={'video_id': str(_hq_v), 'need_all_video_definition': '1'},
+                            max_retries=1, max_hosts=1, host_offset=host_offset, host_snapshot=host_snapshot)
+                        _hq_empty_streak = 0
+                        _hq_vm = (_hq_j.get('data') or {}).get('video_model')
+                        if _hq_vm:
+                            _hq_got[str(_hq_v)] = {'video_model': _hq_vm}
+                            _succeeded = True
+                    except (RiskControlError, AuthExpiredError, V5SigningError):
+                        raise
+                    except Exception as error:
+                        _raise_if_identity_error(error)
+                        _hq_empty_streak = _failure_streak(error)
+                        continue
+                if _attempted:
+                    _note_playback_route(_route.get('id'), _succeeded)
+            if len(_hq_got) >= len(batch):
+                break
+        _tab_single_routes = [route for route in routes
+                              if route.get('kind') == 'video_tab_single'
+                              and isinstance(route.get('path'), str)]
+        if not _hq_got and force and host_snapshot and _tab_single_routes:
             # Some active mirrors no longer serve batch player routes while the
             # signed per-video route remains live. Probe at most four later hosts
             # (one request each), accepting only a model for the requested VID.
+            _scan_path = _tab_single_routes[0]['path']
             _hq_scan_start = host_offset + 1
             _hq_scan_limit = 0 if _hq_empty_streak >= 3 else (2 if _hq_empty_streak >= 2 else 4)
             _hq_scan_end = min(len(host_snapshot), _hq_scan_start + _hq_scan_limit)
             for _hq_offset in range(_hq_scan_start, _hq_scan_end):
                 try:
-                    _hq_j = api('GET', '/reading/bookapi/video_tab/video_model/v1/',
+                    _hq_j = api('GET', _scan_path,
                         extra_query={'video_id': str(batch[0]), 'need_all_video_definition': '1'},
                         max_retries=1, max_hosts=1, host_offset=_hq_offset, host_snapshot=host_snapshot)
                     _hq_empty_streak = 0
@@ -1348,6 +1530,7 @@ def get_video_tracks(vids, force=False, batch_size=5, host_snapshot=None, conten
                             _hq_model = None
                     if isinstance(_hq_model, dict) and video_model_tracks(_hq_model):
                         _hq_got[str(batch[0])] = {'video_model': json.dumps(_hq_model, ensure_ascii=False)}
+                        _note_playback_route(_tab_single_routes[0].get('id'), True)
                         break
                 except (RiskControlError, AuthExpiredError, V5SigningError):
                     raise

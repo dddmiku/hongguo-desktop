@@ -379,6 +379,27 @@ class SdkHostContractTests(unittest.TestCase):
         self.assertEqual(self.signer.call_count, 8)
         self.assertEqual(len({urlsplit(call.args[1]).netloc for call in self.physical.call_args_list}), 8)
 
+    def test_failed_preferred_playback_host_is_demoted_for_the_next_snapshot(self):
+        preferred=self.scope['_API_HOSTS'][0]
+        self.scope['_playback_host_pref']=preferred
+        self.scope['_playback_host_health']={
+            preferred:{'successAt':1.0,'failures':1,'failUntil':1760000060.0},
+        }
+        snapshot=self.scope['playback_host_snapshot']()
+        self.assertEqual(snapshot[0],self.scope['_API_HOSTS'][1])
+        self.assertEqual(snapshot[-1],preferred)
+
+    def test_empty_http200_does_not_demote_host_but_transport_failure_does(self):
+        path='/novel/player/multi_video_model/player/v1'
+        self.physical.return_value=OfflineResponse()
+        with self.assertRaises(self.scope['UpstreamResponseError']):
+            self.scope['api']('GET',path,max_retries=1,max_hosts=1)
+        self.assertFalse(self.scope.get('_playback_host_health'))
+        self.physical.side_effect=requests.ConnectionError('controlled transport outage')
+        with self.assertRaises(requests.ConnectionError):
+            self.scope['api']('GET',path,max_retries=1,max_hosts=1)
+        self.assertIn(self.scope['_API_HOSTS'][0],self.scope['_playback_host_health'])
+
     def test_default_nonplayback_api_retains_transient_retry_and_unsigned_option(self):
         transient = RiskControlError("controlled transient response")
         transient.safe_response = {"code": 110001}

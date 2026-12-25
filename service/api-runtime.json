@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": 2,
+  "revision": 3,
+  "refreshSeconds": 900,
   "playbackHosts": [
     "api5-normal-sinfonlinea.fqnovel.com",
     "api5-normal-sinfonlineb.fqnovel.com",
@@ -10,5 +11,53 @@
     "api3-normal-sinfonlineb.fqnovel.com",
     "api5-normal.fqnovel.com",
     "api.fqnovel.com"
-  ]
+  ],
+  "playbackRoutes": [
+    {
+      "id": "player",
+      "kind": "player_bucket",
+      "method": "POST",
+      "path": "/novel/player/multi_video_model/player/v1"
+    },
+    {
+      "id": "multi",
+      "kind": "multi_bucket",
+      "method": "POST",
+      "path": "/novel/player/multi_video_model/v1/"
+    },
+    {
+      "id": "single",
+      "kind": "single",
+      "method": "POST",
+      "path": "/novel/player/video_model/v1/"
+    },
+    {
+      "id": "tab-multi",
+      "kind": "video_tab_multi",
+      "method": "GET",
+      "path": "/reading/bookapi/video_tab/multi_video_model/v1/"
+    },
+    {
+      "id": "tab-single",
+      "kind": "video_tab_single",
+      "method": "GET",
+      "path": "/reading/bookapi/video_tab/video_model/v1/"
+    }
+  ],
+  "playbackProfile": {
+    "versionCode": "74732",
+    "versionName": "7.4.7.32",
+    "headers": {
+      "accept": "application/json; charset=utf-8,application/x-protobuf",
+      "accept-encoding": "gzip",
+      "content-type": "application/json; charset=utf-8",
+      "lc": "101",
+      "passport-sdk-version": "5051452",
+      "sdk-version": "2",
+      "x-vc-bdturing-sdk-version": "4.0.3.cn",
+      "x-xs-from-web": "0",
+      "x-tt-store-region": "cn-sc",
+      "x-tt-store-region-src": "uid"
+    }
+  }
 }

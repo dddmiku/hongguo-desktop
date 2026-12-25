@@ -150,6 +150,19 @@ class SigningTests(unittest.TestCase):
         self.assertNotIn('x-tt-dt',sent['headers'])
         self.assertEqual(sent['headers']['x-ss-req-ticket'],payload['url'].split('_rticket=')[-1])
 
+    def test_validated_runtime_profile_overrides_only_allowlisted_playback_headers(self):
+        self.namespace['_PLAYBACK_PROFILE']={'headers':{
+            'lc':'777','x-vc-bdturing-sdk-version':'9.9.9','user-agent':'must-not-apply'}}
+        try:
+            body={'biz_param':{},'mixed_video_id_map':{'1004':['12345678']}}
+            self.namespace['_api_once']('POST','/novel/player/multi_video_model/player/v1',body,None)
+            sent=self.http.call_args.kwargs['headers']
+            self.assertEqual(sent['lc'],'777')
+            self.assertEqual(sent['x-vc-bdturing-sdk-version'],'9.9.9')
+            self.assertNotIn('must-not-apply',sent.get('user-agent',''))
+        finally:
+            self.namespace['_PLAYBACK_PROFILE']={}
+
     def test_playback_signer_receives_current_install_cookie_not_stale_install_id(self):
         self.namespace['session_loader']=lambda:{'cookie':'fixture-cookie','token':'fixture-'+'session'}
         self.namespace['committed_identity_loader']=lambda:{
@@ -809,6 +822,55 @@ class ModelRouteTests(unittest.TestCase):
         namespace=self.namespace(api)
         with self.assertRaises(namespace['UpstreamResponseError']):
             namespace['get_video_tracks']([requested],force=True)
+
+    def test_runtime_manifest_route_order_and_path_override_builtin_order(self):
+        vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
+        api=Mock(return_value={'code':0,'data':{'video_model':model}})
+        namespace=self.namespace(api)
+        namespace['_PLAYBACK_ROUTES']=[
+            {'id':'single-first','kind':'single','method':'POST','path':'/novel/player/video_model/v9/'},
+            {'id':'player','kind':'player_bucket','method':'POST','path':'/novel/player/multi_video_model/player/v1'},
+        ]
+        result=namespace['get_video_tracks']([vid],force=True)
+        self.assertEqual(result[vid][0]['main_url'],'https://cdn.example/video.mp4')
+        api.assert_called_once()
+        self.assertEqual(api.call_args.args,('POST','/novel/player/video_model/v9/'))
+
+    def test_successful_route_is_learned_ahead_of_failed_route_on_next_call(self):
+        vid='12345678';model={'video_list':[{'main_url':'https://cdn.example/video.mp4'}]}
+        upstream=type('UpstreamResponseError',(Exception,),{})
+        def route_call(method,path,**options):
+            if path=='/novel/player/video_model/v1/':
+                return {'code':0,'data':{'video_model':model}}
+            raise upstream('empty')
+        api=Mock(side_effect=route_call)
+        namespace=self.namespace(api)
+        namespace['_PLAYBACK_ROUTES']=[
+            {'id':'player','kind':'player_bucket','method':'POST','path':'/novel/player/multi_video_model/player/v1'},
+            {'id':'single','kind':'single','method':'POST','path':'/novel/player/video_model/v1/'},
+        ]
+        namespace['_playback_route_health']={}
+        namespace['get_video_tracks']([vid],force=True)
+        first=[call.args[1] for call in api.call_args_list]
+        api.reset_mock()
+        namespace['get_video_tracks']([vid],force=True)
+        second=[call.args[1] for call in api.call_args_list]
+        self.assertEqual(first,['/novel/player/multi_video_model/player/v1','/novel/player/video_model/v1/'])
+        self.assertEqual(second,['/novel/player/video_model/v1/'])
+
+    def test_configure_playback_runtime_installs_validated_data_and_resets_route_health(self):
+        namespace=functions(ROOT/'service/vendor/hongguo.py',{'configure_playback_runtime'},{
+            '_PLAYBACK_API_HOSTS':[],'_PLAYBACK_ROUTES':[],'_PLAYBACK_PROFILE':{},
+            '_playback_route_health':{'old':{'successAt':1}}})
+        routes=[{'id':'single','kind':'single','method':'POST','path':'/novel/player/video_model/v2/'}]
+        self.assertTrue(namespace['configure_playback_runtime']({
+            'playbackHosts':['api5-normal-sinfonlinec.fqnovel.com'],
+            'playbackRoutes':routes,
+            'playbackProfile':{'versionCode':'75132','headers':{'lc':'101'}}}))
+        self.assertEqual(namespace['_PLAYBACK_API_HOSTS'],['api5-normal-sinfonlinec.fqnovel.com'])
+        self.assertEqual(namespace['_PLAYBACK_ROUTES'],routes)
+        self.assertEqual(namespace['_PLAYBACK_PROFILE']['versionCode'],'75132')
+        self.assertEqual(namespace['_playback_route_health'],{})
 
 class PassportSigningTests(unittest.TestCase):
     def test_form_body_is_signed_with_its_actual_digest(self):
