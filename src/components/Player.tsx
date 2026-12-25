@@ -1,6 +1,6 @@
 /**
- * 红果桌面播放页。参考 原有跨季切换和 SeasonOverview。
- * 用当前已提交的作品更新标题、季度与集数 → 全屏工具条复用；不额外请求媒体。
+ * 红果桌面播放页。参考 HlsDeck 断点、跨季切换和 SeasonOverview。
+ * 用已提交作品更新标题与集数 → 失败保留当前断点或待选目标 → 重试；卸载时回收双槽、增量刷新追踪。
  * 依赖 React、现有播放器和 seasonStore，保留原控制参数。
  */
 import { SeasonCount } from './SeasonCount';
@@ -308,8 +308,13 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     const trace=new PlaybackTrace({sink:snapshot=>window.hongguo.recordPlaybackDiagnostics?.(snapshot)});playbackTrace.current=trace;
     const elements = videos.current.filter((element): element is HTMLVideoElement => !!element);
     const loader = new HlsDeckLoader(elements, window.hongguo, (deck, message) => {
-      if(current()===deck&&deck.target.compatible&&!compatible.current){compatible.current=true;void selectEpisode(deck.target.episode,false,deck.video.currentTime,true,true);return;}
-      if (current() === deck && mounted.current) { setError(message); setChrome(true); shouldPlay.current = false; }
+      // A late error from the outgoing deck does not own a pending selection or its retry target.
+      if(current()!==deck||!mounted.current||closed.current||retryTarget.current||
+         (requested.current&&requested.current!==deck.target)||deckAccounts.current.get(deck)!==latest.current.accountKey)return;
+      const start=deck.readPosition();
+      if(deck.target.compatible&&!compatible.current){compatible.current=true;void selectEpisode(deck.target.episode,false,start,true,true);return;}
+      retryTarget.current={...deck.target,start};
+      shouldPlay.current=false;deck.video.pause();setPlaying(false);setError(message);setChrome(true);
     },(wanted,message)=>{
       const deck=current();
       if(mounted.current&&(!deck&&requested.current===wanted||deck?.target===wanted&&!requested.current))setPhase(message);
@@ -323,11 +328,12 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       deck=>{
         if(current()!==deck||!visible.current||closed.current||requested.current
           ||seasonTransition.current||seasonPick.current||retryTarget.current)return false;
-        void selectEpisode(deck.target.episode,false,deck.video.currentTime,true,true);
+        void selectEpisode(deck.target.episode,false,deck.readPosition(),true,true);
         return true;
       });
     const controller = new SeamlessSwitcher<VideoDeck>({
-      prepare: async(index, wanted, signal, prewarm) => {const account=latest.current.accountKey;const deck=await loader.prepare(index,wanted,signal,prewarm);if(account!==latest.current.accountKey){await deck.release();throw new DOMException('Account changed','AbortError');}deckAccounts.current.set(deck,account);deck.video.dataset.seriesId=wanted.seriesId;deck.video.dataset.episode=String(wanted.episode);return deck;},
+      prepare: async(index, wanted, signal, prewarm, handoff) => {const account=latest.current.accountKey;const deck=await loader.prepare(index,wanted,signal,prewarm,handoff);if(account!==latest.current.accountKey){await deck.release();throw new DOMException('Account changed','AbortError');}deckAccounts.current.set(deck,account);deck.video.dataset.seriesId=wanted.seriesId;deck.video.dataset.episode=String(wanted.episode);return deck;},
+      promote: (index, wanted) => loader.promote(index, wanted),
       present: (deck, previous, automatic) => {
         trace.record({stage:'switcher',action:'commit',reason:automatic?'auto-switch':'manual-play',deckSlot:deck.index,episode:deck.target.episode,currentTime:deck.video.currentTime});
 
@@ -348,7 +354,13 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       afterPresent: nextPaint,
     });
     switcher.current = controller; void selectEpisode(starting.episode, false, starting.position);
-    return () => { trace.record({stage:'player',action:'dispose',reason:'released'});try{void window.hongguo.recordPlaybackDiagnostics?.(trace.snapshot()).catch(()=>{});}catch{}trace.dispose();if(playbackTrace.current===trace)playbackTrace.current=null;mounted.current = false; closed.current = true;seasonPick.current=null;continuation.current?.reset();seasonGeneration.current++;mediaPreload(window.hongguo).clear(preloadOwner);mediaPrefetch(window.hongguo).clear(); clearTimeout(clickTimer.current); clearTimeout(hideTimer.current); void saveDeck(controller.current); void controller.close(); };
+    return () => {
+      mounted.current=false;closed.current=true;seasonPick.current=null;continuation.current?.reset();seasonGeneration.current++;
+      mediaPreload(window.hongguo).clear(preloadOwner);mediaPrefetch(window.hongguo).clear();
+      clearTimeout(clickTimer.current);clearTimeout(hideTimer.current);void saveDeck(controller.current);void controller.close();
+      trace.record({stage:'player',action:'dispose',reason:'released'});void trace.flush();trace.dispose();
+      if(playbackTrace.current===trace)playbackTrace.current=null;
+    };
   }, [starting, hide, selectEpisode, saveDeck,resetSeason,preloadOwner,applyBuffer]);
   const lastAccount=useRef(accountKey);
   useEffect(()=>{if(lastAccount.current===accountKey)return;lastAccount.current=accountKey;cancelSeasonPick();resetSeason(latest.current.detail.series.id);switcher.current?.cancelPending();requested.current=null;interruptedTarget.current=null;setPendingEpisode(null);setPendingPosition(null);shouldPlay.current=false;current()?.video.pause();completion.current.reset();},[accountKey,resetSeason,cancelSeasonPick]);
@@ -404,9 +416,8 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     shouldPlay.current=false;visible.current=false;closed.current=true;current()?.video.pause();
     playbackTrace.current?.record({stage:'player',action:'stop',reason:'released'});
     await save();
-    try{if(playbackTrace.current)await window.hongguo.recordPlaybackDiagnostics?.(playbackTrace.current.snapshot());}catch{}
     await switcher.current?.close();
-    try{if(playbackTrace.current)await window.hongguo.recordPlaybackDiagnostics?.(playbackTrace.current.snapshot());}catch{}
+    await playbackTrace.current?.flush();
   }), [save]);
   const seekTo=useCallback((value:number,revealControls=true)=>{const deck=current();if(!deck||!knownDuration(deck.duration))return;
     // Stay inside the seekable range's final-sample margin. A held key at the

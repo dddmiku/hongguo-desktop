@@ -1,15 +1,129 @@
+/**
+ * 红果 PC 双槽切集及退出回归。参考 SeamlessSwitcher、Player.nextPaint 的交接顺序。
+ * 用可控 prepare、展示、绘制与释放回调模拟接管、重入、取消、晚到及异常，核实归属、重试和回收。
+ * 依赖 Vitest；运行 node node_modules/vitest/vitest.mjs run src/playback/SeamlessSwitcher.test.ts，无需网络。
+ */
 import { afterEach, describe, it, expect, vi } from 'vitest';
-import { SeamlessSwitcher, type PlaybackTarget, type PreparedDeck } from './SeamlessSwitcher';
+import { SeamlessSwitcher, type PlaybackTarget, type PreparationHandoff, type PreparedDeck } from './SeamlessSwitcher';
 import { MediaSessionTaskError } from './MediaSessionLease';
 const target=(episode:number,start=0):PlaybackTarget=>({seriesId:'12345678',episode,quality:'1080p',start});
-function fixture(){
-  const events:string[]=[],requests:{index:number;target:PlaybackTarget;signal:AbortSignal;prewarm:boolean;resolve:(value:PreparedDeck)=>void;reject:(error:Error)=>void}[]=[];
+function fixture(afterPresent?:()=>Promise<void>){
+  const events:string[]=[],requests:{index:number;target:PlaybackTarget;signal:AbortSignal;prewarm:boolean;handoff?:PreparationHandoff;resolve:(value:PreparedDeck)=>void;reject:(error:Error)=>void}[]=[],promote=vi.fn<(index:number,target:PlaybackTarget)=>void>();
   let painted!:()=>void;
-  const controller=new SeamlessSwitcher({prepare:(index,wanted,signal,prewarm=false)=>new Promise<PreparedDeck>((resolve,reject)=>requests.push({index,target:wanted,signal,prewarm,resolve,reject})),present:(next,previous)=>events.push(`present:${next.target.episode}:was:${previous?.target.episode||0}`),afterPresent:()=>new Promise<void>(resolve=>{painted=resolve;})});
+  const controller=new SeamlessSwitcher({prepare:(index,wanted,signal,prewarm=false,handoff)=>new Promise<PreparedDeck>((resolve,reject)=>requests.push({index,target:wanted,signal,prewarm,handoff,resolve,reject})),promote,present:(next,previous)=>events.push(`present:${next.target.episode}:was:${previous?.target.episode||0}`),afterPresent:afterPresent??(()=>new Promise<void>(resolve=>{painted=resolve;}))});
   const resolve=(n:number)=>{const r=requests[n];const deck={index:r.index,target:r.target,release:vi.fn<() => void | Promise<void>>(()=>{events.push(`release:${r.target.episode}`);})};r.resolve(deck);return deck;};
-  return {controller,requests,events,resolve,paint:()=>painted()};
+  return {controller,requests,events,promote,resolve,paint:()=>painted()};
 }
 const tick=async()=>{await Promise.resolve();await Promise.resolve();};
+describe('切集时的释放边界',()=>{
+  afterEach(()=>vi.useRealTimers());
+  it.each(['present','afterPresent'] as const)('%s 同步重入切集，必须先等旧槽绘制和实际回收再复用',async phase=>{
+    vi.useFakeTimers();
+    const prepared:number[]=[],released:number[]=[],paints:(()=>void)[]=[];
+    let finishRelease!:()=>void,nested!:Promise<PreparedDeck|null>;
+    const controller:SeamlessSwitcher<PreparedDeck>=new SeamlessSwitcher<PreparedDeck>({
+      async prepare(index,wanted){
+        const ep=wanted.episode;prepared.push(ep);
+        return {index,target:wanted,release(){
+          released.push(ep);
+          if(ep===1)return new Promise<void>(resolve=>{finishRelease=resolve;});
+        }};
+      },
+      present(deck){if(phase==='present'&&deck.target.episode===2)nested=controller.select(target(3));},
+      afterPresent(){
+        if(phase==='afterPresent'&&!paints.length)nested=controller.select(target(3));
+        return new Promise<void>(resolve=>paints.push(resolve));
+      },
+    });
+    await controller.select(target(1));await controller.select(target(2));await vi.advanceTimersByTimeAsync(0);
+    expect(prepared).toEqual([1,2]);expect(released).toEqual([]);
+    paints[0]();await vi.advanceTimersByTimeAsync(0);
+    expect(prepared).toEqual([1,2]);expect(released).toEqual([1]);
+    finishRelease();await vi.advanceTimersByTimeAsync(0);
+    expect(prepared).toEqual([1,2,3]);expect((await nested)?.index).toBe(0);
+    paints[1]();await vi.advanceTimersByTimeAsync(0);await controller.close();
+    expect(released).toEqual([1,2,3]);
+  });
+  it('展示回调抛错时旧槽仍回收一次，关闭可回收已接管的新槽',async()=>{
+    const released:number[]=[],afterPresent=vi.fn(async()=>{});
+    const controller=new SeamlessSwitcher<PreparedDeck>({
+      async prepare(index,wanted){return {index,target:wanted,release(){released.push(wanted.episode);}};},
+      present(deck){if(deck.target.episode===2)throw new Error('presentation interrupted');},afterPresent,
+    });
+    await controller.select(target(1));await expect(controller.select(target(2))).resolves.toBeNull();
+    expect(afterPresent).not.toHaveBeenCalled();expect(released).toEqual([1]);
+    await controller.close();expect(released).toEqual([1,2]);
+  });
+  it('展示期间同步退出须等待旧槽的异步回收，不再启动绘制',async()=>{
+    vi.useFakeTimers();
+    let finishRelease!:()=>void,closing!:Promise<void>;
+    const released:number[]=[],closed=vi.fn(),afterPresent=vi.fn(async()=>{});
+    const controller:SeamlessSwitcher<PreparedDeck>=new SeamlessSwitcher<PreparedDeck>({
+      async prepare(index,wanted){return {index,target:wanted,release(){
+        released.push(wanted.episode);
+        if(wanted.episode===1)return new Promise<void>(resolve=>{finishRelease=resolve;});
+      }};},
+      present(deck){if(deck.target.episode===2)closing=controller.close().then(closed);},afterPresent,
+    });
+    await controller.select(target(1));await controller.select(target(2));await vi.advanceTimersByTimeAsync(0);
+    expect(afterPresent).not.toHaveBeenCalled();expect(closed).not.toHaveBeenCalled();
+    finishRelease();await closing;await controller.close();
+    expect(released.sort()).toEqual([1,2]);expect(closed).toHaveBeenCalledOnce();
+  });
+  it.each(['warm','select'] as const)('%s 忽略 abort 时退出仍立即释放当前槽，晚到的解码槽只回收一次',async action=>{
+    vi.useFakeTimers();
+    const f=fixture(),first=f.controller.select(target(1));await tick();const current=f.resolve(0);await first;
+    const pending=f.controller[action](target(2));await tick();
+    const closed=vi.fn(),closing=f.controller.close().then(closed);await vi.advanceTimersByTimeAsync(0);
+    expect(f.requests[1].signal.aborted).toBe(true);
+    expect(current.release).toHaveBeenCalledOnce();expect(f.controller.current).toBeNull();expect(closed).toHaveBeenCalledOnce();
+    const late=f.resolve(1);await expect(pending).resolves.toBeNull();await closing;await f.controller.close();
+    expect(late.release).toHaveBeenCalledOnce();expect(current.release).toHaveBeenCalledOnce();
+    expect(f.events).not.toContain('present:2:was:1');
+  });
+  it('退出不等待挂起的绘制，也不启动已排队的下一集；迟到绘制不得二次释放',async()=>{
+    vi.useFakeTimers();
+    const f=fixture(),first=f.controller.select(target(1));await tick();const previous=f.resolve(0);await first;
+    const second=f.controller.select(target(2));await tick();const current=f.resolve(1);await second;
+    const warm=f.controller.warm(target(3)),warmDone=vi.fn();void warm.then(warmDone);
+    const closed=vi.fn(),closing=f.controller.close().then(closed);await vi.advanceTimersByTimeAsync(0);
+    expect(previous.release).toHaveBeenCalledOnce();expect(current.release).toHaveBeenCalledOnce();
+    expect(closed).toHaveBeenCalledOnce();expect(warmDone).toHaveBeenCalledWith(null);
+    f.paint();await closing;await warm;expect(previous.release).toHaveBeenCalledOnce();expect(f.requests).toHaveLength(2);
+  });
+  it('已取消的暖槽返回前不阻塞退出，迟到的槽被回收且排队的手动切集不再开始',async()=>{
+    vi.useFakeTimers();
+    const f=fixture(),first=f.controller.select(target(1));await tick();const current=f.resolve(0);await first;
+    const warm=f.controller.warm(target(2));await tick();const manual=f.controller.select(target(3));await tick();
+    expect(f.requests[1].signal.aborted).toBe(true);
+    const closed=vi.fn();void f.controller.close().then(closed);await vi.advanceTimersByTimeAsync(0);
+    expect(current.release).toHaveBeenCalledOnce();expect(closed).toHaveBeenCalledOnce();
+    const late=f.resolve(1);await expect(Promise.all([warm,manual])).resolves.toEqual([null,null]);
+    expect(late.release).toHaveBeenCalledOnce();expect(f.requests).toHaveLength(2);
+  });
+  it.each(['warm','cancel','paint'] as const)('退出等待 %s 已取得的槽异步释放完成，不重复释放',async mode=>{
+    vi.useFakeTimers();
+    const f=fixture(),first=f.controller.select(target(1));await tick();const original=f.resolve(0);await first;
+    const warming=f.controller.warm(target(2));await tick();const prepared=f.resolve(1);await warming;
+    let finish!:()=>void;
+    (mode==='paint'?original:prepared).release.mockImplementation(()=>new Promise<void>(resolve=>{finish=resolve;}));
+    if(mode==='paint'){await f.controller.select(target(2));f.paint();await tick();}
+    if(mode==='cancel')f.controller.cancelPending();
+    const closed=vi.fn(),closing=f.controller.close().then(closed);await vi.advanceTimersByTimeAsync(0);
+    expect(original.release).toHaveBeenCalledOnce();expect(prepared.release).toHaveBeenCalledOnce();
+    expect(closed).not.toHaveBeenCalled();finish();await closing;expect(closed).toHaveBeenCalledOnce();
+  });
+  it.each(['throw','reject'] as const)('绘制回调 %s 不阻止释放旧槽或下一集预热',async mode=>{
+    vi.useFakeTimers();
+    const f=fixture(()=>{const error=new Error('paint unavailable');if(mode==='throw')throw error;return Promise.reject(error);});
+    const first=f.controller.select(target(1));await tick();const old=f.resolve(0);await first;
+    const second=f.controller.select(target(2));await tick();const current=f.resolve(1);const committed=await second;
+    const warm=f.controller.warm(target(3));await vi.advanceTimersByTimeAsync(0);
+    expect(committed).toBe(current);expect(old.release).toHaveBeenCalledOnce();expect(f.requests).toHaveLength(3);
+    const next=f.resolve(2);await expect(warm).resolves.toBe(next);await f.controller.close();
+    expect(next.release).toHaveBeenCalledOnce();expect(current.release).toHaveBeenCalledOnce();
+  });
+});
 describe('解码后原子切集',()=>{
   it('手动选择接管同目标自动切集，旧自动提交守卫失效不能取消新选择',async()=>{
     const f=fixture(),first=f.controller.select(target(1));await tick();f.resolve(0);await first;
@@ -25,6 +139,20 @@ describe('解码后原子切集',()=>{
   });
   it('新首帧准备之前不提交或释放当前画面，提交后等待绘制才释放旧槽',async()=>{const f=fixture();const first=f.controller.select(target(1));await tick();const old=f.resolve(0);await first;const second=f.controller.select(target(2));await tick();expect(f.controller.current).toBe(old);expect(old.release).not.toHaveBeenCalled();expect(f.events).toEqual(['present:1:was:0']);const next=f.resolve(1);await second;expect(f.controller.current).toBe(next);expect(old.release).not.toHaveBeenCalled();f.paint();await tick();expect(f.events).toEqual(['present:1:was:0','present:2:was:1','release:1']);});
   it('切集时复用进行中的完整预热，且不重新申请解码槽',async()=>{const f=fixture();const first=f.controller.select(target(1));await tick();f.resolve(0);await first;const warming=f.controller.warm(target(2));await tick();expect(f.requests[1].prewarm).toBe(true);expect(f.controller.current?.target.episode).toBe(1);const switching=f.controller.select(target(2),true);await tick();expect(f.requests).toHaveLength(2);expect(f.requests[1].prewarm).toBe(true);const warm=f.resolve(1);await expect(warming).resolves.toBe(warm);await expect(switching).resolves.toBe(warm);expect(f.controller.current).toBe(warm);f.paint();});
+  it('未接管暖槽不提前交接，自动切集提升时只通知适配器一次',async()=>{
+    vi.useFakeTimers();
+    const f=fixture(),first=f.controller.select(target(1));await tick();f.resolve(0);await first;
+    const warming=f.controller.warm(target(2));await tick();
+    expect(f.requests[1].prewarm).toBe(true);expect(f.requests[1].handoff?.promoted).toBe(false);expect(f.promote).not.toHaveBeenCalled();
+    const switching=f.controller.select(target(2),true),duplicate=f.controller.select(target(2),true);
+    expect(f.requests[1].handoff?.promoted).toBe(true);
+    expect(f.promote).toHaveBeenCalledExactlyOnceWith(1,f.requests[1].target);
+    const deck=f.resolve(1);
+    await expect(warming).resolves.toBe(deck);
+    await expect(switching).resolves.toBeNull();
+    await expect(duplicate).resolves.toBe(deck);
+    expect(f.controller.current).toBe(deck);f.paint();await f.controller.close();
+  });
   it('快速连续切集取消过期准备，旧画面保持直到最后请求已解码',async()=>{const f=fixture();const first=f.controller.select(target(1));await tick();const old=f.resolve(0);await first;const stale=f.controller.select(target(2));await tick();const last=f.controller.select(target(3));await tick();expect(f.requests[1].signal.aborted).toBe(true);const discarded=f.resolve(1);await stale;await tick();expect(discarded.release).toHaveBeenCalledOnce();expect(f.controller.current).toBe(old);f.resolve(2);await last;expect(f.controller.current?.target.episode).toBe(3);expect(f.events).not.toContain('present:2:was:1');f.paint();});
   it('失败不会丢当前画面，原观看集数仍然可靠',async()=>{const f=fixture();const first=f.controller.select(target(8,30));await tick();const old=f.resolve(0);await first;const fail=f.controller.select(target(9));await tick();f.requests[1].reject(new Error('source unavailable'));await expect(fail).rejects.toThrow('source unavailable');expect(f.controller.current).toBe(old);expect(f.controller.current?.target.start).toBe(30);expect(old.release).not.toHaveBeenCalled();});
   it('已完成暖槽取消时会释放，关闭也释放活动槽',async()=>{const f=fixture();const first=f.controller.select(target(1));await tick();const old=f.resolve(0);await first;f.controller.warm(target(2));await tick();const warm=f.resolve(1);await tick();f.controller.cancelPending();expect(warm.release).toHaveBeenCalledOnce();await f.controller.close();expect(old.release).toHaveBeenCalledOnce();});

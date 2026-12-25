@@ -1,3 +1,8 @@
+/**
+ * 本地播放会话归属回归，参考 MediaSessionLease 的心跳、取消和替换语义。
+ * 通过内存 transport 和假时钟交错 GET/POST 完成时序，核对可见状态和 DELETE 次数。
+ * 运行：node node_modules/vitest/vitest.mjs run src/playback/MediaSessionLease.test.ts；无需网络。
+ */
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import type {MediaSession} from '../../shared/contracts';
 import {MediaSessionLease,MediaSessionNeedsRecoveryError} from './MediaSessionLease';
@@ -8,6 +13,80 @@ const readRecovering=(lease:MediaSessionLease,position?:number)=>lease.read(posi
 });
 
 describe('replacement transaction visibility and scoped cancellation',()=>{
+  it('心跳返回其他 ID 时保留原会话，不接管或删除陌生会话',async()=>{
+    const request=vi.fn(async(_path:string,options?:{method?:string})=>options?{}:ready('foreign'));
+    const lease=new MediaSessionLease({request},body,new AbortController().signal);
+    await lease.open(Promise.resolve(ready('current')));
+    try{
+      await expect(lease.read()).rejects.toThrow('播放会话返回标识异常');
+      expect(lease.id).toBe('current');
+    }finally{lease.release();}
+    expect(request.mock.calls).toEqual([['/media/session/current'],['/media/session/current',{method:'DELETE'}]]);
+  });
+  it.each(['心跳','轮询'])('重连提交同一个 ID 后，旧%s的迟到错误不能使新会话失效',async stage=>{
+    vi.useFakeTimers();
+    let complete!:(session:MediaSession)=>void,reads=0;
+    const pending=new Promise<MediaSession>(resolve=>{complete=resolve;});
+    const session=ready('shared');
+    const request=vi.fn(async(_path:string,options?:{method?:string})=>{
+      if(options)return options.method==='POST'?session:{};
+      if(++reads===1&&stage==='轮询')return {...session,phase:'preparing'};
+      return pending;
+    });
+    const lease=new MediaSessionLease({request},body,new AbortController().signal);
+    await lease.open(Promise.resolve(session));
+    try{
+      const heartbeat=lease.read();await vi.advanceTimersByTimeAsync(150);
+      expect(reads).toBe(stage==='轮询'?2:1);
+      const replacement=await lease.reconnect();
+      complete({...session,phase:'error'});
+      await expect(heartbeat).resolves.toEqual(replacement);
+      expect(request.mock.calls.filter(([,options])=>options?.method==='DELETE')).toHaveLength(0);
+    }finally{lease.release();}
+  });
+  it('取消旧重连、释放准备中的新重连后，同 ID 的迟到结果不重复释放',async()=>{
+    vi.useFakeTimers();
+    let complete!:(session:MediaSession)=>void,posts=0;
+    const pending=new Promise<MediaSession>(resolve=>{complete=resolve;});
+    const request=vi.fn(async(_path:string,options?:{method?:string})=>{
+      if(options?.method==='POST')return ++posts===1?pending:{...ready('next'),phase:'preparing'};
+      return {};
+    });
+    const lease=new MediaSessionLease({request},body,new AbortController().signal);
+    await lease.open(Promise.resolve(ready('current')));
+    const first=expect(lease.reconnect()).rejects.toMatchObject({name:'AbortError'});
+    lease.cancelReconnect();
+    const second=expect(lease.reconnect()).rejects.toMatchObject({name:'AbortError'});
+    await vi.advanceTimersByTimeAsync(0);
+    lease.release();lease.release();complete(ready('next'));await Promise.all([first,second]);
+    expect(request.mock.calls.filter(([,options])=>options?.method==='DELETE').map(([path])=>path).sort())
+      .toEqual(['/media/session/current','/media/session/next']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it.each(['preparing','complete'] as const)('已取消的旧重连晚到同 ID 时不能误删新重连的 %s 会话',async phase=>{
+    vi.useFakeTimers();
+    let finishOld!:(session:MediaSession)=>void,posts=0;
+    const pending=new Promise<MediaSession>(resolve=>{finishOld=resolve;});
+    const request=vi.fn(async(_path:string,options?:{method?:string})=>{
+      if(options?.method==='POST')return ++posts===1?pending:{...ready('replacement'),phase};
+      return options?{}:ready('replacement');
+    });
+    const lease=new MediaSessionLease({request},body,new AbortController().signal);
+    await lease.open(Promise.resolve(ready('current')));
+    const cancelled=expect(lease.reconnect()).rejects.toMatchObject({name:'AbortError'});
+    lease.cancelReconnect();
+    const renewal=lease.reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lease.id).toBe(phase==='complete'?'replacement':'current');
+    finishOld(ready('replacement'));await cancelled;
+    const deletions=()=>request.mock.calls.filter(([path,options])=>path==='/media/session/replacement'&&options?.method==='DELETE');
+    await vi.advanceTimersByTimeAsync(150);
+    try{
+      await expect(renewal).resolves.toMatchObject({id:'replacement',phase:'complete'});
+      expect(deletions()).toHaveLength(0);
+    }finally{lease.release();}
+    expect(deletions()).toHaveLength(1);
+  });
   it('a cancelled operation late finally cannot clear or overwrite the next active transaction',async()=>{
     let firstComplete!:(value:MediaSession)=>void,secondComplete!:(value:MediaSession)=>void,posts=0;
     const firstPost=new Promise<MediaSession>(resolve=>{firstComplete=resolve;}),secondPost=new Promise<MediaSession>(resolve=>{secondComplete=resolve;});
@@ -88,6 +167,25 @@ describe('replacement transaction visibility and scoped cancellation',()=>{
       lease.release();
       expect(request.mock.calls.filter(([path,options])=>path==='/media/session/committed'&&options?.method==='DELETE')).toHaveLength(1);
     }
+  });
+  it('releases the same ID again after a cancelled candidate previously disposed it',async()=>{
+    let completeOld!:(value:MediaSession)=>void,posts=0;
+    const oldCandidate=new Promise<MediaSession>(resolve=>{completeOld=resolve;});
+    const request=vi.fn(async(path:string,options?:{method?:string})=>{
+      if(options?.method==='POST')return ++posts===1?oldCandidate:ready('shared');
+      return {};
+    });
+    const lease=new MediaSessionLease({request},body,new AbortController().signal);
+    await lease.open(Promise.resolve(ready('initial')));
+    const cancelled=lease.reconnect(24.5);const rejected=expect(cancelled).rejects.toMatchObject({name:'AbortError'});
+    lease.cancelReconnect();
+    completeOld(ready('shared'));await rejected;
+    const deletes=()=>request.mock.calls.filter(([path,options])=>path==='/media/session/shared'&&options?.method==='DELETE');
+    expect(deletes()).toHaveLength(1);
+    await expect(lease.reconnect(25)).resolves.toMatchObject({id:'shared'});
+    expect(lease.id).toBe('shared');
+    lease.release();
+    expect(deletes()).toHaveLength(2);
   });
 });
 

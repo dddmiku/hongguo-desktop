@@ -1,4 +1,8 @@
-// Actual HLS decoding and player-owned session recovery against a local, silent fixture.
+/**
+ * PC 本机续租与暂停恢复回归。参考 HlsDeck 和 MediaReconnectCoordinator 的播放意图约定。
+ * FFmpeg 生成静音分片 → 隔离 Electron 解码 → 旧会话过期 / 本机 503 / 途中暂停 → 核实帧推进和资源回收。
+ * 运行：node tools/qa-playback-channels.mjs；依赖随包 FFmpeg、esbuild、Playwright，无账号或外部媒体。
+ */
 import {quietElectron as electron} from './quiet-electron.mjs';
 import {build} from 'esbuild';
 import {createServer} from 'node:http';
@@ -15,6 +19,7 @@ const generated=spawnSync(path.join(root,'runtime/ffmpeg.exe'),['-hide_banner','
   {cwd:media,windowsHide:true,encoding:'utf8'});
 if(generated.status!==0)throw new Error('Local playback fixture generation failed');
 const fixture=String.raw`
+import Hls from 'hls.js';
 import {HlsDeckLoader} from '../../src/playback/HlsDeck';
 import {mediaPreload} from '../../src/playback/MediaPreload';
 const interval=window.setInterval.bind(window);window.setInterval=(callback,ms,...args)=>interval(callback,ms===60000?200:ms,...args);
@@ -24,7 +29,9 @@ const bridge={async request(route,options){
   data.requests.push({route,method:options?.method||'GET',body:options?.body});
   if(route==='/media/session'){
     const id='session-'+(++data.counter);const session={id,phase:data.initialExpired&&data.counter===1?'preparing':'complete',duration:60,url:location.origin+'/media/index.m3u8?lease='+id};
-    sessions.set(id,session);if(data.initialExpired&&data.counter===1)data.expired.add(id);return session;
+    sessions.set(id,session);if(data.initialExpired&&data.counter===1)data.expired.add(id);
+    if(data.holdReplacement&&data.counter===2)await new Promise(resolve=>{data.respond=resolve;});
+    return session;
   }
   const id=route.split('/').at(-1);
   if(options?.method==='DELETE'){sessions.delete(id);return{};}
@@ -36,7 +43,9 @@ const loader=new HlsDeckLoader([video],bridge,(_deck,message)=>data.fatal.push(m
 data.start=async(preheated=false)=>{
   data.initialExpired=preheated;
   if(preheated){mediaPreload(bridge).prepare(target);await Promise.resolve();await Promise.resolve();}
-  data.deck=await loader.prepare(0,target,controller.signal);data.prepared++;video.muted=true;video.volume=0;await video.play();return data.deck.sessionId;
+  data.deck=await loader.prepare(0,target,controller.signal);data.prepared++;
+  data.deck.hls.on(Hls.Events.ERROR,(_event,error)=>{if(error.fatal&&error.response?.code===503)data.saw503=true;});
+  video.muted=true;video.volume=0;await video.play();return data.deck.sessionId;
 };
 data.expire=()=>data.expired.add(data.deck.sessionId);
 data.close=()=>{controller.abort();data.deck?.release();mediaPreload(bridge).clear();};
@@ -78,10 +87,38 @@ try{
   check('实际503网络响应自动重连一次并继续原集位置',networkState.position>=beforeNetwork-.04&&networkState.start>=beforeNetwork-.04&&networkState.posts===2&&networkState.fatal===0,{before:beforeNetwork,...networkState});
   await page.evaluate(()=>window.__qa.close());failedLease='';
   await page.reload();await page.waitForFunction(()=>!!window.__qa?.start);await page.evaluate(()=>window.__qa.start(false));await decoded();
-  await page.evaluate(()=>{window.__qa.playWanted=false;document.querySelector('video').pause();});failedLease='session-1';
+  await page.evaluate(()=>{document.querySelector('video').currentTime=4;});
+  await page.waitForFunction(()=>document.querySelector('video').currentTime>4.1&&!document.querySelector('video').paused);
+  const pauseAt=await page.evaluate(()=>{const v=document.querySelector('video');window.__qa.playWanted=false;v.pause();return v.currentTime;});failedLease='session-1';
   await page.evaluate(()=>{const deck=window.__qa.deck;deck.hls.config.manifestLoadPolicy.default.errorRetry.maxNumRetry=0;deck.hls.loadSource(location.origin+'/media/index.m3u8?lease='+deck.sessionId);});
-  await page.waitForFunction(()=>window.__qa.deck.sessionId==='session-2'&&document.querySelector('video').readyState>=2,undefined,{timeout:10000});await page.waitForTimeout(200);
-  check('手动暂停期间网络重连不改变暂停意图',await page.evaluate(()=>document.querySelector('video').paused&&window.__qa.fatal.length===0));
+  await page.waitForFunction(()=>window.__qa.saw503,undefined,{timeout:10000});
+  await page.waitForTimeout(800);
+  check('手动暂停遇到实际 503 后不抢播、不后台重建',await page.evaluate(()=>{
+    const d=window.__qa;return document.querySelector('video').paused&&d.fatal.length===0&&d.deck.sessionId==='session-1'&&d.counter===1;
+  }));
+  await page.evaluate(()=>{window.__qa.playWanted=true;});
+  await page.waitForFunction(()=>window.__qa.deck.sessionId==='session-2',undefined,{timeout:10000});
+  await decoded();
+  const resumed=await page.evaluate(()=>new Promise(resolve=>{
+    const v=document.querySelector('video'),d=window.__qa;let count=0,first;
+    const done=setTimeout(()=>resolve(null),4000);
+    const frame=(_now,meta)=>{
+      first??=meta.mediaTime;count++;
+      if(meta.mediaTime-first<.4){v.requestVideoFrameCallback(frame);return;}
+      clearTimeout(done);resolve({first,frames:count,paused:v.paused,posts:d.counter,start:d.requests.filter(r=>r.method==='POST')[1]?.body.start,fatal:d.fatal.length});
+    };
+    v.requestVideoFrameCallback(frame);
+  }));
+  check('主动继续后仅重建一次，从暂停点恢复且新画面持续推进',!!resumed&&!resumed.paused&&resumed.fatal===0&&resumed.posts===2&&resumed.frames>=2&&
+    Math.abs(resumed.start-pauseAt)<.25&&resumed.first>=pauseAt-.2&&resumed.first<pauseAt+1,{pauseAt,...resumed});
+  await page.evaluate(()=>window.__qa.close());failedLease='';
+  await page.reload();await page.waitForFunction(()=>!!window.__qa?.start);await page.evaluate(()=>window.__qa.start(false));await decoded();
+  // Pause after a replacement POST was sent, before its response arrives.
+  await page.evaluate(()=>{window.__qa.holdReplacement=true;window.__qa.expire();});
+  await page.waitForFunction(()=>!!window.__qa.respond,undefined,{timeout:5000});
+  await page.evaluate(()=>{window.__qa.playWanted=false;document.querySelector('video').pause();window.__qa.respond();});
+  await page.waitForFunction(()=>window.__qa.deck.sessionId==='session-2'&&document.querySelector('video').readyState>=2,undefined,{timeout:10000});await page.waitForTimeout(500);
+  check('已发起重连时手动暂停，替换流就绪后仍保持暂停',await page.evaluate(()=>!window.__qa.playWanted&&document.querySelector('video').paused&&window.__qa.fatal.length===0&&window.__qa.counter===2));
   await page.evaluate(()=>window.__qa.close());failedLease='';
   check('测试全程隐藏静音且无渲染异常',errors.length===0&&await instance.evaluate(({BrowserWindow,webContents})=>BrowserWindow.getAllWindows().every(window=>!window.isVisible())&&webContents.getAllWebContents().every(contents=>contents.isAudioMuted())));
 }catch(error){checks.push({name:'播放连接续租解码验收',ok:false,errorType:error.name,message:error.message});console.error(error.name+': '+error.message);process.exitCode=1;}

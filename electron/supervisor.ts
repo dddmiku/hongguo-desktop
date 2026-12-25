@@ -1,3 +1,9 @@
+/**
+ * 红果桌面：监督本地内容服务，隔离进程故障与播放请求。
+ * 参考：electron/main.ts 调用约定、shared/playback-diagnostics.ts 事件白名单。
+ * 流程：等待 ready → 核对进程与端口 → 发送本机请求 → 确认媒体响应仍属于有效进程，必要时只恢复一次；只上报固定诊断枚举。
+ * 依赖：Electron 主进程中的 Node、随包 Python；构造参数指定服务、运行时、数据目录和可选超时、代理与诊断回调。
+ */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -9,6 +15,7 @@ import type { ProxyMode } from '../shared/contracts';
 
 type SupervisorOptions = { startupTimeoutMs?: number; shutdownTimeoutMs?: number; killTimeoutMs?: number; proxyMode?: ProxyMode; diagnostic?:(event:PlaybackTraceInput)=>unknown };
 const MAX_COVER_BYTES = 4 * 1024 * 1024;
+const SOCKET_EXIT_GRACE_MS = 50;
 class ContentRequestError extends Error {
   constructor(message:string,readonly kind:'http'|'protocol',readonly status:number,readonly code:string){super(message);this.name='ContentRequestError';}
 }
@@ -21,6 +28,7 @@ export class Supervisor {
   private teardown?: Promise<void>;
   private stopTask?: Promise<void>;
   private closing = new WeakMap<ChildProcessWithoutNullStreams, Promise<void>>();
+  private exitChecks = new WeakMap<ChildProcessWithoutNullStreams, Promise<void>>();
   private draining = new WeakSet<ChildProcessWithoutNullStreams>();
   private generation = 0;
   private stopping = false;
@@ -44,6 +52,10 @@ export class Supervisor {
   private log(event: string) {
     this.logLines.push(JSON.stringify({ at: new Date().toISOString(), event }));
     this.logLines = this.logLines.slice(-300);
+  }
+
+  private trace(event: PlaybackTraceInput) {
+    try { this.diagnostic?.(event); } catch { /* 诊断观察者不能阻断服务清理或请求。 */ }
   }
 
   private exited(child: ChildProcessWithoutNullStreams) {
@@ -93,6 +105,13 @@ export class Supervisor {
         reject(new Error(message));
       };
       const timer = setTimeout(() => fail('内容服务启动超时，请在设置里导出诊断后重试'), this.startupTimeoutMs);
+      // 管道各自异步发出 error，不能仅依赖 child.on('error') 或 stdin.end() 外的 try/catch。
+      worker.stdin.on('error', () => this.log('service_stdin_error'));
+      worker.stderr.on('error', () => this.log('service_stderr_error'));
+      worker.stdout.on('error', () => {
+        this.log('service_stdout_error');
+        fail(this.stopping ? '客户端正在退出' : '内容服务启动时输出中断，请重试');
+      });
       worker.stdout.on('data', (chunk: Buffer) => {
         if (!current()) return;
         buffer += chunk.toString();
@@ -109,6 +128,12 @@ export class Supervisor {
             if (data.type === 'diagnostic' && typeof data.event === 'string'
                 && /^(?:service_shutting_down|signer_(?:exit_(?:code_[0-9]{1,10}|signal_[0-9]{1,3}|unknown)|restart_failed_[a-z_]{1,32}|restarted|unavailable))$/.test(data.event)) {
               if (data.event === 'service_shutting_down') this.draining.add(worker);
+              else if (data.event !== 'signer_exit_code_0' && !this.stopping
+                  && !this.closing.has(worker) && !this.draining.has(worker)) {
+                this.trace(data.event === 'signer_restarted'
+                  ? { stage: 'signer', action: 'recovered', reason: 'healthy' }
+                  : { stage: 'signer', action: 'failed', reason: 'unknown' });
+              }
               this.log(data.event);
             }
           } catch { /* 只解析协议行，不把潜在账号诊断文本存入日志。 */ }
@@ -118,10 +143,14 @@ export class Supervisor {
       worker.on('error', () => fail('无法启动内容服务，运行时文件可能缺失'));
       worker.on('exit', (code) => {
         this.log('service_exit_' + code); clearTimeout(timer);
-        if (current()) {
-          this.port = 0; this.child = undefined;
-          // 只有对应世代的退出能作废 ready，旧回调不能触及新实例。
-          if (settled) this.ready = undefined;
+        if (this.child === worker) {
+          const sameGeneration = this.generation === generation;
+          // 清理超时后仍以实际退出为准，释放旧清理锁，但不能清掉等待这次退出的新启动任务。
+          this.port = 0; this.child = undefined; this.teardown = undefined;
+          if (sameGeneration && settled) this.ready = undefined;
+          if (code !== 0 && sameGeneration && !this.stopping && !this.closing.has(worker)) {
+            this.trace({ stage: 'lifecycle', action: 'failed', reason: 'transport-failed' });
+          }
         }
         if (!settled) {
           settled = true;
@@ -171,19 +200,44 @@ export class Supervisor {
     return this.sendRequest(route, options, true);
   }
 
-  private localNetworkFailure(error: unknown): boolean {
+  private localNetworkFailure(error: unknown, requireSocketCode = false): boolean {
     if (!(error instanceof Error)) return false;
     if (error.name === 'TimeoutError' || error.name === 'AbortError' || /timeout/i.test(error.message)) return false;
     const cause = (error as Error & { cause?: { code?: unknown } }).cause;
     const code = typeof cause?.code === 'string' ? cause.code : '';
     if (/timeout/i.test(code)) return false;
-    return error.name === 'TypeError'
-      || /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up/i.test(error.message)
-      || ['ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED'].includes(code);
+    return ['ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED'].includes(code)
+      || (!requireSocketCode && (error.name === 'TypeError'
+        || /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up/i.test(error.message)));
   }
 
   private serviceExitObserved(worker: ChildProcessWithoutNullStreams): boolean {
     return this.draining.has(worker) || this.exited(worker) || this.child !== worker;
+  }
+
+  /** Windows 可能先报 ECONNRESET，几毫秒后才发 exit。并发请求共享一次监听，不轮询或主动终止服务。 */
+  private async waitForSocketExit(worker: ChildProcessWithoutNullStreams): Promise<void> {
+    // 共用最早到期的监听；其到期后，晚到请求只等待各自剩余的时间。
+    const deadline = performance.now() + SOCKET_EXIT_GRACE_MS;
+    let remaining = SOCKET_EXIT_GRACE_MS;
+    let pending: Promise<void> | undefined;
+    while ((pending = this.exitChecks.get(worker))) {
+      await pending;
+      remaining = deadline - performance.now();
+      if (remaining <= 0 || this.stopping || this.exited(worker)) return;
+    }
+    const task = new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        worker.removeListener('exit', finish);
+        this.exitChecks.delete(worker);
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.ceil(remaining));
+      worker.once('exit', finish);
+    });
+    this.exitChecks.set(worker, task);
+    return task;
   }
 
   private exitRecoveryAllowed(route: string, options: { method?: string }): boolean {
@@ -197,7 +251,8 @@ export class Supervisor {
       try { await this.restarting; } catch { return false; }
       return !this.stopping;
     }
-    if (this.child && this.child !== worker && !this.exited(this.child)) return true;
+    // 旧实例已被移除：由下一次 sendRequest 共用 start()，不打断其它请求刚发起的启动。
+    if (this.child !== worker) return true;
     try {
       await this.restart(this.proxyMode);
       return !this.stopping;
@@ -206,35 +261,81 @@ export class Supervisor {
     }
   }
 
-  private async sendRequest<T>(route: string, options: { method?: string; body?: unknown; timeout?: number }, allowExitRecovery: boolean): Promise<T> {
+  private async sendRequest<T>(route: string, options: { method?: string; body?: unknown; timeout?: number }, allowExitRecovery: boolean, retrySignal?: AbortSignal): Promise<T> {
     if (this.restarting) await this.restarting;
     if (this.stopping) throw new Error('客户端正在退出');
-    await this.start();
+    retrySignal?.throwIfAborted();
+    const media = route === '/media/session' || route.startsWith('/media/session/');
+    const recoverMedia = media && this.exitRecoveryAllowed(route, options);
+    try { await this.start(); }
+    catch (error) {
+      // 旧实例尚未 ready 就被重启取代。尚未发出请求，只等已经在进行的那次重启。
+      if (allowExitRecovery && recoverMedia && this.restarting && !this.stopping) {
+        return this.sendRequest(route, options, false);
+      }
+      throw error;
+    }
     if (this.stopping) throw new Error('客户端正在退出');
+    retrySignal?.throwIfAborted();
     const worker = this.child;
-    const media=route.startsWith('/media/session'),jobGeneration=++this.requestGeneration;
+    if (!worker || !this.port || this.exited(worker) || this.restarting) {
+      // ready 与退出可能发生在同一轮；此时还未实际发送请求，至多重新等一次有效实例。
+      if (allowExitRecovery) return this.sendRequest(route, options, false);
+      throw new Error('内容服务已退出，请重试');
+    }
+    const jobGeneration=++this.requestGeneration;
+    const signal = retrySignal ?? AbortSignal.timeout(Math.min(options.timeout || 45000, 180000));
     const episode=typeof options.body==='object'&&options.body!==null?(options.body as {episode?:number}).episode:undefined;
-    const record=(event:PlaybackTraceInput)=>{if(media)try{this.diagnostic?.({...event,stage:'transport',jobGeneration,episode});}catch{}};
+    const record=(event:PlaybackTraceInput)=>{if(media)this.trace({...event,stage:'transport',jobGeneration,episode});};
+    const canRetry = async (error: unknown, readingBody = false) => {
+      if (!allowExitRecovery || this.stopping || !this.exitRecoveryAllowed(route, options) || (media && signal.aborted)) return false;
+      // 媒体创建不能把参数错误或通用 TypeError 误判成可重发的本机断线。
+      if (!this.localNetworkFailure(error, media)) return false;
+      if (!readingBody && this.serviceExitObserved(worker)) {
+        return this.recoverExitedService(worker);
+      }
+      // 本机 socket 断开可能早于 exit，也可能在读取响应体时发生。只在旧实例确已退出、
+      // 旧媒体任务已随之失效时补查或重新创建；不重试解析错误、HTTP 错误、超时及普通写操作。
+      if (!media) return false;
+      if (!this.exited(worker)) await this.waitForSocketExit(worker);
+      return !this.stopping && !signal.aborted && this.exited(worker);
+    };
     record({stage:'transport',action:options.method==='POST'?'create':options.method==='DELETE'?'release':'read'});
     let response:Response;
     try {
       response = await fetch(`http://127.0.0.1:${this.port}${route}`, {
         method: options.method || 'GET', headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
-        signal: AbortSignal.timeout(Math.min(options.timeout || 45000, 180000)),
+        signal,
       });
     } catch (error) {
       record({stage:'transport',action:this.stopping?'cancel':'error',reason:this.stopping?'released':error instanceof Error&&/timeout/i.test(error.message)?'timeout':'network-failed'});
-      if (allowExitRecovery && this.exitRecoveryAllowed(route, options) && worker && !this.stopping
-          && this.localNetworkFailure(error) && this.serviceExitObserved(worker)
-          && await this.recoverExitedService(worker)) {
-        return this.sendRequest(route, options, false);
-      }
+      if (await canRetry(error)) return this.sendRequest(route, options, false, media ? signal : undefined);
       throw error;
     }
     record({stage:'transport',action:'response',httpStatus:response.status});
     let data:any;
-    try{data=await response.json();}catch{record({stage:'transport',action:this.stopping?'cancel':'error',httpStatus:response.status,reason:this.stopping?'released':'transport-failed'});throw new ContentRequestError('媒体服务返回异常，请重试当前集',response.ok?'protocol':'http',response.status,'MEDIA_RESPONSE_INVALID');}
+    try { data = await response.json(); }
+    catch (error) {
+      record({stage:'transport',action:this.stopping?'cancel':'error',httpStatus:response.status,reason:this.stopping?'released':'transport-failed'});
+      if (response.ok && await canRetry(error, true)) return this.sendRequest(route, options, false, signal);
+      throw new ContentRequestError('媒体服务返回异常，请重试当前集',response.ok?'protocol':'http',response.status,'MEDIA_RESPONSE_INVALID');
+    }
+    // JSON 可能已在旧 socket 缓冲区中，而提供该会话的进程在解析完成前已退出。
+    // 仅重取本地有效会话，不重放 HTTP/业务错误、取消、释放或其它写入。
+    const staleInstance = this.stopping || !!this.restarting || this.exited(worker) || this.child !== worker;
+    if (response.ok && recoverMedia && staleInstance) {
+      const validSession = data?.phase === 'preparing' || data?.phase === 'ready' || data?.phase === 'complete';
+      if (this.stopping) {
+        record({stage:'transport',action:'cancel',httpStatus:response.status,reason:'released'});
+        throw new Error('客户端正在退出');
+      }
+      if (validSession) {
+        record({stage:'transport',action:'error',httpStatus:response.status,reason:'session-expired'});
+        if (allowExitRecovery) return this.sendRequest(route, options, false, signal);
+        throw new Error('内容服务已退出，请重试');
+      }
+    }
     record({stage:'transport',action:this.stopping?'cancel':!response.ok||data?.phase==='error'?'error':data?.phase==='cancelled'?'cancel':data?.phase==='complete'?'complete':data?.phase==='ready'?'ready':'response',
       httpStatus:response.status,reason:this.stopping?'released':data?.error?.code==='MEDIA_SESSION_EXPIRED'?'session-expired':response.status===404?'resource-not-found':!response.ok?'http-error':data?.phase==='error'?'pipeline-failed':data?.phase==='cancelled'?'cancelled':'none'});
     if (!response.ok) throw new ContentRequestError(data?.error?.message || data?.detail?.message ||
@@ -249,6 +350,7 @@ export class Supervisor {
     if (this.stopping) throw new Error('客户端正在退出');
     await this.start();
     if (this.stopping) throw new Error('客户端正在退出');
+    if (!this.child || !this.port || this.exited(this.child) || this.restarting) throw new Error('封面加载失败，请稍后重试');
     let response: Response;
     try {
       response = await fetch(`http://127.0.0.1:${this.port}/catalog/cover?url=${encodeURIComponent(source)}`, {
@@ -314,6 +416,7 @@ export class Supervisor {
 
   private async stopCurrentChild(): Promise<void> {
     this.port = 0;
+    this.ready = undefined;
     const child = this.child;
     if (child) {
       this.teardown = this.closeChild(child);
@@ -321,7 +424,6 @@ export class Supervisor {
     } else if (this.teardown) {
       await this.teardown;
     }
-    this.ready = undefined;
   }
 
   async diagnostics() {

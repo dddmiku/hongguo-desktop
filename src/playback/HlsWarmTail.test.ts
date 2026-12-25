@@ -19,31 +19,34 @@ import Hls from 'hls.js';
 import {hardwareHevc} from './capabilities';
 import {HlsDeckLoader} from './HlsDeck';
 import type {NativeBridge} from '../../shared/contracts';
+import type {PreparationHandoff} from './SeamlessSwitcher';
 
 afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks();vi.unstubAllGlobals();(Hls as any).instances=[];vi.mocked(hardwareHevc).mockResolvedValue(false);});
 
-async function warm(hevc=false){
+async function warm(hevc=false,options:{handoff?:PreparationHandoff;holdFrame?:boolean}={}){
   vi.useFakeTimers();vi.stubGlobal('HTMLMediaElement',{HAVE_METADATA:1,HAVE_CURRENT_DATA:2});
   vi.mocked(hardwareHevc).mockResolvedValue(hevc);
   let end=8;const listeners=new Map<string,Set<()=>void>>();
+  let frame:(()=>void)|undefined;
   const element={readyState:4,videoWidth:1920,duration:50.166666,currentTime:.15,paused:true,ended:false,
     buffered:{length:1,start:()=>0,end:()=>end},style:{visibility:''},muted:false,volume:1,
     pause:vi.fn(()=>{element.paused=true;}),play:vi.fn(async()=>{element.paused=false;}),
     load:vi.fn(),removeAttribute:vi.fn(),
     addEventListener:vi.fn((name:string,fn:()=>void)=>{const handlers=listeners.get(name)||new Set();handlers.add(fn);listeners.set(name,handlers);}),
     removeEventListener:vi.fn((name:string,fn:()=>void)=>listeners.get(name)?.delete(fn)),
-    requestVideoFrameCallback:vi.fn((fn:()=>void)=>{queueMicrotask(fn);return 1;}),cancelVideoFrameCallback:vi.fn()};
+    requestVideoFrameCallback:vi.fn((fn:()=>void)=>{if(options.holdFrame)frame=fn;else queueMicrotask(fn);return 1;}),cancelVideoFrameCallback:vi.fn()};
   const request=vi.fn(async(route:string,options?:any)=>route==='/media/session'
     ?{id:'local-tail',phase:'complete',duration:50.166666,videoCodec:options.body?.acceptHevc?'hevc':'h264',url:'/fixture/index.m3u8'}:{});
   const loader=new HlsDeckLoader([element as unknown as HTMLVideoElement],{request} as unknown as NativeBridge,vi.fn(),undefined,()=>false,()=>3);
+  const target={seriesId:'12345678',episode:191,quality:'1080p',start:0};
   const abort=new AbortController();let outcome='pending';
-  const promise=loader.prepare(0,{seriesId:'12345678',episode:191,quality:'1080p',start:0},abort.signal,true);
+  const promise=loader.prepare(0,target,abort.signal,true,options.handoff);
   void promise.then(()=>{outcome='ready';},()=>{outcome='failed';});
   const engine=await vi.waitFor(()=>{expect((Hls as any).instances).toHaveLength(1);return (Hls as any).instances[0];});
   engine.levels=[{details:{live:false,fragments:[{sn:0},{sn:1},{sn:2}]}}];
   engine.emit(Hls.Events.MANIFEST_PARSED);
   await vi.advanceTimersByTimeAsync(0);
-  return {engine,element,request,outcome:()=>outcome,setEnd:(value:number)=>{end=value;},emit:(name:string)=>{for(const fn of listeners.get(name)||[])fn();},
+  return {engine,element,request,loader,target,outcome:()=>outcome,decodeFrame:()=>{const fn=frame;frame=undefined;fn?.();},setEnd:(value:number)=>{end=value;},emit:(name:string)=>{for(const fn of listeners.get(name)||[])fn();},
     close:async()=>{abort.abort();await promise.then(deck=>deck.release(),()=>{});}};
 }
 
@@ -51,6 +54,43 @@ it('final VOD fragment with a 67ms audio/video tail difference must finish warm 
   const f=await warm();
   try{
     f.setEnd(50.1);f.engine.emit(Hls.Events.FRAG_BUFFERED,{frag:{type:'main',sn:2}});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('ready');
+  }finally{await f.close();}
+});
+
+it('a requested warm slot hands off its decoded prefix when the tail later fails',async()=>{
+  const handoff={promoted:false},f=await warm(false,{handoff});
+  try{
+    expect(f.outcome()).toBe('pending');
+    handoff.promoted=true;f.loader.promote(0,f.target);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('pending');
+    f.engine.emit(Hls.Events.ERROR,{fatal:true,type:Hls.ErrorTypes.NETWORK_ERROR,details:'fragLoadError'});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('ready');
+  }finally{await f.close();}
+});
+
+it('a promoted warm slot still cannot finish before its first decoded frame',async()=>{
+  const handoff={promoted:false},f=await warm(false,{handoff,holdFrame:true});
+  try{
+    handoff.promoted=true;f.loader.promote(0,f.target);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('pending');
+    f.decodeFrame();await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('pending');
+    f.engine.emit(Hls.Events.ERROR,{fatal:true,type:Hls.ErrorTypes.NETWORK_ERROR,details:'fragLoadError'});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('ready');
+  }finally{await f.close();}
+});
+
+it('a handoff promoted before preparation starts still waits for the tail unless loading fails',async()=>{
+  const f=await warm(false,{handoff:{promoted:true}});
+  try{
+    expect(f.outcome()).toBe('pending');
+    f.engine.emit(Hls.Events.ERROR,{fatal:true,type:Hls.ErrorTypes.NETWORK_ERROR,details:'fragLoadError'});
     await vi.advanceTimersByTimeAsync(0);
     expect(f.outcome()).toBe('ready');
   }finally{await f.close();}

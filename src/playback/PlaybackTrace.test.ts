@@ -1,3 +1,8 @@
+/**
+ * 播放追踪回归，参考 PlaybackTrace 与共享的 v1 事件契约。
+ * 夹具注入时钟和异步接收端，断言过滤、分级、双槽增量刷新与失败保留。
+ * 运行：node node_modules/vitest/vitest.mjs run src/playback/PlaybackTrace.test.ts；无需网络。
+ */
 import {describe,expect,it,vi} from 'vitest';
 import {PlaybackTrace} from './PlaybackTrace';
 import {sanitizePlaybackDiagnosticEvent,sanitizePlaybackTraceInput,sanitizePlaybackTraceSnapshot} from '../../shared/playback-diagnostics';
@@ -5,6 +10,40 @@ import {sanitizePlaybackDiagnosticEvent,sanitizePlaybackTraceInput,sanitizePlayb
 const event=(sequence=1)=>({v:1,type:'playback_event',sequence,elapsedMs:sequence,stage:'recovery',action:'recover',reason:'timeout',deckSlot:0,episode:126,leaseGeneration:1,httpStatus:404,currentTime:59,duration:59.2,bufferedAhead:0,paused:false,ended:false,sealed:false});
 
 describe('playback trace privacy boundary',()=>{
+  it('separates signer state and nonfatal HLS warnings from a terminal fault without retaining payloads',()=>{
+    const sink=vi.fn(),trace=new PlaybackTrace({sink});
+    trace.record({stage:'signer',action:'recovered',reason:'healthy',detail:'private'});
+    trace.record({stage:'hls',action:'warning',fatal:false,details:'private'});
+    expect(sink).not.toHaveBeenCalled();
+    trace.record({stage:'hls',action:'error',fatal:true,diagnostic:'private'});
+    expect(sink.mock.calls[0][0].events.map((e:{stage:string;action:string;fatal?:boolean})=>[e.stage,e.action,e.fatal])).toEqual([
+      ['signer','recovered',undefined],['hls','warning',false],['hls','error',true],
+    ]);
+    expect(JSON.stringify(trace.snapshot())).not.toContain('private');
+    expect(sanitizePlaybackTraceInput({stage:'hls',action:'warning',fatal:'yes'})).toEqual({stage:'hls',action:'warning'});
+  });
+  it('flushes overlapping decoder timers as deltas, retaining a full causal ring for failures',async()=>{
+    const sink=vi.fn(),trace=new PlaybackTrace({sink});
+    for(let n=0;n<220;n++)trace.record({stage:'deck',action:'prepare',episode:n+1});
+    await Promise.all([trace.flush(),trace.flush()]);
+    trace.record({stage:'decoder',action:'ready',episode:220});await trace.flush();await trace.flush();
+    expect(sink.mock.calls.map(([s])=>s.events.length)).toEqual([200,1]);
+    trace.record({stage:'decoder',action:'fatal',reason:'no-progress'});await trace.flush();
+    expect(sink.mock.calls.map(([s])=>s.events.length)).toEqual([200,1,200]);
+    expect(sink.mock.calls.at(-1)?.[0].events.at(-1).sequence).toBe(222);
+  });
+  it('bounds slow periodic writes, drains the final delta and retries a rejected sink without escaping',async()=>{
+    let end!:()=>void;
+    const sink=vi.fn().mockImplementationOnce(()=>new Promise<void>(resolve=>{end=resolve;}));
+    const trace=new PlaybackTrace({sink});trace.record({stage:'deck',action:'open'});
+    const done=trace.flush();
+    for(let n=1;n<=120;n++){trace.record({stage:'deck',action:'ready',episode:n});void trace.flush();}
+    expect(sink).toHaveBeenCalledOnce();end();await done;
+    expect(sink.mock.calls.map(([s])=>s.events.length)).toEqual([1,120]);
+    sink.mockRejectedValueOnce(new Error('closed'));trace.record({stage:'deck',action:'release'});
+    await trace.flush();await trace.flush();expect(sink.mock.calls.at(-1)?.[0].events[0].sequence).toBe(122);
+    expect(sink).toHaveBeenCalledTimes(4);trace.dispose();await trace.flush();expect(sink).toHaveBeenCalledTimes(4);
+  });
   it('keeps optional numeric occurrence and scope fields while retaining legacy v1 compatibility',()=>{
     const scoped={...event(),occurredAtMs:1800000000000,bootStartedAtMs:1799999990000,traceGeneration:2,contextGeneration:3};
     expect(sanitizePlaybackDiagnosticEvent(scoped)).toEqual(scoped);
@@ -163,6 +202,49 @@ describe('bounded playback transition recorder',()=>{
       const trace=new PlaybackTrace({now:()=>0,sink});expect(()=>trace.record({stage:'lease',action:'error'})).not.toThrow();
     }
     await Promise.resolve();await Promise.resolve();
+  });
+  it('retries an unconfirmed fault snapshot on a later flush and never duplicates after success',async()=>{
+    const sink=vi.fn().mockRejectedValueOnce(new Error('closed')).mockResolvedValue(undefined);
+    const trace=new PlaybackTrace({now:()=>0,sink});
+    trace.record({stage:'lease',action:'error',jobGeneration:1});
+    expect(sink).toHaveBeenCalledTimes(1);
+    await trace.flush();
+    expect(sink).toHaveBeenCalledTimes(2);
+    expect(sink.mock.calls[1][0].events.at(-1).sequence).toBe(1);
+    await trace.flush();
+    expect(sink).toHaveBeenCalledTimes(2);
+    trace.dispose();
+    expect(sink).toHaveBeenCalledTimes(2);
+  });
+  it('delivers a rejected fault once more on dispose when no flush succeeded',async()=>{
+    const sink=vi.fn().mockRejectedValueOnce(new Error('closed')).mockResolvedValue(undefined);
+    const trace=new PlaybackTrace({now:()=>0,sink});
+    trace.record({stage:'lease',action:'error',jobGeneration:1});
+    await Promise.resolve();await Promise.resolve();
+    trace.dispose();
+    expect(sink).toHaveBeenCalledTimes(2);
+    expect(sink.mock.calls[1][0].events.at(-1).jobGeneration).toBe(1);
+  });
+  it('sends one detached copy when dispose races an unconfirmed fault delivery',async()=>{
+    const sink=vi.fn().mockRejectedValueOnce(new Error('closed')).mockResolvedValue(undefined);
+    const trace=new PlaybackTrace({now:()=>0,sink});
+    trace.record({stage:'lease',action:'error',jobGeneration:2});
+    trace.dispose();
+    expect(sink).toHaveBeenCalledTimes(2);
+    expect(sink.mock.calls[1][0].events.at(-1).jobGeneration).toBe(2);
+    await Promise.resolve();await Promise.resolve();
+  });
+  it('re-delivers an unconfirmed in-flight incremental batch on dispose',async()=>{
+    let reject!:(error:Error)=>void;
+    const sink=vi.fn().mockImplementationOnce(()=>new Promise<void>((_resolve,fail)=>{reject=fail;})).mockResolvedValue(undefined);
+    const trace=new PlaybackTrace({now:()=>0,sink});
+    trace.record({stage:'deck',action:'play'});
+    const flushing=trace.flush();
+    expect(sink).toHaveBeenCalledTimes(1);
+    trace.dispose();
+    expect(sink).toHaveBeenCalledTimes(2);
+    expect(sink.mock.calls[1][0].events.map((value:{sequence:number})=>value.sequence)).toEqual([1]);
+    reject(new Error('closed'));await flushing;
   });
   it('bounds asynchronous error emission to one active snapshot plus the latest pending snapshot',async()=>{
     let release!:()=>void;const first=new Promise<void>(resolve=>{release=resolve;});

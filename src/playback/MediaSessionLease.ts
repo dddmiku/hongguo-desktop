@@ -1,3 +1,8 @@
+/**
+ * 本地播放会话归属与回收，参考 MediaSession 和 requestMedia 的本机调用契约。
+ * 接管初始会话 → 检查同 ID 心跳 → 候选就绪后切换 → 按持有关系取消与回收。
+ * 由播放器传入 transport、播放目标与 AbortSignal；重试决策交给外层恢复协调器。
+ */
 import type {MediaSession} from '../../shared/contracts';
 import {MediaRequestError,requestMedia,isRetryableMediaRequestError,type MediaRequestTransport} from '../../shared/media-request';
 type Transport=MediaRequestTransport;
@@ -43,6 +48,8 @@ const pause=(signal:AbortSignal,delay=150)=>new Promise<void>((resolve,reject)=>
 /** Lease ownership only. The decoded-playback coordinator owns all retry policy. */
 export class MediaSessionLease {
   private current:MediaSession|null=null;
+  // A replacement can reuse an ID. Only a commit, not a heartbeat, advances this generation.
+  private generation=0;
   private released=false;
   private reconnecting:Promise<MediaSession>|null=null;
   private reconnectAbort:AbortController|null=null;
@@ -57,28 +64,32 @@ export class MediaSessionLease {
     if(!id||this.deleted.has(id))return;this.deleted.add(id);
     void requestMedia(this.transport,`/media/session/${id}`,{method:'DELETE'}).catch(()=>{});
   }
-  private validate(value:unknown):MediaSession{
+  private validate(value:unknown,expectedId?:string):MediaSession{
     if(!value||typeof value!=='object')throw new Error('播放会话返回异常，请重试');
     const session=value as MediaSession;
     if(typeof session.id!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(session.id)||typeof session.url!=='string'
         ||!['preparing','ready','complete','error','cancelled'].includes(session.phase))throw new Error('播放会话返回异常，请重试');
     if(session.errorCode!==undefined&&safeTaskCode(session.errorCode)!==session.errorCode)throw new Error('播放会话返回异常，请重试');
+    if(expectedId!==undefined&&session.id!==expectedId)throw new Error('播放会话返回标识异常，请重试');
     return session;
   }
-  private accept(value:unknown):MediaSession{
-    const session=this.validate(value);this.current=session;
+  private accept(session:MediaSession):MediaSession{
     if(this.released||this.signal.aborted){this.dispose(session.id);throw aborted();}
+    // A replacement may commit an ID whose earlier ownership was already
+    // disposed; that tombstone must not suppress cleanup of this new claim.
+    this.deleted.delete(session.id);
+    this.current=session;
     return session;
   }
   private async ready(session:MediaSession,operation=this.signal,committed=true):Promise<MediaSession>{
-    const deadline=Date.now()+120000;
+    const deadline=Date.now()+120000,generation=this.generation;
     while(session.phase==='preparing'){
       this.check(operation);if(Date.now()>deadline)throw new Error('准备时间较长，请重试当前集');
       await pause(operation);this.check(operation);
+      if(committed&&generation!==this.generation&&this.current)return this.ready(this.current,operation);
       const result=await requestMedia(this.transport,`/media/session/${session.id}`);this.check(operation);
-      if(committed&&session.id!==this.id&&this.current)return this.ready(this.current,operation);
-      const next=this.validate(result);
-      if(next.id!==session.id)throw new Error('播放会话返回标识异常，请重试');
+      if(committed&&generation!==this.generation&&this.current)return this.ready(this.current,operation);
+      const next=this.validate(result,session.id);
       session=committed?this.accept(next):next;
     }
     this.check(operation);
@@ -89,7 +100,9 @@ export class MediaSessionLease {
   async open(prefetched?:Promise<MediaSession>):Promise<MediaSession>{
     this.check();
     try{
-      const session=this.accept(await(prefetched??requestMedia(this.transport,'/media/session',{method:'POST',body:this.payload})));
+      const result=await(prefetched??requestMedia(this.transport,'/media/session',{method:'POST',body:this.payload}));
+      const session=this.accept(this.validate(result));
+      this.generation++;
       return await this.ready(session);
     }catch(error){
       this.check();
@@ -100,15 +113,16 @@ export class MediaSessionLease {
   }
   async read(position=this.payload.start):Promise<MediaSession>{
     this.check();
-    const id=this.id;
+    const id=this.id,generation=this.generation;
     try{
       const result=await requestMedia(this.transport,`/media/session/${id}`);this.check();
-      if(id!==this.id&&this.current)return this.current;
-      const current=await this.ready(this.accept(result));
-      return current;
+      if(generation!==this.generation&&this.current)return this.current;
+      const current=await this.ready(this.accept(this.validate(result,id)));
+      this.check();
+      return generation!==this.generation&&this.current?this.current:current;
     }catch(error){
       this.check();
-      if(id!==this.id&&this.current)return this.current;
+      if(generation!==this.generation&&this.current)return this.current;
       if(expired(error)||error instanceof SessionStateError)throw new MediaSessionNeedsRecoveryError(error instanceof Error?error.message:'播放会话已过期');
       throw error;
     }
@@ -125,14 +139,15 @@ export class MediaSessionLease {
       try{
         const result=await requestMedia(this.transport,'/media/session',{method:'POST',body:payload});
         candidate=this.validate(result);this.hold(candidate.id);
+        if(!operation.signal.aborted&&!this.signal.aborted&&!this.released)this.deleted.delete(candidate.id);
         const replacement=await this.ready(candidate,operation.signal,false);
         this.check(operation.signal);
-        this.current=replacement;
+        this.deleted.delete(replacement.id);
+        this.current=replacement;this.generation++;
         if(previous&&previous.id!==replacement.id)this.dispose(previous.id);
         return replacement;
       }
       catch(error){
-        if(candidate&&candidate.id!==previous?.id)this.dispose(candidate.id);
         this.check(operation.signal);
         if(error instanceof MediaSessionTaskError)throw error;
         if(error instanceof MediaSessionRecoveryError)throw error;
@@ -146,7 +161,11 @@ export class MediaSessionLease {
       }
       finally{
         if(previous){this.unhold(previous.id);if(this.released)this.dispose(previous.id);}
-        if(candidate){this.unhold(candidate.id);if(this.released)this.dispose(candidate.id);}
+        if(candidate){
+          this.unhold(candidate.id);
+          // A cancelled POST can arrive after another transaction has claimed the same ID.
+          if(this.released||(candidate.id!==this.id&&!this.held.has(candidate.id)))this.dispose(candidate.id);
+        }
         if(this.reconnectAbort===operation){this.reconnectAbort=null;this.reconnecting=null;}
       }
     })();

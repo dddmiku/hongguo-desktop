@@ -1,9 +1,16 @@
+/**
+ * 红果 PC 双槽切集控制器。参考 Player.nextPaint 的绘制屏障和 HlsDeck 的释放契约。
+ * 准备或接管暖槽 → 保留旧槽至展示和绘制完成 → 回收后才能复用；重入、异常和关闭共用释放屏障。
+ * 由播放器注入 DeckAdapter 与 PlaybackTarget；依赖 AbortController 和本地错误分类。
+ */
 export interface PlaybackTarget { seriesId: string; episode: number; quality: string; start: number; duration?: number; compatible?: boolean; }
 import {isRetryableMediaRequestError} from '../../shared/media-request';
 import {MediaSessionTaskError} from './MediaSessionLease';
 export interface PreparedDeck { index: number; target: PlaybackTarget; release(): void | Promise<void>; }
+export interface PreparationHandoff { promoted: boolean; }
 export interface DeckAdapter<T extends PreparedDeck> {
-  prepare(index: number, target: PlaybackTarget, signal: AbortSignal, prewarm?:boolean): Promise<T>;
+  prepare(index: number, target: PlaybackTarget, signal: AbortSignal, prewarm?:boolean, handoff?:PreparationHandoff): Promise<T>;
+  promote?(index:number,target:PlaybackTarget):void;
   present(next: T, previous: T | null, automatic: boolean): void;
   afterPresent(): Promise<void>;
 }
@@ -13,7 +20,7 @@ const transientWarmFailure=(error:unknown)=>{
   if(error instanceof MediaSessionTaskError)return error.retryable;
   return error instanceof Error&&error.name!=='AbortError'&&!/(?:^|:\s*)AbortError\b/.test(error.message)&&isRetryableMediaRequestError(error);
 };
-type Operation<T> = { index:number;target: PlaybackTarget; warm: boolean; retryWarm:boolean; prewarm:boolean; abort: AbortController; promise: Promise<T>; deck?: T; retryNow?:()=>void };
+type Operation<T> = { index:number;target: PlaybackTarget; warm: boolean; retryWarm:boolean; prewarm:boolean; handoff:PreparationHandoff; abort: AbortController; promise: Promise<T>; deck?: T; retryNow?:()=>void };
 
 /** Keep the displayed deck alive until the replacement has a decoded frame. */
 export class SeamlessSwitcher<T extends PreparedDeck> {
@@ -23,8 +30,31 @@ export class SeamlessSwitcher<T extends PreparedDeck> {
   private disposed = false;
   private available: Promise<void>[] = [Promise.resolve(), Promise.resolve()];
   private releases=new WeakMap<T,Promise<void>>();
+  private releasing=new Set<Promise<void>>();
+  private finishPaint?:()=>void;
   constructor(private adapter: DeckAdapter<T>) {}
-  private release(deck:T){let promise=this.releases.get(deck);if(!promise){try{promise=Promise.resolve(deck.release()).then(()=>{}).catch(()=>{});}catch{promise=Promise.resolve();}this.releases.set(deck,promise);}return promise;}
+  private release(deck:T){
+    const existing=this.releases.get(deck);if(existing)return existing;
+    let complete!:()=>void;
+    const task=new Promise<void>(resolve=>{complete=resolve;});
+    this.releases.set(deck,task);this.releasing.add(task);
+    const done=()=>{this.releasing.delete(task);complete();};
+    try{void Promise.resolve(deck.release()).then(done,done);}catch{done();}
+    return task;
+  }
+  private reserveUntilPainted(previous:T){
+    // Either adapter callback can synchronously select another episode or
+    // close the player. Publish the slot barrier before calling either one.
+    let resolve!:(released:Promise<void>)=>void;
+    this.available[previous.index]=new Promise<void>(done=>{resolve=done;});
+    const finish=()=>{
+      if(this.finishPaint!==finish)return;
+      this.finishPaint=undefined;
+      resolve(this.release(previous));
+    };
+    this.finishPaint=finish;
+    return finish;
+  }
   private retryDelay(op:Operation<T>,delay:number){
     return new Promise<void>((resolve,reject)=>{
       const finish=(error?:Error)=>{
@@ -46,18 +76,25 @@ export class SeamlessSwitcher<T extends PreparedDeck> {
       if(!op.retryWarm||attempt>=2||op.abort.signal.aborted||this.disposed||this.pending!==op||!transientWarmFailure(error))return Promise.reject(error);
       return this.retryDelay(op,attempt===0?1000:3000).then(()=>this.prepare(op,attempt+1));
     };
-    try{return this.adapter.prepare(op.index,op.target,op.abort.signal,op.prewarm).catch(retry);}
+    try{return this.adapter.prepare(op.index,op.target,op.abort.signal,op.prewarm,op.handoff).catch(retry);}
     catch(error){return retry(error);}
   }
   private operation(target: PlaybackTarget, warm: boolean, automatic=false): Operation<T> {
     if (this.pending && same(this.pending.target, target)) {
-      if(!warm){this.pending.warm=false;if(!automatic){this.pending.retryWarm=false;this.pending.retryNow?.();}}
+      if(!warm){
+        if(this.pending.prewarm&&!this.pending.handoff.promoted){
+          this.pending.handoff.promoted=true;
+          try{this.adapter.promote?.(this.pending.index,this.pending.target);}catch{}
+        }
+        this.pending.warm=false;
+        if(!automatic){this.pending.retryWarm=false;this.pending.retryNow?.();}
+      }
       return this.pending;
     }
     this.cancelPending();
     const index = this.current ? 1 - this.current.index : 0;
     const abort = new AbortController();
-    const op: Operation<T> = { index,target, warm, retryWarm:warm||automatic, prewarm:warm, abort, promise: undefined as unknown as Promise<T> };
+    const op: Operation<T> = { index,target, warm, retryWarm:warm||automatic, prewarm:warm, handoff:{promoted:!warm}, abort, promise: undefined as unknown as Promise<T> };
     this.pending = op;
     op.promise = this.available[index].then(() => this.prepare(op)).then(deck => {
       if (abort.signal.aborted || this.disposed || this.pending !== op) { return this.release(deck).then(()=>{throw new DOMException('Cancelled', 'AbortError');}); }
@@ -80,8 +117,12 @@ export class SeamlessSwitcher<T extends PreparedDeck> {
       const previous = this.current;
       this.current = deck;
       this.pending = null;
-      this.adapter.present(deck, previous, automatic);
-      if (previous) this.available[previous.index] = this.adapter.afterPresent().then(() => this.release(previous)).then(() => {});
+      const finish=previous?this.reserveUntilPainted(previous):undefined;
+      try{this.adapter.present(deck, previous, automatic);}
+      catch{finish?.();return null;}
+      if(finish&&!this.disposed){
+        try{void this.adapter.afterPresent().then(finish,finish);}catch{finish();}
+      }
       return deck;
     } catch (error) {
       if (this.disposed || selection!==this.selection || this.pending !== op || op.abort.signal.aborted) return null;
@@ -99,12 +140,14 @@ export class SeamlessSwitcher<T extends PreparedDeck> {
   async close() {
     if (this.disposed) return;
     this.disposed = true;
-    this.pending?.abort.abort();
-    const pending = this.pending;
-    this.pending = null;
-    if (pending) await pending.promise.then(deck => this.release(deck)).catch(() => {});
-    const current = this.current; this.current = null;
-    if (current) await this.release(current);
-    await Promise.allSettled(this.available);
+    const pending=this.pending,current=this.current;
+    this.pending=null;this.current=null;
+    pending?.abort.abort();
+    if(current)void this.release(current);
+    if(pending?.deck)void this.release(pending.deck);
+    this.finishPaint?.();
+    // Do not wait on unresolved preparation (including a cancelled slot's
+    // availability chain). operation() still releases any deck arriving late.
+    await Promise.all(this.releasing);
   }
 }

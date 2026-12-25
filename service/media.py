@@ -1,12 +1,20 @@
-"""独立的本机媒体任务、HLS 分发和有界缓存。"""
+"""红果桌面本机媒体任务、HLS 分发和有界缓存。
+
+参考：本项目 MediaManager 会话与 FFmpeg EVENT/VOD 缓存约定。
+流程：扫描可用缓存 → 满额优先回收已取消租约、同集共用任务 → 单编码槽输出 HLS → 原子发布 VOD 清单
+→ 按引用取消与重试 → 只隔离带归属标记的闲置缓存，清理失败的残留继续计入限额。
+原工作线程确认编码进程退出后再清理文件，关闭服务只短暂等候。
+参数与依赖：服务传入 provider、数据目录、FFmpeg 路径与本机访问凭据；依赖 FastAPI、PyAV。
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
-import shutil
+import stat
 import struct
 import subprocess
 import threading
@@ -179,7 +187,13 @@ class MediaManager:
         if not self.token:
             raise ValueError("媒体访问凭据不能为空")
         self.guard = threading.RLock()
+        self._idle = threading.Condition(self.guard)
         self.cache_maintenance = threading.Lock()
+        # Serializes only the short decision-and-rename step for a complete
+        # cache directory. close() waits here so no old maintenance can move a
+        # complete episode away after a replacement manager starts serving it.
+        self._eviction_handoff = threading.Lock()
+        self._deferred = {}  # Unindexed, owned residue: path -> (bytes, next cleanup attempt).
         self.jobs = {}
         self.sessions = {}
         self.closed = False
@@ -198,34 +212,145 @@ class MediaManager:
                                        thread_name_prefix="hongguo-media")
         self._load_cache()
 
-    def _owned(self, path):
-        return (path.parent == self.root and bool(_KEY.fullmatch(path.name))
-                and not path.is_symlink() and path.is_dir())
+    def _ownership_state(self, path):
+        """Classify a cache path without treating an unverifiable entry as ours."""
+        if path.parent != self.root or not _KEY.fullmatch(path.name):
+            return "foreign"
+        try:
+            directory = path.lstat()
+        except FileNotFoundError:
+            return "missing"
+        except OSError:
+            return "busy"
+        if not stat.S_ISDIR(directory.st_mode) or (
+                getattr(directory, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return "foreign"
+        try:
+            marker = path / "owner"
+            info = marker.lstat()
+        except FileNotFoundError:
+            return "foreign"
+        except OSError:
+            return "busy"
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(_OWNER):
+            return "foreign"
+        try:
+            return "owned" if marker.read_bytes() == _OWNER.encode("ascii") else "foreign"
+        except FileNotFoundError:
+            return "foreign"
+        except OSError:
+            return "busy"
 
-    def _remove(self, path):
-        # 只触及新客户端的专用缓存、固定哈希目录；不扫描用户视频目录。
-        if self._owned(path):
-            shutil.rmtree(path)
+    def _owned(self, path):
+        try:
+            return self._ownership_state(path) == "owned"
+        except OSError:
+            return False
+
+    def _partial(self, key):
+        return self.root / f"{key}.{uuid.uuid4().hex[:16]}.part"
+
+    @staticmethod
+    def _claim_owner(marker):
+        # Windows denies renaming a parent directory while this file is
+        # open without DELETE sharing. POSIX needs an explicit advisory lock.
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _defer_cleanup(self, path):
+        size = self._size(path)
+        with self.guard:
+            self._deferred[path] = (size, time.monotonic() + 30)
+        return size
+
+    def _isolate(self, path, *, orphan=False):
+        if not self._owned(path):
+            raise PermissionError("无法确认媒体缓存的归属")
+        # A locked Windows directory must either remain intact or cease to
+        # be a cache hit before its first file is removed. Crashed workers may
+        # still hold handles on their .part folders at the next startup.
+        if orphan or not path.name.endswith(".part"):
+            isolated = self._partial(path.name[:64])
+            if os.name == "posix":
+                with (path / "owner").open("rb") as owner:
+                    self._claim_owner(owner)
+                    path = path.rename(isolated)
+            else:
+                path = path.rename(isolated)
+        return path
+
+    def _delete_isolated(self, path):
+        try:
+            marker = path / "owner"
+            # FFmpeg outputs a flat directory. Never recurse; keep proof of
+            # ownership through any interruption or sharing failure.
+            for item in path.iterdir():
+                if item != marker:
+                    item.unlink()
+            directory = path.lstat()
+            marker.unlink()
+            try:
+                path.rmdir()
+            except OSError:
+                if os.path.samestat(directory, path.lstat()):
+                    with marker.open("x", encoding="ascii") as file:
+                        file.write(_OWNER)
+                raise
+        except OSError:
+            return self._defer_cleanup(path)
+        return 0
+
+    def _remove(self, path, *, orphan=False):
+        if not path.name.endswith(".part"):
+            # A replacement service may take over complete cache directories
+            # as soon as close() returns. Serialize the closed check with the
+            # rename that removes this path from that discoverable namespace,
+            # then allow only the isolated .part cleanup to run afterwards.
+            closed = False
+            with self._eviction_handoff:
+                with self.guard:
+                    if self.closed:
+                        closed = True
+                if not closed:
+                    path = self._isolate(path, orphan=orphan)
+            if closed:
+                return self._size(path)
+        else:
+            path = self._isolate(path, orphan=orphan)
+        return self._delete_isolated(path)
+
+    def _discard_orphan(self, path):
+        try:
+            self._remove(path, orphan=True)
+        except OSError:
+            if self._owned(path):
+                self._defer_cleanup(path)
+                return
+        with self.guard:
+            self._deferred.pop(path, None)
 
     def _load_cache(self):
         for path in self.root.iterdir():
             if not self._owned(path):
                 continue
-            if path.name.endswith(".part"):
-                self._remove(path)
-                continue
             try:
+                if path.name.endswith(".part"):
+                    # A previous FFmpeg process or scanner may still hold a file
+                    # on Windows. Unavailable partials never serve as cache hits.
+                    self._discard_orphan(path)
+                    continue
                 metadata = json.loads((path / "complete.json").read_text(encoding="utf-8"))
                 if not isinstance(metadata, dict) or metadata.get("owner") != _OWNER:
                     continue
                 if metadata.get("cacheRevision") != _CACHE_REVISION:
                     # Older versions could preserve a source edit-list offset that
                     # Chromium MSE ignores; rebuild such cached episodes once.
-                    self._remove(path)
+                    self._discard_orphan(path)
                     continue
                 if not all((path / name).is_file() for name in
                            ("index.m3u8", "init.mp4", "seg000000.m4s")):
-                    self._remove(path)
+                    self._discard_orphan(path)
                     continue
                 job = _Job(path.name, metadata["seriesId"], int(metadata["episode"]),
                            metadata["quality"], path, phase="complete", cached=True,
@@ -241,7 +366,11 @@ class MediaManager:
                 job.ready.set()
                 job.done.set()
                 self.jobs[job.key] = job
-            except (OSError, ValueError, TypeError, KeyError):
+            except (FileNotFoundError, ValueError, TypeError, KeyError):
+                # A previous interrupted in-place cleanup may have removed
+                # complete.json but left a verified owner and some fragments.
+                self._discard_orphan(path)
+            except OSError:
                 continue
         self._prune()
 
@@ -271,9 +400,16 @@ class MediaManager:
             if self.closed:
                 raise MediaBusy("媒体服务已关闭")
             self._expire_sessions()
+            reclaim = None
             if len(self.sessions) >= 256:
-                raise MediaBusy("打开的播放会话过多")
+                # Cancelled entries only support late status reads and repeated
+                # cancellation. Under pressure keep every live lease instead.
+                reclaim = min((s for s in self.sessions.values() if s.cancelled),
+                              key=lambda s: s.accessed, default=None)
+                if reclaim is None:
+                    raise MediaBusy("打开的播放会话过多")
             job = self.jobs.get(key)
+            future_to_watch = None
             if job is not None and job.evicting:
                 raise MediaBusy("媒体缓存正在清理，请稍后重试")
             previous = None
@@ -289,21 +425,29 @@ class MediaManager:
             if job is None:
                 if self.pending >= self.max_pending:
                     raise MediaBusy("媒体队列已满，请稍后重试")
-                directory = self.root / f"{key}.{uuid.uuid4().hex[:16]}.part"
+                directory = self._partial(key)
                 job = _Job(key, sid, episode, quality, directory, accept_hevc=accept_hevc,
                            wait_for=previous)
                 self.jobs[key] = job
                 self.pending += 1
                 job.future = self.pool.submit(self._run, job)
-                job.future.add_done_callback(lambda future, task=job: self._finished(task, future))
+                future_to_watch = job.future
             else:
                 job.cached = True
             identifier = uuid.uuid4().hex
             session = _Session(identifier, job)
+            if reclaim is not None:
+                self.sessions.pop(reclaim.id, None)
             self.sessions[identifier] = session
             job.refs.add(identifier)
             job.accessed = time.time()
-            return self._view(session, base_url)
+            view = self._view(session, base_url)
+        if future_to_watch is not None:
+            # Future may already be complete; attach after the session/ref exists
+            # and outside the management lock so pruning cannot evict it.
+            future_to_watch.add_done_callback(
+                lambda future, task=job: self._finished(task, future))
+        return view
 
     def _expire_sessions(self):
         now = time.time()
@@ -352,13 +496,18 @@ class MediaManager:
             if self.jobs.get(job.key) is job:
                 self.jobs.pop(job.key)
         if not job.refs and job.phase not in ("complete", "error", "cancelled"):
+            # _render observes stop and reaps its child while owning process_slot.
+            # Never wait for a child process under the shared HLS reader lock.
             job.stop.set()
             job.phase = "cancelled"
             job.ready.set()
+            # A retry cancelled before its predecessor finished did not start
+            # work. Keep that predecessor as the barrier for the next retry.
+            previous = job.wait_for
+            if previous is not None and not previous.done.is_set() and self.jobs.get(job.key) is job:
+                self.jobs[job.key] = previous
             if job.future is not None:
                 job.future.cancel()
-            if job.process is not None:
-                self._terminate(job.process)
 
     def cancel(self, identifier):
         with self.guard:
@@ -372,15 +521,26 @@ class MediaManager:
 
     @staticmethod
     def _terminate(process):
-        if process.poll() is None:
+        def exited():
             try:
-                process.terminate()
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+                return process.poll() is not None
+            except OSError:
+                return False  # A failed status query is not confirmation either.
+
+        if exited():
+            return
+        try:
+            process.terminate()
+            process.wait(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
                 process.kill()
                 process.wait(timeout=3)
-            except OSError:
-                pass
+            except (OSError, subprocess.TimeoutExpired):
+                # A timeout is not proof of exit. Keep ownership of the encoder
+                # slot, input and output on this worker until the child is gone.
+                while not exited():
+                    time.sleep(.25)
 
     def _command(self, source, directory):
         return [self.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -444,14 +604,18 @@ class MediaManager:
                 with self.guard: job.process = process
                 while process.poll() is None:
                     if job.stop.wait(.05):
-                        self._terminate(process)
                         raise MediaCancelled()
                     if not job.av_delay:
                         self._mark_ready(job)
                 if job.stop.is_set(): raise MediaCancelled()
                 if process.returncode != 0: raise RuntimeError("视频转换失败")
         finally:
-            self.process_slot.release()
+            # Exactly one owner performs the terminate/kill sequence.
+            try:
+                if job.process is not None:
+                    self._terminate(job.process)
+            finally:
+                self.process_slot.release()
 
     def _run(self, job):
         source = None
@@ -460,6 +624,7 @@ class MediaManager:
                 while not job.wait_for.done.wait(.05):
                     if job.stop.is_set():
                         raise MediaCancelled()
+                job.wait_for = None
             if job.stop.is_set():
                 raise MediaCancelled()
             source = Path(self.provider.source(job.series_id, job.episode, job.quality,
@@ -471,8 +636,13 @@ class MediaManager:
             # 整集源已落盘，读容器头即可知道真实总时长；不等待HLS完整编码。
             job.duration = self._source_duration(source, job)
             job.directory.mkdir(exist_ok=False)
-            (job.directory / "owner").write_text(_OWNER, encoding="ascii")
-            self._render(job, self._delivery_command(source, job))
+            # Keep the live encoder's claim even if close() has returned and
+            # the new manager has begun scanning this same cache directory.
+            with (job.directory / "owner").open("xb") as owner:
+                self._claim_owner(owner)
+                owner.write(_OWNER.encode("ascii"))
+                owner.flush()
+                self._render(job, self._delivery_command(source, job))
             if job.av_delay and job.av_delayed_track:
                 if not _shift_track_time(job.directory, job.av_delayed_track, job.av_delay):
                     raise RuntimeError("音画时间轴校正失败")
@@ -480,8 +650,12 @@ class MediaManager:
             text = manifest.read_text(encoding="utf-8")
             if "#EXT-X-ENDLIST" not in text or not self._mark_ready(job):
                 raise RuntimeError("没有生成完整的视频片段")
-            manifest.write_text(text.replace("#EXT-X-PLAYLIST-TYPE:EVENT",
-                                             "#EXT-X-PLAYLIST-TYPE:VOD"), encoding="utf-8")
+            # A ready session can already be serving this playlist. Never
+            # truncate it in place; serialize just the swap with local readers.
+            pending = job.directory / "index.m3u8.vod"
+            pending.write_text(text.replace("#EXT-X-PLAYLIST-TYPE:EVENT",
+                                            "#EXT-X-PLAYLIST-TYPE:VOD"), encoding="utf-8")
+            self._publish(job, lambda: pending.replace(manifest), replacing_file=True)
             if not job.duration:
                 job.duration = sum(float(value) for value in re.findall(r"^#EXTINF:([0-9.]+),", text, re.MULTILINE))
             metadata = {"owner": _OWNER, "seriesId": job.series_id,
@@ -508,13 +682,12 @@ class MediaManager:
                     code = str(getattr(error, "code", "") or "")
                     job.error_code = code if code in messages else ""
                     job.error = messages.get(code, "视频准备暂时失败，请稍后重试")
-            if job.process is not None:
-                self._terminate(job.process)
             if job.directory.name.endswith(".part"):
-                self._remove(job.directory)
+                try:
+                    self._remove(job.directory)
+                except OSError:
+                    pass  # A locked partial stays isolated until the next startup sweep.
         finally:
-            if job.process is not None:
-                self._terminate(job.process)
             if source is not None:
                 release = getattr(self.provider, "release_source", None)
                 if callable(release):
@@ -549,28 +722,39 @@ class MediaManager:
         return 0.0  # 未知时不拿当前片段长度冒充整集时长。
 
     def _promote(self, job):
-        """Windows 扫描/读句柄短暂未分享DELETE时，保留完整产物等待其释放。"""
         # FFmpeg has finished and metadata is written. Completed directories are
         # immutable; measure once without preventing the current HLS read.
         size_bytes = self._size(job.directory)
         destination = self.root / job.key
+
+        def move():
+            # A foreign or locked orphan at the canonical key is not ours to
+            # overwrite. Serve the unique working copy, still subject to LRU.
+            if destination not in self._deferred and not os.path.lexists(destination):
+                job.directory.rename(destination)
+                job.directory = destination
+            job.size_bytes = size_bytes
+            job.phase = "complete"
+            job.accessed = time.time()
+
+        self._publish(job, move)
+
+    def _publish(self, job, operation, *, replacing_file=False):
+        """Windows 扫描/读句柄短暂未分享 DELETE 时，保留完整产物等待其释放。"""
+        # Replacing an existing file held open by Windows readers can report
+        # access denied (5); renaming a directory must still fail fast on 5.
+        retryable = (5, 32, 33) if replacing_file else (32, 33)
         deadline = time.monotonic() + 1.0
         while True:
             with self.guard:
                 if job.stop.is_set():
                     raise MediaCancelled()
                 try:
-                    job.directory.rename(destination)
-                except PermissionError as error:
-                    # 仅重试 Windows 共享/锁冲突，DACL拒绝(5)等权限错误仍立即失败。
-                    if getattr(error, "winerror", None) not in (32, 33) or time.monotonic() >= deadline:
-                        raise
-                else:
-                    job.directory = destination
-                    job.size_bytes = size_bytes
-                    job.phase = "complete"
-                    job.accessed = time.time()
+                    operation()
                     return
+                except PermissionError as error:
+                    if getattr(error, "winerror", None) not in retryable or time.monotonic() >= deadline:
+                        raise
             # 等待期间不占管理锁，manifest可继续读取，取消可以立即生效。
             if job.stop.wait(min(0.05, max(0, deadline - time.monotonic()))):
                 raise MediaCancelled()
@@ -594,7 +778,12 @@ class MediaManager:
             job.done.set()
             if job.phase in ("error", "cancelled") and not job.refs and self.jobs.get(job.key) is job:
                 self.jobs.pop(job.key)
-        self._prune()
+            if not self.pending:
+                self._idle.notify_all()
+        # Future.cancel() invokes callbacks synchronously under _release's
+        # outer guard. Its caller prunes after dropping that lock.
+        if not self.closed and not future.cancelled():
+            self._prune()
 
     @staticmethod
     def _size(directory):
@@ -612,12 +801,39 @@ class MediaManager:
             return
         try:
             with self.guard:
+                now = time.monotonic()
+                # Keep each path reserved through cleanup so a concurrent
+                # promotion can never reuse a directory due for deletion.
+                due = [path for path, (_, retry) in self._deferred.items() if clear or now >= retry]
+            for path in due:
+                self._discard_orphan(path)
+            with self.guard:
                 self._expire_sessions()
-                jobs = sorted((job for job in self.jobs.values() if job.phase == "complete"),
-                              key=lambda item: item.accessed)
-                total = sum(job.size_bytes for job in jobs)
+                jobs = [] if self.closed else [
+                    job for job in self.jobs.values() if job.phase == "complete"]
+            # Externally removed or unverifiable entries must leave the index
+            # even when the remaining cache is below its cap. Never delete an
+            # unowned directory; merely stop claiming and counting it.
             for job in jobs:
                 with self.guard:
+                    if self.closed or self.jobs.get(job.key) is not job or job.refs:
+                        continue
+                state = self._ownership_state(job.directory)
+                if state not in ("missing", "foreign"):
+                    continue
+                with self.guard:
+                    if self.jobs.get(job.key) is job and not job.refs:
+                        self.jobs.pop(job.key, None)
+            with self.guard:
+                jobs = [] if self.closed else sorted(
+                    (job for job in self.jobs.values() if job.phase == "complete"),
+                    key=lambda item: item.accessed)
+                total = sum(job.size_bytes for job in jobs) + sum(
+                    size for size, _ in self._deferred.values())
+            for job in jobs:
+                with self.guard:
+                    if self.closed:
+                        break
                     if not clear and total <= self.limit:
                         break
                     if self.jobs.get(job.key) is not job or job.refs:
@@ -626,11 +842,23 @@ class MediaManager:
                     # The caller receives the existing retryable MEDIA_BUSY.
                     job.evicting = True
                 try:
-                    self._remove(job.directory)
+                    remaining = self._remove(job.directory)
                     with self.guard:
                         if self.jobs.get(job.key) is job:
                             self.jobs.pop(job.key)
-                        total -= job.size_bytes
+                        total -= job.size_bytes - (remaining or 0)
+                except OSError:
+                    state = self._ownership_state(job.directory)
+                    if state in ("missing", "foreign"):
+                        with self.guard:
+                            if self.jobs.get(job.key) is job:
+                                self.jobs.pop(job.key, None)
+                            total -= job.size_bytes
+                        continue
+                    # No rename: this entry still exists and remains charged.
+                    # Continue looking for other idle entries under pressure.
+                    if clear:
+                        raise
                 finally:
                     with self.guard:
                         job.evicting = False
@@ -649,8 +877,9 @@ class MediaManager:
         with self.guard:
             current = [job for job in jobs if self.jobs.get(job.key) is job
                        and job.phase in ("preparing", "ready", "complete")]
-            return {"bytes": sum(job.size_bytes if job.phase == "complete" else sizes.get(job.key, 0)
-                                 for job in current),
+            residual = sum(size for size, _ in self._deferred.values())
+            return {"bytes": residual + sum(job.size_bytes if job.phase == "complete" else sizes.get(job.key, 0)
+                                            for job in current),
                     "limit": self.limit,
                     "entries": sum(job.phase == "complete" for job in current),
                     "active": sum(bool(job.refs) for job in current)}
@@ -725,8 +954,15 @@ class MediaManager:
             self.closed = True
             for session in list(self.sessions.values()):
                 self._release(session)
-        self.pool.shutdown(wait=True, cancel_futures=True)
-        self._prune()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        with self._idle:
+            # Never block close indefinitely on a child or provider that has
+            # not exited. Its original worker still owns the cleanup.
+            self._idle.wait_for(lambda: not self.pending, timeout=1.0)
+        with self._eviction_handoff:
+            # Wait only for an in-flight complete-directory rename, never for
+            # the slower .part cleanup or a fresh maintenance pass.
+            pass
 
 
 def mount_media(app, manager):

@@ -1,3 +1,9 @@
+/**
+ * 红果桌面 HLS 解码槽、首帧诊断与重连回归。
+ * 参考 HlsDeckLoader、PlaybackTrace 和 hls.js 的事件约定。
+ * 流程：本地模拟媒体会话与 HLS 事件 → 推进视频帧/假时钟 → 核对诊断、恢复位置和释放行为。
+ * 依赖 Vitest；在仓库根运行 npm test -- src/playback/HlsDeck.test.ts，无需账号或网络。
+ */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('hls.js', () => {
   class FakeHls {
@@ -28,6 +34,7 @@ import type { MediaSession, NativeBridge } from '../../shared/contracts';
 import { hardwareHevc } from './capabilities';
 import { HlsDeckLoader } from './HlsDeck';
 import type { VideoDeck } from './HlsDeck';
+import { PlaybackTrace } from './PlaybackTrace';
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.mocked(hardwareHevc).mockReset().mockResolvedValue(false); (Hls as any).instances = []; });
 
@@ -176,6 +183,33 @@ describe('priming callbacks after playback ownership changes', () => {
     };
     return { element, video, loader, target, frames, paints, prime, rejectPriming };
   }
+
+  it.each([true, false])('首帧前换流不能借用旧流的回调或 play 拒绝提交新槽，rVFC=%s', async frameApi => {
+    const f = fixture(frameApi), abort = new AbortController();
+    let deck: VideoDeck | undefined;
+    const preparing = f.loader.prepare(0, f.target(1), abort.signal).then(result => { deck = result; });
+    try {
+      await f.prime(0);
+      const engine = (Hls as any).instances[0];
+      const load = vi.spyOn(engine, 'loadSource');
+      engine.emit(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.NETWORK_ERROR });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(load).toHaveBeenCalledWith('/media/callback-2.m3u8');
+      f.element.pause.mockClear();
+      f.rejectPriming(new DOMException('Previous source was replaced', 'AbortError'));
+      if (frameApi) f.frames[0](); else f.paints[0](performance.now());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deck).toBeUndefined();
+      expect(f.element.pause).not.toHaveBeenCalled();
+      await f.prime(0);
+      expect(frameApi ? f.frames : f.paints).toHaveLength(2);
+      if (frameApi) f.frames[1](); else f.paints[1](performance.now());
+      await preparing;
+      expect(deck?.sessionId).toBe('callback-2');
+    } finally {
+      deck?.release(); abort.abort(); await preparing.catch(() => {});
+    }
+  });
 
   it('a delayed priming play rejection cannot pause the deck after its first frame was presented', async () => {
     const f = fixture(), abort = new AbortController();
@@ -466,6 +500,37 @@ describe('播放会话异步取消', () => {
       const deck=await preparing;expect(deck.target.compatible).toBe(true);deck.release();
     }finally{abort.abort();await observed;}
   });
+  it('已接管的 HEVC 预热回退兼容时继续提前交接而不恢复整集门槛',async()=>{
+    vi.useFakeTimers();vi.mocked(hardwareHevc).mockResolvedValue(true);
+    const video={
+      readyState:2,videoWidth:1920,duration:80,currentTime:0,paused:true,ended:false,
+      buffered:{length:1,start:()=>0,end:()=>2},style:{visibility:''},muted:false,volume:1,
+      pause:vi.fn(),load:vi.fn(),removeAttribute:vi.fn(),addEventListener:vi.fn(),removeEventListener:vi.fn(),
+      play:vi.fn(async()=>{}),requestVideoFrameCallback:vi.fn((callback:(...args:any[])=>void)=>{queueMicrotask(()=>callback());return 1;}),
+      cancelVideoFrameCallback:vi.fn(),
+    } as unknown as HTMLVideoElement;
+    vi.stubGlobal('HTMLMediaElement',{HAVE_METADATA:1,HAVE_CURRENT_DATA:2});
+    let posts=0;
+    const request=vi.fn(async(path:string,options?:{method?:string;body?:{acceptHevc?:boolean}})=>path==='/media/session'
+      ?{id:'takeover-prewarm-'+(++posts),phase:'complete',url:'/media/takeover.m3u8',duration:80,videoCodec:options?.body?.acceptHevc?'hevc':'h264'}
+      :{});
+    const loader=new HlsDeckLoader([video],{request} as unknown as NativeBridge,vi.fn(),undefined,()=>true,()=>3);
+    const abort=new AbortController(),handoff={promoted:false};
+    const target={seriesId:'12345678',episode:58,quality:'1080p',start:0};
+    const preparing=loader.prepare(0,target,abort.signal,true,handoff);
+    const observed=preparing.then(deck=>deck,()=>undefined);
+    try{
+      const first=await vi.waitFor(()=>{expect((Hls as any).instances).toHaveLength(1);return (Hls as any).instances[0];});
+      handoff.promoted=true;loader.promote(0,target);
+      first.emit((Hls as any).Events.ERROR,{fatal:true,type:(Hls as any).ErrorTypes.MEDIA_ERROR});
+      const replacement=await vi.waitFor(()=>{expect((Hls as any).instances).toHaveLength(2);return (Hls as any).instances[1];});
+      replacement.emit((Hls as any).Events.MANIFEST_PARSED);
+      await vi.advanceTimersByTimeAsync(0);
+      replacement.emit((Hls as any).Events.ERROR,{fatal:true,type:(Hls as any).ErrorTypes.NETWORK_ERROR,details:'fragLoadError'});
+      await vi.advanceTimersByTimeAsync(0);
+      const deck=await preparing;expect(deck.target.compatible).toBe(true);deck.release();
+    }finally{abort.abort();await observed;}
+  });
   it('后台心跳发现新取流任务失败时把线路原因显示给播放器',async()=>{
     vi.useFakeTimers();
     const listeners=new Map<string,Set<(...args:any[])=>void>>();
@@ -695,10 +760,12 @@ describe('长播音画同步自愈', () => {
       }
       return {};
     });
-    const fatal = vi.fn(), preparingMessage = vi.fn();
+    const fatal = vi.fn(), preparingMessage = vi.fn(), sink = vi.fn();
+    const trace = new PlaybackTrace({ sink });
     const loader = new HlsDeckLoader([video], { request } as unknown as NativeBridge, fatal,
-      preparingMessage, () => true, () => 1);
-    return { video, frames, request, fatal, preparingMessage, loader, posts: () => posts };
+      preparingMessage, () => true, () => 1, trace);
+    const fire = (name: string) => listeners.get(name)?.forEach(listener => listener());
+    return { video, frames, request, fatal, preparingMessage, loader, trace, sink, fire, posts: () => posts };
   }
 
   async function startDeck(f: ReturnType<typeof syncFixture>, abort: AbortController) {
@@ -712,6 +779,158 @@ describe('长播音画同步自愈', () => {
     f.video.currentTime = 10;
     return { deck, engine };
   }
+
+  it('HLS 非致命缓冲、分片或其他事件不记成播放失败，致命事件仍上报', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck, engine } = await startDeck(f, abort);
+    try {
+      f.sink.mockClear();
+      f.video.currentTime = 48.603;
+      engine.emit(Hls.Events.ERROR, { fatal: false, type: Hls.ErrorTypes.MEDIA_ERROR, details: 'bufferStalledError' });
+      engine.emit(Hls.Events.ERROR, { fatal: false, type: Hls.ErrorTypes.NETWORK_ERROR, details: 'fragLoadError', response: { code: 503 } });
+      engine.emit(Hls.Events.ERROR, { fatal: false, type: 'otherError', details: 'unrecognized' });
+      expect(f.fatal).not.toHaveBeenCalled();
+      expect(f.sink).not.toHaveBeenCalled();
+      expect(f.trace.snapshot().events.filter(event => event.stage === 'hls')).toMatchObject([
+        { action: 'warning', fatal: false, reason: 'no-progress', currentTime: 48.603, readyState: 4 },
+        { action: 'warning', fatal: false, reason: 'frag-load', httpStatus: 503 },
+        { action: 'warning', fatal: false, reason: 'unknown' },
+      ]);
+      engine.emit(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.NETWORK_ERROR, details: 'manifestLoadError', response: { code: 503 } });
+      expect(f.sink).toHaveBeenCalledOnce();
+      expect(f.trace.snapshot().events.filter(event => event.stage === 'hls').at(-1))
+        .toMatchObject({ action: 'error', fatal: true, reason: 'manifest-load', httpStatus: 503 });
+    } finally { deck.release(); abort.abort(); }
+  });
+
+  it('连续致命媒体错误不会无限重置解码器，等画面持续恢复后才重置预算', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck, engine } = await startDeck(f, abort);
+    const failure = () => engine.emit(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.MEDIA_ERROR });
+    engine.recoverMediaError = vi.fn();
+    try {
+      failure();
+      expect(engine.recoverMediaError).toHaveBeenCalledOnce();
+      expect(f.fatal).not.toHaveBeenCalled();
+      for (let n=1;n<=8;n++) {
+        f.video.currentTime += .25;
+        await vi.advanceTimersByTimeAsync(250);
+        f.frames.shift()?.(0,{mediaTime:f.video.currentTime});
+      }
+      failure();
+      expect(engine.recoverMediaError).toHaveBeenCalledTimes(2);
+      for(let n=0;n<24;n++)failure();
+      expect(engine.recoverMediaError).toHaveBeenCalledTimes(2);
+      expect(f.fatal).toHaveBeenCalledOnce();
+      expect(f.posts()).toBe(1);
+    } finally {deck.release();abort.abort();}
+  });
+
+  it('重置同步触发下一次错误后再抛错，也只交付一次终止事件', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck, engine } = await startDeck(f, abort);
+    const failure=()=>engine.emit(Hls.Events.ERROR, {fatal:true,type:Hls.ErrorTypes.MEDIA_ERROR});
+    engine.recoverMediaError=vi.fn(()=>{failure();throw new Error('fixture decoder');});
+    try {
+      expect(failure).not.toThrow();
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(engine.recoverMediaError).toHaveBeenCalledOnce();
+      expect(f.fatal).toHaveBeenCalledOnce();
+      expect(f.posts()).toBe(1);
+    } finally {deck.release();abort.abort();}
+  });
+
+  it('解码器同步恢复抛错时只报告一次可手动重试的故障，不向事件循环抛异常', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck, engine } = await startDeck(f, abort);
+    engine.recoverMediaError = vi.fn(() => { throw new Error('local decoder unavailable'); });
+    try {
+      expect(() => engine.emit(Hls.Events.ERROR, {fatal:true,type:Hls.ErrorTypes.MEDIA_ERROR})).not.toThrow();
+      expect(f.fatal).toHaveBeenCalledOnce();
+      expect(f.fatal.mock.calls[0][1]).not.toContain('local decoder');
+    } finally {deck.release();abort.abort();}
+  });
+
+  it('首帧与真正推进分开留证，重复帧不算起播，不为后续每一帧写快照', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck } = await startDeck(f, abort);
+    const milestones = () => f.trace.snapshot().events.filter(event =>
+      event.stage === 'decoder' && (event.action === 'ready' || event.action === 'progress'));
+    try {
+      expect(milestones()).toMatchObject([{ action: 'ready', decodedTime: 0, episode: 180 }]);
+      expect(f.sink).toHaveBeenCalled();
+      f.video.currentTime = 0;
+      for (const time of [0, 0]) {
+        await vi.advanceTimersByTimeAsync(250);
+        f.frames.shift()!(0, { mediaTime: time });
+      }
+      expect(milestones()).toHaveLength(1);
+      f.sink.mockClear();
+      for (const time of [0.25, 0.5, 0.75]) {
+        f.video.currentTime = time;
+        await vi.advanceTimersByTimeAsync(250);
+        f.frames.shift()!(0, { mediaTime: time });
+      }
+      expect(milestones()).toMatchObject([
+        { action: 'ready', decodedTime: 0 }, { action: 'progress', decodedTime: 0.25 },
+      ]);
+      expect(f.sink).toHaveBeenCalledOnce();
+    } finally { deck.release(); abort.abort(); }
+  });
+
+  it('离线重连中切走已提交的播放槽，释放时不能留下永久轮询', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const initial = vi.getTimerCount();
+    const { deck, engine } = await startDeck(f, abort);
+    try {
+      vi.stubGlobal('navigator', { onLine: false });
+      engine.emit(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.NETWORK_ERROR });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(f.posts()).toBe(1);
+      // SeamlessSwitcher 只 release 已提交的旧槽，不会中止其 prepare signal。
+      await deck.release();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(vi.getTimerCount()).toBe(initial);
+      expect(f.fatal).not.toHaveBeenCalled();
+      expect(f.posts()).toBe(1);
+    } finally { deck.release(); abort.abort(); }
+  });
+
+  it.each([3.5, 48.55])('重连时完成跳转到 %s 秒，新流就绪不能退回断线位置', async destination => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck, engine } = await startDeck(f, abort);
+    let complete!: () => void;
+    f.request.mockImplementationOnce(() => new Promise(resolve => {
+      complete = () => resolve({ id: 'seek-replacement', phase: 'complete', url: '/media/replacement.m3u8', duration: 80, videoCodec: 'h264' });
+    }));
+    try {
+      engine.emit(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.NETWORK_ERROR });
+      await vi.advanceTimersByTimeAsync(0);
+      f.video.currentTime = destination;
+      f.fire('seeked');
+      complete();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deck.sessionId).toBe('seek-replacement');
+      expect(engine.startLoad).toHaveBeenCalledWith(destination);
+      f.video.currentTime = 0;
+      f.fire('canplay');
+      expect(f.video.currentTime).toBe(destination);
+    } finally { deck.release(); abort.abort(); }
+  });
+
+  it('重试断点保留最后可显示位置，允许主动退回开头，不修改原始选集目标', async () => {
+    const f = syncFixture(), abort = new AbortController();
+    const { deck } = await startDeck(f, abort);
+    try {
+      f.video.pause();f.fire('pause');
+      Object.assign(f.video, {readyState:0, currentTime:0});
+      expect(deck.readPosition()).toBe(10);
+      Object.assign(f.video, {readyState:4, currentTime:3});
+      f.fire('seeked');expect(deck.readPosition()).toBe(3);
+      f.video.currentTime=0;f.fire('seeked');expect(deck.readPosition()).toBe(0);
+      expect(deck.target.start).toBe(0);
+    } finally {deck.release();abort.abort();}
+  });
 
   it('视频帧持续落后时只做一次轻微跳转，不中断当前会话', async () => {
     const f = syncFixture(), abort = new AbortController();

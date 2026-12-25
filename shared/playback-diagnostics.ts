@@ -1,7 +1,11 @@
-/** Closed schema: no arbitrary strings, messages, URLs, headers, account or session identifiers. */
+/**
+ * 红果 PC 播放诊断 v1。参考 PlaybackTrace 和 Electron 诊断存储的共同契约。
+ * 读取自有数据字段 → 过滤事件枚举、有限数字与布尔值 → 限长投影供 IPC 及日志共用。
+ * 输入为未知快照；纯 TS，无网络依赖。禁止任意消息、地址、签名、账号和会话标识。
+ */
 export const PLAYBACK_TRACE_CAPACITY=200;
-export const playbackTraceStages=['player','deck','lease','decoder','hls','transport','switcher','recovery','visibility','intent','preload','session','checkpoint','lifecycle','source','pipeline'] as const;
-export const playbackTraceActions=['inspect','read','open','create','request','response','attach','prepare','prepared','prewarm','prewarm-ready','play','pause','manual-play','manual-pause','resume','suspend','seek','seeking','seeked','waiting','playing','ended','progress','sample','buffered','seal','unseal','replace','renew','reconnect','retry','recover','recovered','commit','settle','release','cancel','active','inactive','start','stop','error','failed','fatal','dispose','abort','success','failed-before-ready','ready','background','foreground','begin','complete'] as const;
+export const playbackTraceStages=['player','deck','lease','decoder','hls','transport','switcher','recovery','visibility','intent','preload','session','checkpoint','lifecycle','source','pipeline','signer'] as const;
+export const playbackTraceActions=['inspect','read','open','create','request','response','attach','prepare','prepared','prewarm','prewarm-ready','play','pause','manual-play','manual-pause','resume','suspend','seek','seeking','seeked','waiting','playing','ended','progress','sample','buffered','seal','unseal','replace','renew','reconnect','retry','recover','recovered','commit','settle','release','cancel','active','inactive','start','stop','warning','error','failed','fatal','dispose','abort','success','failed-before-ready','ready','background','foreground','begin','complete'] as const;
 export const playbackTraceReasons=['timeout','network-failed','transport-failed','session-expired','session-replaced','resource-not-found','http-error','decode-error','frag-load','manifest-load','source-failed','pipeline-failed','buffer-empty','no-progress','recovery-budget','aborted','cancelled','released','prewarm','auto-switch','manual-pause','manual-play','seek','window-hidden','window-restored','document-hidden','document-visible','paused','ended','healthy','unknown','initial','terminal','recovery','new-intent','none','disposed','expired'] as const;
 export type PlaybackTraceStage=typeof playbackTraceStages[number];
 export type PlaybackTraceAction=typeof playbackTraceActions[number];
@@ -16,7 +20,7 @@ export interface PlaybackTraceInput {
   httpStatus?:number;attempt?:number;currentTime?:number;duration?:number;bufferedAhead?:number;
   sourceDuration?:number;bufferedEnd?:number;decodedTime?:number;decodedFrameAgeMs?:number;volume?:number;muted?:boolean;transportPending?:boolean;reconnecting?:boolean;
   readyState?:number;networkState?:number;mediaErrorCode?:number;playbackRate?:number;
-  active?:boolean;paused?:boolean;ended?:boolean;seeking?:boolean;sealed?:boolean;prewarm?:boolean;
+  active?:boolean;paused?:boolean;ended?:boolean;seeking?:boolean;sealed?:boolean;prewarm?:boolean;fatal?:boolean;
 }
 export interface PlaybackDiagnosticEvent extends PlaybackTraceInput {
   v:1;type:'playback_event';sequence:number;elapsedMs:number;
@@ -33,7 +37,7 @@ const numericFields={
   sourceDuration:[0,86400,false],bufferedEnd:[0,86400,false],decodedTime:[0,86400,false],decodedFrameAgeMs:[0,2592000000,false],volume:[0,1,false],
   readyState:[0,4,true],networkState:[0,3,true],mediaErrorCode:[0,4,true],playbackRate:[.0625,16,false],
 } as const;
-const booleanFields=['active','paused','ended','seeking','sealed','prewarm','muted','transportPending','reconnecting'] as const;
+const booleanFields=['active','paused','ended','seeking','sealed','prewarm','muted','transportPending','reconnecting','fatal'] as const;
 const record=(input:unknown):object|null=>typeof input==='object'&&input!==null&&!Array.isArray(input)?input:null;
 // Own data properties only: never invoke getters or spread an untrusted payload.
 function own(input:object,key:string):unknown {

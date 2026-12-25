@@ -1,4 +1,9 @@
-"""媒体状态机回归及真实 HEVC→H.264 HLS 验证，测试文件只写工作区。"""
+"""媒体状态机回归及真实 HEVC→H.264 HLS 验证，测试文件只写工作区。
+
+参考 MediaManager 的本地会话、owner 标记、转码和缓存约定。
+流程：创建隔离媒体目录和替身 → 测试转码、引用与回收 → 重启扫描 → 清理夹具。
+运行：python -X utf8 -B tools/run-service-tests.py --pattern test_media.py；依赖 FastAPI 和本机 FFmpeg。
+"""
 import json
 import shutil
 import subprocess
@@ -13,7 +18,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from media import MediaBusy, MediaManager, mount_media
+from media import MediaBusy, MediaManager, mount_media, _OWNER
 
 ROOT = Path(__file__).resolve().parents[2]
 FFMPEG = ROOT / "runtime" / "ffmpeg.exe"
@@ -508,16 +513,20 @@ class MediaTests(unittest.TestCase):
         manager.close()
         own_partial = manager.root / ("a" * 64 + ".part")
         own_partial.mkdir()
-        (own_partial / "part").write_text("owned")
+        (own_partial / "owner").write_text(_OWNER, encoding="ascii")
         current_partial = manager.root / ("b" * 64 + "." + "c" * 16 + ".part")
         current_partial.mkdir()
-        (current_partial / "part").write_text("owned")
+        (current_partial / "owner").write_text(_OWNER, encoding="ascii")
+        unknown_partial = manager.root / ("e" * 64 + ".part")
+        unknown_partial.mkdir()
+        (unknown_partial / "note.txt").write_text("keep")
         foreign = manager.root / "user-files"
         foreign.mkdir()
         (foreign / "note.txt").write_text("keep")
         restored = self.manager()
         self.assertFalse(own_partial.exists())
         self.assertFalse(current_partial.exists())
+        self.assertEqual((unknown_partial / "note.txt").read_text(), "keep")
         self.assertTrue((foreign / "note.txt").exists())
         self.assertEqual(restored.create("12345678", 1)["phase"], "complete")
         self.assertEqual(restored.provider.calls, 0)

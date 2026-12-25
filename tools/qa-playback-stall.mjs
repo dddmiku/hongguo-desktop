@@ -1,4 +1,8 @@
-// Exercise the actual Player/HLS against local video; no accounts or remote media.
+/**
+ * 红果 PC 播放进度与停滞回归。参考 Player、HlsDeck 和 PlaybackCheckpoint 的恢复边界。
+ * 生成静音 HLS → 真实画面推进后注入中断 → 检查手动重试、暂停、窗口隐藏、缓冲与解码恢复。
+ * 运行：node tools/qa-playback-stall.mjs；依赖 FFmpeg、Playwright、esbuild，仅用隔离的本机服务和虚拟片单。
+ */
 import {quietElectron as electron} from './quiet-electron.mjs';
 import {build} from 'esbuild';
 import {createServer} from 'node:http';
@@ -60,6 +64,22 @@ const playing=()=>page.waitForFunction(()=>{const v=document.querySelector('vide
 const reset=async()=>{await page.goto(origin);await playing();};
 try{
  instance=await electron.launch({args:[path.join(work,'main.cjs')],cwd:root,env:{...process.env,HG_TEST_DATA_DIR:path.join(work,'profile'),HG_QA_ORIGIN:origin,TEMP:work,TMP:work},timeout:60000});page=await instance.firstWindow();page.on('pageerror',error=>errors.push(error.message));await playing();
+ const played=()=>page.locator('video[data-active=true]');
+ await played().evaluate(v=>{v.currentTime=8;});
+ await page.waitForFunction(()=>{const v=document.querySelector('video[data-active=true]');return !v.seeking&&!v.paused&&v.currentTime>8.15;});
+ const faultAt=await page.evaluate(()=>{
+   const v=document.querySelector('video[data-active=true]'),d=window.__qa,h=d.engines.find(row=>row.video===v).engine;
+   const at=v.currentTime;
+   h.trigger(d.hlsError,{type:'otherError',details:'internalException',fatal:true,error:new Error('local fixture')});
+   return at;
+ });
+ await page.locator('.player-error button').click({timeout:4000});
+ await page.waitForFunction(()=>window.__qa.requests.filter(r=>r.method==='POST'&&r.body.episode===1).length===2,undefined,{timeout:5000});
+ const retryAt=await page.evaluate(()=>window.__qa.requests.filter(r=>r.method==='POST'&&r.body.episode===1).at(-1).body.start);
+ check('当前集已经播出后点击重试使用实际断点，而非最初的起播位置',Math.abs(faultAt-retryAt)<.35,{faultAt,retryAt});
+ await page.waitForFunction(at=>{const v=document.querySelector('video[data-active=true]');return v.dataset.episode==='1'&&!v.paused&&v.currentTime>at+.5&&!document.querySelector('.player-error,.switch-status');},faultAt,{timeout:5000});
+ check('原集恢复后持续解码，不从头播放',await played().evaluate((v,at)=>v.currentTime<at+5&&v.videoWidth>0,faultAt));
+ await reset();
  const pauseAt=await page.evaluate(()=>{const v=document.querySelector('video[data-active=true]');v.pause();return v.currentTime;});
  const resumed=await page.waitForFunction(at=>{const v=document.querySelector('video[data-active=true]');return !v.paused&&v.currentTime>at+.2;},pauseAt,{timeout:4000}).then(()=>true).catch(()=>false);
  check('无用户暂停意图时，意外暂停自动恢复真实画面和时间轴',resumed,{pauseAt});

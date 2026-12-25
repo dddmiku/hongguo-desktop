@@ -24,6 +24,7 @@ import type { HistoryItem, HistoryQuery, Library, PlaybackProgress, Series, Sess
 import { COVER_PROTOCOL, decodeCoverProxyUrl } from '../shared/cover-url';
 import { APP_VERSION } from '../shared/meta';
 import { markHotBootOkFromEnv } from './hot-state';
+import { attachRendererRecovery,type RendererRecoveryEvent } from './renderer-recovery';
 
 app.setName('红果桌面');
 protocol.registerSchemesAsPrivileged([{
@@ -41,6 +42,8 @@ let historySync:HistorySynchronizer;
 let pipWindow:PipWindow;
 let playbackDiagnostics:PlaybackDiagnostics;
 let updateScheduler:UpdateCheckScheduler;
+let backendTrace:PlaybackTrace|undefined;
+let rendererRecovery:ReturnType<typeof attachRendererRecovery>|undefined;
 let settingsSaveQueue:Promise<unknown>=Promise.resolve();
 const bootStartedAtMs=Date.now();let rendererContextGeneration=0;
 const savePlaybackSnapshot=(snapshot:PlaybackTraceSnapshot,observer:'renderer'|'main')=>{
@@ -49,6 +52,7 @@ const savePlaybackSnapshot=(snapshot:PlaybackTraceSnapshot,observer:'renderer'|'
   const receivedAtMs=Date.now();
   return playbackDiagnostics.appendSnapshot({v:1,events:safe.events.map(event=>({...event,observer,receivedAtMs,bootStartedAtMs,contextGeneration:observer==='renderer'?rendererContextGeneration:0}))});
 };
+const recordBackendDiagnostic=(input:unknown)=>{backendTrace?.record(input);void backendTrace?.flush().catch(()=>{});};
 const favoriteWrites=new Map<string,Promise<Library>>();
 const favoriteRevisions=new Map<string,number>();
 let historyCheckpoints:Record<string,HistoryCheckpoint>=Object.create(null);
@@ -130,8 +134,8 @@ async function boot(){
   const data=process.env.HG_TEST_DATA_DIR||app.getPath('userData');await fs.mkdir(data,{recursive:true});
   store=new Store(path.join(data,'library.json'));await store.load();
   playbackDiagnostics=new PlaybackDiagnostics(data);
-  const backendTrace=new PlaybackTrace({sink:snapshot=>savePlaybackSnapshot(snapshot,'main').then(()=>{})});
-  supervisor=new Supervisor(root,runtime,data,{proxyMode:store.settings().proxyMode,diagnostic:event=>backendTrace.record({...event,observer:'main'})});
+  backendTrace=new PlaybackTrace({sink:snapshot=>savePlaybackSnapshot(snapshot,'main').then(()=>{})});
+  supervisor=new Supervisor(root,runtime,data,{proxyMode:store.settings().proxyMode,diagnostic:event=>recordBackendDiagnostic({...event,observer:'main'})});
   await applyProxyMode(session.defaultSession, store.settings().proxyMode);
   if (!coverProtocolInstalled) {
     coverProtocolInstalled = true;
@@ -195,14 +199,25 @@ async function boot(){
     })().catch(()=>{});
   }
   window=new BrowserWindow({width:1440,height:960,minWidth:940,minHeight:640,show:!startHidden,frame:false,title:'红果桌面',backgroundColor:'#101014',icon:windowIcon(),webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,...(backgroundQA?{backgroundThrottling:false,offscreen:true}:{})}});
+  let rendererRecoveryNotice=false;
+  const showRendererRecoveryNotice=()=>{
+    if(!rendererRecoveryNotice||backgroundQA||quitting||!window||window.isDestroyed()||!window.isVisible())return;
+    rendererRecoveryNotice=false;
+    void dialog.showMessageBox(window,{type:'warning',title:'界面恢复已停止',message:'界面进程反复退出，已暂停自动恢复。请退出并重新打开红果桌面。',buttons:['知道了'],noLink:true}).catch(()=>{rendererRecoveryNotice=true;});
+  };
+  rendererRecovery=attachRendererRecovery(window,{entryFile:path.join(appRoot,'dist','index.html'),isQuitting:()=>quitting,onEvent:(event:RendererRecoveryEvent)=>{
+    recordBackendDiagnostic({stage:'lifecycle',action:event==='recovered'?'recovered':event==='reload'?'retry':'failed',reason:event==='recovered'?'healthy':event==='blocked'?'recovery-budget':'unknown',observer:'main'});
+    if(event==='recovered')rendererRecoveryNotice=false;
+    else if(event==='blocked'||event==='failed'){rendererRecoveryNotice=true;showRendererRecoveryNotice();}
+  }});
   pipWindow=new PipWindow(window,bounds=>screen.getDisplayMatching(bounds).workArea);
   window.webContents.on('did-start-navigation',(_event,_url,isInPlace,isMainFrame)=>{if(isMainFrame&&!isInPlace){rendererContextGeneration++;pipWindow.exit();}});
   if(backgroundQA)window.webContents.setFrameRate(60);
   window.webContents.setWindowOpenHandler(()=>({action:'deny'}));window.webContents.on('will-navigate',(e)=>e.preventDefault());
   window.on('close',event=>{if(!quitting&&store.settings().closeToTray){event.preventDefault();window.hide();}});
   const visibility=(visible:boolean)=>{window.webContents.send('window:visibility',visible);};
-  window.on('hide',()=>visibility(false));window.on('show',()=>visibility(true));
-  window.on('minimize',()=>visibility(false));window.on('restore',()=>visibility(true));
+  window.on('hide',()=>visibility(false));window.on('show',()=>{visibility(true);showRendererRecoveryNotice();});
+  window.on('minimize',()=>visibility(false));window.on('restore',()=>{visibility(true);showRendererRecoveryNotice();});
   if(!backgroundQA){tray=new Tray(windowIcon());tray.setToolTip('红果桌面');tray.setContextMenu(Menu.buildFromTemplate([{label:'打开红果桌面',click:()=>{window.show();window.focus();}},{type:'separator'},{label:'退出',click:()=>app.quit()}]));tray.on('double-click',()=>{window.show();window.focus();});}
   handle('api:request',async(route:string,options={})=>{if(typeof route!=='string'||!allowed.test(route)||route.length>3000)throw new Error('无效接口');if(JSON.stringify(options).length>100000)throw new Error('请求内容过大');const result=await supervisor.request(route,options);if(route==='/account/login'||route==='/account/logout'||route==='/account/mfa/verify'||(/^\/account\/qr\/[a-f0-9]{32}$/.test(route)&&(result as {status?:string})?.status==='confirmed')){await refreshIdentity();ensureInitialLibrarySync();}return result;});
   handle('settings:get',()=>store.settings());
@@ -344,7 +359,7 @@ async function boot(){
   handle('update:state', () => updateScheduler.snapshot());
   handle('update:download', info => updater.download(info));
   ipcMain.on('boot:ready', event => {
-    if (window && !window.isDestroyed() && event.sender === window.webContents) markHotBootOkFromEnv();
+    if (window && !window.isDestroyed() && event.sender === window.webContents) {markHotBootOkFromEnv();rendererRecovery?.markReady();}
   });
   nativeTheme.themeSource=store.settings().theme;if(!backgroundQA)try{setBossKey(store.settings());}catch{}
   await updateScheduler.start();
@@ -355,9 +370,9 @@ async function boot(){
 function startPrimaryInstance(){
   app.on('second-instance',()=>{if(window){window.show();window.focus();}});
   app.whenReady().then(boot).catch(async(error)=>{if(!startHidden)await dialog.showMessageBox({type:'error',message:'客户端启动失败',detail:String(error.message)});else console.error('客户端启动失败：',String(error.message));app.quit();});
-  app.on('before-quit',event=>{if(quitting)return;event.preventDefault();quitting=true;librarySync?.dispose();historySync?.reset();globalShortcut.unregisterAll();
+  app.on('before-quit',event=>{if(quitting)return;event.preventDefault();quitting=true;rendererRecovery?.dispose();librarySync?.dispose();historySync?.reset();globalShortcut.unregisterAll();
     const flushRenderer=new Promise<void>(resolve=>{if(!window||window.isDestroyed()){resolve();return;}const listener=(e:Electron.IpcMainEvent)=>{if(e.sender===window.webContents){clearTimeout(timer);ipcMain.removeListener('app:flushed',listener);resolve();}};const timer=setTimeout(()=>{ipcMain.removeListener('app:flushed',listener);resolve();},1500);ipcMain.on('app:flushed',listener);window.webContents.send('app:flush');});
-    void flushRenderer.then(()=>updateScheduler?.dispose()).catch(()=>{}).then(()=>store?.flush()).catch(()=>{}).then(()=>supervisor?.stop()).catch(()=>{}).then(()=>playbackDiagnostics?.flush()).catch(()=>{}).then(()=>historyCheckpointWrite).catch(()=>{}).finally(()=>{
+    void flushRenderer.then(()=>updateScheduler?.dispose()).catch(()=>{}).then(()=>store?.flush()).catch(()=>{}).then(()=>supervisor?.stop()).catch(()=>{}).then(()=>backendTrace?.flush()).catch(()=>{}).then(()=>playbackDiagnostics?.flush()).catch(()=>{}).then(()=>historyCheckpointWrite).catch(()=>{}).finally(()=>{
       try{store?.close();}finally{app.quit();}
     }).catch(()=>{});
   });
