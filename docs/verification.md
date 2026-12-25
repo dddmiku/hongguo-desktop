@@ -1,3 +1,17 @@
+# 1.5.45 低频自动检测更新与限流退避验收
+
+2026-12-25（Asia/Shanghai），Windows 10 x64，构建提交 `21ef12b85bbc6d2eb36b823f935abdce5d617319`。
+
+- `npm run verify`：类型检查通过，**61 个测试文件 / 628 项通过**（新增自动检测调度器 9 项、更新器增量/限流/线路回退 8 项、设置开关 1 项）；`python -X utf8 -B tools/run-service-tests.py`：**673 项通过，skipped=7**；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。
+- 调度与防拉黑策略：启动后随机延迟 20–60 秒首次检测；通常每 6 小时复查、发现新版本后放宽到 12 小时，间隔叠加 ±15% 随机抖动；普通失败按 15m→30m→1h→2h→4h→6h 指数退避；429 或带限流标记的 403 按 Retry-After / X-RateLimit-Reset 冷却 1–24 小时并落盘，重启后保持；后台检测只请求静态 latest.json（关闭 API 回退），携带 ETag / If-Modified-Since，304 复用缓存；手动检查 15 秒防抖并遵守冷却。
+- 线路回退：更新清单先走当前网络设置（默认直连），失败时自动换另一条线路（直连↔系统代理）补查一次，命中限流不换线。本机直连 GitHub 实测失败；换线回退前版本实测失败后落盘 `consecutiveFailures=1`、下次复查 +15 分钟（验证失败退避）；加入回退后同机首次检测成功并缓存 ETag 与 Last-Modified。
+- 打包态实测（`_work/auto-update-live/check.mjs`，隔离 HG_TEST_DATA_DIR + `--start-hidden`）：启动后 66 秒内首次后台检测落盘 `update-check-state.json`，`lastCheckedAt>0`、`consecutiveFailures=0`、`etag` 与 `lastModified` 均已缓存、按 6.13 小时安排复查；设置页显示「自动检测更新」开关且默认开启；正常退出后状态保留。
+- 界面与布局：设置页新增「自动检测更新」开关；发现新版本时仅设置按钮红点 + 轻提示一次，不自动下载或安装；`node tools/qa-page-layout.mjs` 24 个视图全部 overflow=[]、collisions=0、clipped=[]。
+- 热更新：`release/hongguo-hot-1.5.45.zip` 为 **2,389,148 字节**，SHA-256 **`e0da6f3a5bdb46abd6c3c3aaffab4acf32a811df0741beca072db8b29c49d6b9`**；`node tools/qa-hot-update.mjs` 的 base-launch、hot-load、同步加载失败回滚、界面未就绪回滚、第二实例隔离 **5/5 通过**。
+- 最终安装器 `release/hongguo-1.5.45-setup.exe` 为 **268,073,179 字节**，SHA-256 **`19d4fd2bda956d4d3016b2edaa5ed23da918a68793bdf1657fc34fb062f99ebd`**；`tools/publish.py check` 通过；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 发布复验：`tools/verify-current-release.py` 通过，`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`、`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.45 。
+- 边界：本轮未执行正式用户档案覆盖安装；自动检测仅访问公开更新清单，未输出或落盘任何凭据；未重新制作运行组件清单。
+
 # 1.5.44 APP 端播放恢复与身份稳定性验收
 
 2026-12-25（Asia/Shanghai），Windows 10 x64，构建提交 `a81e982666b11c4de9b582dca3ed5fd82e2129b5`。
