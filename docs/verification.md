@@ -1,3 +1,17 @@
+# 1.5.50 播放器标题当前季与中性样式验收
+
+2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.50`。草稿状态：实现、全量前端测试、打包与隔离页面检查已完成，尚未提交、未发布。
+
+- `npm run verify`：类型检查通过，**62 个测试文件 / 728 项通过**；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。
+- 播放器标题：新增 `CurrentSeason`，优先读取作品 `seasonIndex`，其次解析标题中的季号，缺省为第一季；从全部季卡片切换季时把 `seasonIndex` 带到详情和播放器，`mergeDetailSeries` 不再丢弃该字段。普通标题、全屏工具条和返回播放条均显示当前季，不再显示总季数；普通标题同时移除总集数，标题区只保留当前集。
+- 样式：当前季徽标使用中性背景、边框和弱化文字，移除全屏工具条的粉色品牌高亮；片单、搜索和详情中的总季数徽标保持不变。
+- 隔离页面：`node tools/qa-page-layout.mjs` **24 个视图 / 14 项断言通过**，overflow=[]、collisions=0、clipped=[]；`player.png` 中标题显示 `第1季` 与 `第7集`，不再出现 `共`；`node tools/qa-search-suggestions.mjs` **26/26 通过**；`node tools/qa-hot-update.mjs` **5/5 通过**。
+- 构建与热更新：`npm run package` 成功；`release/hongguo-1.5.50-setup.exe` 为 **268,101,928 字节**，SHA-256 **`8c64f815712bb6d35b3c9bbb26b31fd71bcaf85a3162456b20f84967220415d5`**；`release/hongguo-hot-1.5.50.zip` 为 **2,404,811 字节**，SHA-256 **`5949d2dd593467a3c4bde1116dce72dc56faf636e6432a4ac5fed6a6e32af610`**；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+
+## 待完成
+
+- 提交并推送源码、运行发布预检、发布 Release、运行 `tools/verify-current-release.py`，并补充发布复验与热更新指针记录。
+
 # 1.5.49 搜索提速与预约季标签纠偏验收
 
 2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.49`，构建提交 `f68ea2e7be076df21de171e4020a360bd08c70c2`。

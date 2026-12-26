@@ -21,11 +21,14 @@ export function mergeDetailSeries(listed: Series, fetched: Series): Series {
   if (String(listed.id) !== String(fetched.id)) return fetched;
   const merged: Series = { ...listed, ...fetched };
   const season = listedSeasons(fetched) ?? listedSeasons(listed);
+  const seasonIndex = [fetched.seasonIndex, listed.seasonIndex].find(value =>
+    typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 999);
   if (season) {
     delete merged.seasonCount; delete merged.seasonLabel; delete merged.seasonIndex;
     if (season.kind === 'total') merged.seasonCount = season.count;
     else merged.seasonLabel = season.text;
   }
+  if (seasonIndex) merged.seasonIndex = seasonIndex;
   if (!fetched.title || fetched.title === '未命名短剧') merged.title = listed.title;
   for (const key of fallbackFields) if (!present(fetched[key]) && present(listed[key])) (merged as unknown as Record<string, unknown>)[key] = listed[key];
   if (!fetched.tags?.length && listed.tags?.length) merged.tags = listed.tags;

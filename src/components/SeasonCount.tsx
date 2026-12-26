@@ -1,11 +1,11 @@
 /**
- * 红果桌面作品季数展示。参考片单标签与全部季概览。
+ * 红果桌面作品季数展示。参考片单标签、全部季概览与播放器当前季标题。
  * 先显示已知季数 → 共用可见性观察器补齐缺项 → 同步详情和播放器返回的结果。
  * 传入 Series；passive 用于已有完整概览请求的入口。依赖 React 和可选的桌面季数桥。
  */
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import type { Series } from '../../shared/contracts';
-import { compactSeasonText, displaySeasonInfo, genreTags, summarySeasons, validSeriesId, visibleSeasonInfo } from '../season-info';
+import { compactSeasonText, currentSeasonNumber, displaySeasonInfo, genreTags, summarySeasons, validSeriesId, visibleSeasonInfo } from '../season-info';
 import { seasonStore } from '../season-store';
 
 const watchers = new WeakMap<Element, (visible: boolean) => void>();
@@ -48,6 +48,12 @@ export function SeasonCount({ series, passive = false, compact = false }: { seri
   if (!text && !lookup) return null;
   const tip = info && text && text !== info.text ? info.text : undefined;
   return <span ref={node} className={text ? 'season-count' : 'season-probe'} title={tip} aria-hidden={!text || undefined}>{text}</span>;
+}
+
+/** Player title badge: show the season being watched, never the family total. */
+export function CurrentSeason({ series, className = '' }: { series: Series; className?: string }) {
+  const season = currentSeasonNumber(series);
+  return <span className={`season-count current-season${className ? ` ${className}` : ''}`} aria-label={`当前第 ${season} 季`}>第{season}季</span>;
 }
 
 /** Genre stays left-aligned while the compact season chip sits flush right. */

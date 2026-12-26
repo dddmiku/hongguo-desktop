@@ -236,7 +236,7 @@ try {
   await click('.search-suggestions-all'); await wait('.catalog-search .series-card'); await capture('search');
   await click('.catalog-search .series-title'); await wait('.dialog .season-overview-card'); await capture('detail');
   await click('.detail-actions .primary'); await wait('.player-heading'); await capture('player');
-  if (!baseline) await expect(page.locator('.player-heading .season-count')).toHaveText('共7季');
+  if (!baseline) await expect(page.locator('.player-heading .season-count')).toHaveText('第1季');
   await nav('发现'); await wait('.playback-resume-bar'); await capture('resume');
   await click('.playback-resume-bar .icon-button');
   await click('.header-account'); await wait('.login-form'); await capture('account');

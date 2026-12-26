@@ -9,7 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SeasonOverview, Series } from '../shared/contracts';
 import { seasonNumber } from '../shared/season-number';
-import { compactSeasonText, displaySeasonInfo, displaySeasonText, genreTags, listedSeasons, overviewSeasons, readSeasonLabel, summarySeasons, validSeriesId, visibleSeasonInfo } from './season-info';
+import { compactSeasonText, currentSeasonNumber, displaySeasonInfo, displaySeasonText, genreTags, listedSeasons, overviewSeasons, readSeasonLabel, summarySeasons, validSeriesId, visibleSeasonInfo } from './season-info';
 
 const makeSeries = (id: string, title = '测试剧'): Series => ({
   id, title, cover: '', intro: '', totalEpisodes: 60, tags: [], actors: [],
@@ -174,5 +174,13 @@ describe('overviewSeasons 与 displaySeasonText', () => {
     expect(displaySeasonText(listed3, verified3)).toBe('共3季');
     expect(displaySeasonText(listed3, partial3)).toBe('更新至第3季');
     expect(displaySeasonText(listed4, verified3)).toBe('共3季');
+  });
+
+  it('currentSeasonNumber 优先读取明确季序，其次解析标题，缺省为第一季', () => {
+    expect(currentSeasonNumber({ title: '曲曲爆火，百万粉丝却求我别写了' })).toBe(1);
+    expect(currentSeasonNumber({ title: '某部作品第二季' })).toBe(2);
+    expect(currentSeasonNumber({ title: '某部作品（第12季）' })).toBe(12);
+    expect(currentSeasonNumber({ title: '某部作品第2季', seasonIndex: 3 })).toBe(3);
+    expect(currentSeasonNumber({ title: '回到1998' })).toBe(1);
   });
 });

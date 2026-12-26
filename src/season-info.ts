@@ -11,6 +11,17 @@ export const validSeriesId = (id: unknown): id is string => typeof id === 'strin
 const total = (count: number): SeasonInfo => ({ count, text: '共' + count + '季', kind: 'total' });
 const normalized = (label: string) => label.normalize('NFKC').replace(/\s+/gu, '');
 
+/** Resolve the season currently being played from structured metadata or an explicit title suffix. */
+export function currentSeasonNumber(series?: Pick<Series, 'title' | 'seasonIndex'>): number {
+  const index = series?.seasonIndex;
+  if (typeof index === 'number' && Number.isInteger(index) && index >= 1 && index <= 999) return index;
+  const title = String(series?.title || '').normalize('NFKC').trim();
+  const number = '([0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})';
+  const bracket = new RegExp(`(?:[（(]\\s*(?:第\\s*)?${number}\\s*(?:季|部)?\\s*[）)])$`, 'u').exec(title);
+  const suffix = new RegExp(`(?:第\\s*)?${number}\\s*(?:季|部)$`, 'u').exec(title);
+  return seasonNumber(bracket?.[1] || suffix?.[1] || '') || 1;
+}
+
 export function readSeasonLabel(value: unknown): SeasonInfo | undefined {
   if (typeof value !== 'string' || value.length > 80) return;
   const label = normalized(value);

@@ -11,6 +11,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { Series, WatchBadge } from '../../shared/contracts';
 import { SeriesCard } from './Catalog';
+import { CurrentSeason } from './SeasonCount';
 
 const series: Series = {
   id: '12345678', title: '测试剧集', cover: '', intro: '', totalEpisodes: 112, tags: ['反转'], actors: ['李知白', '林清鸢'],
@@ -98,5 +99,12 @@ describe('片单卡片数据', () => {
     const html = render(labeled);
     expect(html).toContain('<p class="series-meta"><span class="series-genre" title="悬疑 · 年代">悬疑 · 年代</span><span class="season-count" title="第4季上新">4季上新</span></p>');
     expect(html.match(/第4季上新/g)).toHaveLength(1);
+  });
+
+  it('播放器标题使用当前季徽标，不显示共几季', () => {
+    const html = renderToStaticMarkup(createElement(CurrentSeason, { series: { ...series, seasonIndex: 2, seasonCount: 2 } }));
+    expect(html).toContain('第2季');
+    expect(html).toContain('当前第 2 季');
+    expect(html).not.toContain('共2季');
   });
 });
