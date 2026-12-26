@@ -1,3 +1,17 @@
+# 1.5.51 播放器控制栏上一集箭头验收
+
+2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.51`。草稿状态：实现、前端测试、打包与隔离页面检查已完成，尚未提交、未发布。
+
+- `npm run verify`：类型检查通过，**62 个测试文件 / 728 项通过**。
+- 播放器控制栏：在下一集箭头左侧新增 `SkipBack` 上一集箭头，复用 `adjacentEpisode(...,-1)` 与 `selectEpisode`，第一集或切换中禁用；原有选集区上一集按钮、下一集按钮和快捷键保持不变。
+- 隔离页面：`node tools/qa-page-layout.mjs` **24 个视图 / 16 项断言通过**，新增断言确认控制栏存在可用上一集箭头，overflow=[]、collisions=0、clipped=[]；`player.png` 已核对控制栏顺序。
+- 热更新：`node tools/qa-hot-update.mjs` **5/5 通过**；`npm run package` 成功；`release/hongguo-1.5.51-setup.exe` 为 **268,101,813 字节**，SHA-256 **`bddb20d89cb9eb28e0dbd248762ce975be78227b0ff072bc95bea356719ecefd`**；`release/hongguo-hot-1.5.51.zip` 为 **2,404,883 字节**，SHA-256 **`40cb1784d2565512a2a221a6d66817483e20b0b911040ad70ab6e2c9e5d1307f`**；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 边界：`tools/qa-window-fullscreen.mjs` 在既有的画中画置顶环境断言处中止（Windows 返回 `always=false`），未计为通过，也未执行到新增上一集路径；本次新增按钮由隔离布局脚本验证。
+
+## 待完成
+
+- 提交并推送源码、运行发布预检、发布 Release、运行 `tools/verify-current-release.py`，并补充发布复验与热更新指针记录。
+
 # 1.5.50 播放器标题当前季与中性样式验收
 
 2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.50`，构建提交 `c3ae4a36295f21605ec8fe476dd8fced64bb3f23`。

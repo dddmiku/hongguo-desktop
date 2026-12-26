@@ -236,7 +236,11 @@ try {
   await click('.search-suggestions-all'); await wait('.catalog-search .series-card'); await capture('search');
   await click('.catalog-search .series-title'); await wait('.dialog .season-overview-card'); await capture('detail');
   await click('.detail-actions .primary'); await wait('.player-heading'); await capture('player');
-  if (!baseline) await expect(page.locator('.player-heading .season-count')).toHaveText('第1季');
+  if (!baseline) {
+    await expect(page.locator('.player-heading .season-count')).toHaveText('第1季');
+    check('播放器控制栏有上一集箭头', await page.locator('.player-controls').getByRole('button', { name: '上一集', exact: true }).count() === 1);
+    check('播放器控制栏上一集箭头可用', await page.locator('.player-controls').getByRole('button', { name: '上一集', exact: true }).isEnabled());
+  }
   await nav('发现'); await wait('.playback-resume-bar'); await capture('resume');
   await click('.playback-resume-bar .icon-button');
   await click('.header-account'); await wait('.login-form'); await capture('account');

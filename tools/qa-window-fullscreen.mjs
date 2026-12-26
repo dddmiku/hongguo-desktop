@@ -307,7 +307,7 @@ try {
   await page.keyboard.press('t');
   await page.waitForFunction(() => !document.querySelector('.player-theater'), undefined, { timeout: 10000 });
   await hover();
-  await page.getByRole('button', { name: '上一集', exact: true }).click();
+  await page.locator('.episode-actions').getByRole('button', { name: '上一集', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('video[data-active=true]')?.dataset.episode === '3', undefined, { timeout: 20000 });
   await page.keyboard.press('t');
   await page.waitForSelector('.player-theater', { timeout: 10000 });
@@ -337,7 +337,7 @@ try {
   await page.waitForFunction(() => !document.querySelector('.player-theater'));
   await page.keyboard.press('t'); await page.keyboard.press('Control+k'); await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.player-theater'));
-  await page.getByRole('button', { name: '上一集', exact: true }).click();
+  await page.locator('.episode-actions').getByRole('button', { name: '上一集', exact: true }).click();
   await page.waitForFunction(() => { const video = document.querySelector('video[data-active=true]'); return video?.dataset.episode === '1' && video.videoWidth > 0; });
   check('上一集同样按可播放列表跳过缺号', true);
   await page.getByRole('button', { name: '返回', exact: true }).click();

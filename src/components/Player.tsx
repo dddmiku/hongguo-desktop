@@ -6,7 +6,7 @@
 import { CurrentSeason } from './SeasonCount';
 import { genreTags } from '../season-info';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Play, Pause, SkipForward, Volume2, VolumeX, Maximize, Minimize, MessageSquare, RotateCcw, ChevronLeft, ChevronRight, X, Heart, Monitor, PictureInPicture2, SlidersHorizontal, LoaderCircle, Keyboard } from 'lucide-react';
+import { ArrowLeft, Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, Minimize, MessageSquare, RotateCcw, ChevronLeft, ChevronRight, X, Heart, Monitor, PictureInPicture2, SlidersHorizontal, LoaderCircle, Keyboard } from 'lucide-react';
 import type { CommentsPage, Episode, Series, SeriesDetail, Settings } from '../../shared/contracts';
 import { imageSource } from '../../shared/cover-url';
 import { SeamlessSwitcher, type PlaybackTarget } from '../playback/SeamlessSwitcher';
@@ -557,6 +557,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
         <div className="timeline"><div className="buffer-bar" style={{width:`${duration?Math.min(100,buffered/duration*100):0}%`}}/><input aria-label="播放进度" aria-valuetext={duration ? `${spokenTime(sliderPosition)}，共 ${spokenTime(duration)}` : '时长待确认'} type="range" min="0" max={duration||1} step=".1" disabled={!duration} title={duration?'拖动选择播放位置':'正在确认完整时长'} value={sliderPosition} onChange={e=>seekTo(Number(e.target.value))} onPointerUp={e=>e.currentTarget.blur()} onPointerCancel={e=>e.currentTarget.blur()} style={{background:`linear-gradient(to right,var(--brand) ${duration?sliderPosition/duration*100:0}%,transparent 0)`}}/></div>
         <div className="controls-row">
           <button className="icon-button" title={playIntent?'暂停（空格）':'播放（空格）'} onClick={toggle}>{playIntent?<Pause size={23}/>:<Play size={23}/>}</button>
+          <button className="icon-button" title={previousEpisode===undefined?'已经是第一集':'上一集'} aria-label="上一集" disabled={previousEpisode===undefined||continuing} onClick={()=>{if(previousEpisode!==undefined)void selectEpisode(previousEpisode);}}><SkipBack size={22}/></button>
           <button className="icon-button" title={atSeasonEnd?'下一季（J）':'下一集（J）'} disabled={!canAdvance||continuing} onClick={()=>advance()}><SkipForward size={22}/></button>
           <span className="player-time">{time(pendingPosition??position)} <span>/ {duration?time(duration):'时长待确认'}</span></span><div className="controls-spacer"/>
           <div className="danmaku-actions"><button className={`icon-button danmaku-toggle ${danmakuSettings.enabled?'active':''}`} title={danmakuSettings.enabled?'关闭弹幕（D）':'开启弹幕（D）'} aria-label={danmakuSettings.enabled?'关闭弹幕':'开启弹幕'} aria-pressed={danmakuSettings.enabled} onClick={() => updateDanmaku({ enabled: !danmakuSettings.enabled })}>弹</button><button className={`icon-button danmaku-settings-button ${danmakuPanel?'active':''}`} title="弹幕设置" aria-label="弹幕设置" aria-expanded={danmakuPanel} onClick={toggleDanmakuPanel}><SlidersHorizontal size={15}/></button></div>
