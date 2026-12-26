@@ -1,16 +1,15 @@
 # 1.5.51 播放器控制栏上一集箭头验收
 
-2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.51`。草稿状态：实现、前端测试、打包与隔离页面检查已完成，尚未提交、未发布。
+2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.51`，构建提交 `9b4f5aeb2a20432d3ca81d1e3fd3cd38df9ab9bb`。
 
 - `npm run verify`：类型检查通过，**62 个测试文件 / 728 项通过**。
 - 播放器控制栏：在下一集箭头左侧新增 `SkipBack` 上一集箭头，复用 `adjacentEpisode(...,-1)` 与 `selectEpisode`，第一集或切换中禁用；原有选集区上一集按钮、下一集按钮和快捷键保持不变。
 - 隔离页面：`node tools/qa-page-layout.mjs` **24 个视图 / 16 项断言通过**，新增断言确认控制栏存在可用上一集箭头，overflow=[]、collisions=0、clipped=[]；`player.png` 已核对控制栏顺序。
 - 热更新：`node tools/qa-hot-update.mjs` **5/5 通过**；`npm run package` 成功；`release/hongguo-1.5.51-setup.exe` 为 **268,101,813 字节**，SHA-256 **`bddb20d89cb9eb28e0dbd248762ce975be78227b0ff072bc95bea356719ecefd`**；`release/hongguo-hot-1.5.51.zip` 为 **2,404,883 字节**，SHA-256 **`40cb1784d2565512a2a221a6d66817483e20b0b911040ad70ab6e2c9e5d1307f`**；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
 - 边界：`tools/qa-window-fullscreen.mjs` 在既有的画中画置顶环境断言处中止（Windows 返回 `always=false`），未计为通过，也未执行到新增上一集路径；本次新增按钮由隔离布局脚本验证。
-
-## 待完成
-
-- 提交并推送源码、运行发布预检、发布 Release、运行 `tools/verify-current-release.py`，并补充发布复验与热更新指针记录。
+- 发布复验：`tools/publish.py check` 通过；`tools/verify-current-release.py` 通过（首次下载遇到一次 SSL EOF，重试通过），`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`、`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.51 。
+- 本机正式热更新：未强杀正在运行的正式客户端，原子写入 `%APPDATA%\红果桌面\hot\current.json` 指向 `1.5.51-40cb1784d256`；`previous.json` 保留 `1.5.50` 单槽回滚目标，新版本目录通过逐文件摘要校验，下次正常重启生效。
+- 本轮未强杀或重启正式客户端；1.5.39–1.5.50 用户可在确认后通过热更新升级，1.5.38 及更早版本使用完整安装包。
 
 # 1.5.50 播放器标题当前季与中性样式验收
 
