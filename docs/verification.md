@@ -1,15 +1,14 @@
 # 1.5.52 观看徽标浅灰底深色字验收
 
-2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.52`。草稿状态：实现、前端测试、打包与隔离页面检查已完成，尚未提交、未发布。
+2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.52`，构建提交 `65181f7bb6c0513e59122e41cda11dd08ba7d962`。
 
 - `npm run verify`：类型检查通过，**62 个测试文件 / 728 项通过**；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。
 - 样式：海报上的 `.card-seasons-watched`、`.card-watch-state`（含已看完和看到第N集）统一为 `#f1eff6` 浅灰底、深色字、浅色描边和圆角胶囊；移除已看完状态的粉色高亮。底部进度文字和季数胶囊保持原样。
 - 隔离页面：`node tools/qa-page-layout.mjs` **24 个视图 / 16 项断言通过**，overflow=[]、collisions=0、clipped=[]；`rank.png` 已核对看到第N季、已看完徽标均为灰底深色字。
 - 热更新：`node tools/qa-hot-update.mjs` **5/5 通过**；`npm run package` 成功；`release/hongguo-1.5.52-setup.exe` 为 **268,114,862 字节**，SHA-256 **`af486403606262183572296b94e723a8feb5179b7a34e3ff2d8a470354fdcdc1`**；`release/hongguo-hot-1.5.52.zip` 为 **2,404,888 字节**，SHA-256 **`f275d1ae740113c902979e236245793d43d91a792f6368bbc50de76f01ffc360`**；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
-
-## 待完成
-
-- 提交并推送源码、运行发布预检、发布 Release、运行 `tools/verify-current-release.py`，并补充发布复验与热更新指针记录。
+- 发布复验：`tools/publish.py check` 通过；首次上传在安装包完成后的下一资产连接被重置，草稿保留并按摘要复用安装包后完成发布；`tools/verify-current-release.py` 通过，`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`、`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.52 。
+- 本机正式热更新：未强杀正在运行的正式客户端，原子写入 `%APPDATA%\红果桌面\hot\current.json` 指向 `1.5.52-f275d1ae7401`；`previous.json` 保留 `1.5.51` 单槽回滚目标，新版本目录通过逐文件摘要校验，下次正常重启生效。
+- 本轮未强杀或重启正式客户端；1.5.39–1.5.51 用户可在确认后通过热更新升级，1.5.38 及更早版本使用完整安装包。
 
 # 1.5.51 播放器控制栏上一集箭头验收
 
