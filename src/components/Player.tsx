@@ -1,6 +1,6 @@
 /**
- * 红果桌面播放页。参考 HlsDeck 断点、跨季切换和 SeasonOverview。
- * 用已提交作品更新标题与集数 → 失败保留当前断点或待选目标 → 重试；卸载时回收双槽、增量刷新追踪。
+ * 红果桌面播放页。参考 HlsDeck 断点、PlaybackEnd 片尾判定、跨季切换和 SeasonOverview。
+ * 选集时保存离场进度 → 检查跨集交接和主动播放 → 同集重试跟随最新拖动，切集重试保留目标 → 卸载回收双槽。
  * 依赖 React、现有播放器和 seasonStore，保留原控制参数。
  */
 import { CurrentSeason } from './SeasonCount';
@@ -34,6 +34,11 @@ const emptySeason=(source:string):SeasonState=>({source,phase:'idle',destination
 const time = (n: number) => Number.isFinite(n) && n >= 0 ? `${Math.floor(n / 60).toString().padStart(2, '0')}:${Math.floor(n % 60).toString().padStart(2, '0')}` : '00:00';
 const spokenTime = (seconds: number) => `${Math.floor(seconds / 60)} 分 ${Math.floor(seconds % 60)} 秒`;
 const rates = [.75, 1, 1.25, 1.5, 2, 2.5, 3];
+// A pointer click shouldn't make the next Space activate the same button again.
+// Keyboard (detail=0) activation must retain the native focus behaviour.
+const blurPointerButton = (event: React.MouseEvent) => {
+  if (event.detail > 0) (event.target as Element).closest('button')?.blur();
+};
 const commentTime = (value: string) => { const date = new Date(value); return Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date); };
 const nextPaint = () => new Promise<void>(resolve => { const timer = setTimeout(resolve, 180); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); })); });
 export default function Player({ detail:initialDetail, initialEpisode, initialPosition = 0, isActive = true, settings, accountKey = 'local', onClose, onSettings, onLibrary,onSeries }: Props) {
@@ -164,6 +169,19 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     finally{pipBusy.current=false;}
   },[applyTheater]);
   const applySound = (deck: VideoDeck) => { const s = latest.current.settings; deck.video.defaultPlaybackRate=s.rate;deck.video.playbackRate = s.rate; deck.video.volume = s.volume; deck.video.muted = mutedRef.current; };
+  const playSequence=useRef(0);
+  const playDeck=useCallback((deck:VideoDeck,watchStart=false)=>{
+    if(current()!==deck||closed.current||!visible.current||!shouldPlay.current)return;
+    const sequence=++playSequence.current;
+    if(watchStart)deck.watchStart();
+    setPlaying(true); // The user can pause even while play() is still pending.
+    void deck.video.play().catch(failure=>{
+      if(sequence!==playSequence.current||current()!==deck||!deck.video.paused||!shouldPlay.current||
+         requested.current||retryTarget.current||!visible.current||closed.current)return;
+      if(failure?.name==='NotAllowedError')shouldPlay.current=false;
+      setPlaying(false);setPhase('点击开始播放');setChrome(true);
+    });
+  },[]);
   const applyBuffer = useCallback((deck: VideoDeck) => {
     // Use user intent, not the transient pause used by priming and window suspension.
     const engine=deck.hls;if(!engine)return;
@@ -210,7 +228,24 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   const selectMedia=useCallback(async(data:SeriesDetail,index:number,automatic=false,start=0,keepPaused=false,force=false,{allow=()=>true,revealControls=true}:{allow?:()=>boolean;revealControls?:boolean}={})=>{
 
     if(!data.episodes.some(item=>item.index===index)||closed.current||!allow())return;
+    clearTimeout(clickTimer.current);
     const next=targetFor(data,index,start),displayed=current(),account=latest.current.accountKey;
+    const sameEpisode=displayed?.target.seriesId===next.seriesId&&displayed.target.episode===index;
+    if(!force&&!automatic&&!keepPaused&&sameEpisode&&displayed.target.quality===next.quality){
+      const failed=retryTarget.current;
+      if(failed?.seriesId===next.seriesId&&failed.episode===index){
+        // Re-selecting a failed decoder must not hit the identical-target shortcut.
+        next.start=failed.start;force=true;
+      }else if(requested.current||failed){
+        // The visible deck still owns the user's latest seek. Revoke the other
+        // selection before resuming it, even if the old prepare resolves late.
+        requested.current=null;retryTarget.current=null;switcher.current?.cancelPending();
+        automaticSwitch.current=false;setAutomaticPreparing(false);setPendingEpisode(null);setPendingPosition(null);
+        setError('');setPhase('');completion.current.reset();shouldPlay.current=true;
+        applySound(displayed);applyBuffer(displayed);playDeck(displayed,true);scheduleNext(displayed);
+        if(revealControls)hide();return;
+      }
+    }
     if(!force&&displayed?.target.seriesId===next.seriesId&&displayed.target.episode===index&&displayed.target.quality===next.quality&&Math.abs(displayed.target.start-start)<.1){if(revealControls)hide();return;}
     rememberDetail(data);
     requested.current = next;retryTarget.current=null; automaticSwitch.current = automatic;setAutomaticPreparing(automatic);
@@ -218,7 +253,11 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     setPendingPosition(displayed?.target.seriesId===next.seriesId&&displayed.target.episode===index&&Math.abs(start-displayed.video.currentTime)>.15?start:null);
     // Hidden windows pause the decoder without changing the user's play/pause choice.
     if(!automatic&&!keepPaused)shouldPlay.current=true;
-    if (current()) { void saveDeck(current()); if(!automatic)current()?.video.pause(); }
+    // finishEpisode saves before automatic selection; continueSeason saves
+    // before its asynchronous lookup. Don't replay the same library write.
+    if (displayed && !automatic && seasonTransition.current?.deck!==displayed) {
+      void saveDeck(displayed); displayed.video.pause();
+    }
     setPendingEpisode(index); setError(''); if(automatic)setPhase('');else if (!current()) setPhase('准备播放'); if (!automatic && revealControls) hide();
     try {
       const valid=()=>!closed.current&&mounted.current&&requested.current===next&&latest.current.accountKey===account&&allow()&&(!automatic||visible.current&&latest.current.isActive&&latest.current.settings.autoplay&&shouldPlay.current&&current()===displayed);
@@ -228,9 +267,17 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       requested.current = null; setPendingEpisode(null);setPendingPosition(null);setAutomaticPreparing(false);scheduleNext(committed);
     } catch (failure) {
       if (closed.current || requested.current !== next) return;
+      shouldPlay.current=false;automaticSwitch.current=false;setPlaying(false);
       retryTarget.current=next;requested.current=null;setPendingEpisode(null);setPendingPosition(null);setAutomaticPreparing(false); setPhase(''); setError((failure as Error).message || '视频准备失败，请重试'); setChrome(true);
     }
-  }, [hide, saveDeck, scheduleNext,rememberDetail]);
+  }, [hide, saveDeck, scheduleNext,rememberDetail,applyBuffer,playDeck]);
+  const retryPlayback=useCallback(()=>{
+    const wanted=retryTarget.current;
+    if(!wanted||requested.current||closed.current||!visible.current)return;
+    const data=metadata.current.get(wanted.seriesId);if(!data)return;
+    playbackTrace.current?.beginIntent('retry');
+    void selectMedia(data,wanted.episode,false,wanted.start,false,true);
+  },[selectMedia]);
   const selectEpisode=useCallback((index:number,automatic=false,start=0,keepPaused=false,force=false,options?:{revealControls?:boolean})=>{if(!automatic){cancelSeasonPick();seasonTransition.current=null;setContinuing(false);}return selectMedia(latest.current.detail,index,automatic,start,keepPaused,force,options);},[selectMedia,cancelSeasonPick]);
   const selectSeason=useCallback(async(series:Series)=>{
     const original=current();if(!original||closed.current||!visible.current||!latest.current.isActive)return;
@@ -258,7 +305,8 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     if(!baseValid())return;
     const transition={deck:original,automatic};seasonTransition.current=transition;setContinuing(true);if(!automatic)shouldPlay.current=true;
     const valid=()=>baseValid()&&seasonTransition.current===transition;
-    void saveDeck(original);original.video.pause();setPlaying(false);setPhase('正在衔接下一季');
+    if(!automatic)void saveDeck(original);
+    original.video.pause();setPlaying(false);setPhase('正在衔接下一季');
     try{const destination=await lookupSeason();if(!valid()||seasonTransition.current!==transition)return;
       if(destination?.detail)await selectMedia(destination.detail,destination.result.firstEpisode!,automatic,0,false,false,{allow:valid,revealControls:options?.revealControls??true});
       else{shouldPlay.current=false;setPhase('本季播放完毕');setChrome(true);}
@@ -296,12 +344,12 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       if(deck.video.ended){completion.current.reset();return;}
       if(deck.target.quality!==latest.current.settings.quality){void selectEpisode(deck.target.episode,false,deck.video.currentTime,true);return;}
       applySound(deck);applyBuffer(deck);deck.resumePlayback(deck.video.currentTime);scheduleNext(deck);
-      if(shouldPlay.current)void deck.video.play().catch(()=>{if(current()===deck){setPhase('点击开始播放');setChrome(true);}});
+      if(shouldPlay.current)playDeck(deck);
       else deck.video.pause();
     }else if(mounted.current&&!requested.current){
       void selectMedia(latest.current.detail,initialEpisode,false,initialPosition,true);
     }
-  },[scheduleNext,selectEpisode,selectMedia,initialEpisode,initialPosition,applyBuffer]);
+  },[scheduleNext,selectEpisode,selectMedia,initialEpisode,initialPosition,applyBuffer,playDeck]);
   useEffect(() => {
 
     mounted.current = true; closed.current = false;
@@ -319,14 +367,14 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       const deck=current();
       if(mounted.current&&(!deck&&requested.current===wanted||deck?.target===wanted&&!requested.current))setPhase(message);
     },
-      deck=>current()===deck&&visible.current&&shouldPlay.current&&!closed.current&&!requested.current&&!seasonTransition.current&&!seasonPick.current,
+      deck=>current()===deck&&visible.current&&shouldPlay.current&&!closed.current&&!requested.current&&!retryTarget.current&&!seasonTransition.current&&!seasonPick.current,
       ()=>latest.current.settings.rate,trace,
       (deck,capacityLimited)=>{
         if(capacityLimited&&deck.hls)bufferBudget.current.capacityLimited(deck.hls.config);
         if(current()===deck&&visible.current&&!closed.current)applyBuffer(deck);
       },
       deck=>{
-        if(current()!==deck||!visible.current||closed.current||requested.current
+        if(current()!==deck||!visible.current||!shouldPlay.current||closed.current||requested.current||deckAccounts.current.get(deck)!==latest.current.accountKey
           ||seasonTransition.current||seasonPick.current||retryTarget.current)return false;
         void selectEpisode(deck.target.episode,false,deck.readPosition(),true,true);
         return true;
@@ -348,7 +396,10 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
         if(full){episodeDurations.current.set(`${deck.target.seriesId}:${deck.target.episode}`,full);deck.duration=full;}
         applySound(deck); setActive(deck.index); setEpisode(deck.target.episode); setPosition(deck.video.currentTime); setDuration(full); setBuffered(deck.video.buffered.length?deck.video.buffered.end(deck.video.buffered.length-1):0); setPhase(''); setError('');
         if (automatic) setChrome(false); else if (revealOnPresent.current) hide();
-        if (visible.current && shouldPlay.current && !closed.current) void deck.video.play().catch(() => { if (current() === deck) { setPhase('点击开始播放'); setChrome(true); } });
+        // Initial load and internal same-episode repairs retain the normal HLS
+        // recovery path. A repair must not recursively re-arm a slot swap.
+        const changedEpisode=!!previous&&(previous.target.seriesId!==deck.target.seriesId||previous.target.episode!==deck.target.episode);
+        if (visible.current && shouldPlay.current && !closed.current) playDeck(deck,changedEpisode);
         else { deck.video.pause(); setPlaying(false); }
       },
       afterPresent: nextPaint,
@@ -361,7 +412,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       trace.record({stage:'player',action:'dispose',reason:'released'});void trace.flush();trace.dispose();
       if(playbackTrace.current===trace)playbackTrace.current=null;
     };
-  }, [starting, hide, selectEpisode, saveDeck,resetSeason,preloadOwner,applyBuffer]);
+  }, [starting, hide, selectEpisode, saveDeck,resetSeason,preloadOwner,applyBuffer,playDeck]);
   const lastAccount=useRef(accountKey);
   useEffect(()=>{if(lastAccount.current===accountKey)return;lastAccount.current=accountKey;cancelSeasonPick();resetSeason(latest.current.detail.series.id);switcher.current?.cancelPending();requested.current=null;interruptedTarget.current=null;setPendingEpisode(null);setPendingPosition(null);shouldPlay.current=false;current()?.video.pause();completion.current.reset();},[accountKey,resetSeason,cancelSeasonPick]);
   useEffect(() => {
@@ -384,13 +435,21 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   useEffect(()=>{if(!isActive)void exitPip();},[isActive,exitPip]);
   useEffect(() => () => { if(pipRef.current){pipRef.current=false;void window.hongguo.window('exitpip').catch(()=>{});} }, []);
   const toggle = useCallback(() => {
+    if(closed.current||!visible.current)return;
+    if(retryTarget.current){retryPlayback();return;}
     const pending=!!(seasonPick.current||requested.current||seasonTransition.current);
-    const nextPlay=pending?!shouldPlay.current:!!current()?.video.paused;
+    const nextPlay=pending?!shouldPlay.current:!playing;
     cancelSeasonPick();
-    const deck = current(); if (!deck || error) return;
+    const deck = current(); if (!deck) return;
     playbackTrace.current?.beginIntent(nextPlay?'manual-play':'manual-pause');
-    shouldPlay.current = nextPlay;applyBuffer(deck); if (shouldPlay.current && visible.current) {deckAccounts.current.set(deck,latest.current.accountKey);completion.current.reset(); applySound(deck);if(!requested.current&&!seasonTransition.current)void deck.video.play().catch(() => {});scheduleNext(deck); } else {deck.video.pause();setPhase('');}setPlaying(shouldPlay.current&&!deck.video.paused); hide();
-  }, [error, hide,scheduleNext,cancelSeasonPick,applyBuffer]);
+    shouldPlay.current=nextPlay;applyBuffer(deck);setPlaying(nextPlay);
+    if(!nextPlay){deck.video.pause();setPhase('');}
+    else if(!requested.current&&!seasonTransition.current){
+      deckAccounts.current.set(deck,latest.current.accountKey);completion.current.reset();
+      applySound(deck);playDeck(deck,true);scheduleNext(deck);
+    }
+    hide();
+  }, [playing, retryPlayback, hide,scheduleNext,cancelSeasonPick,applyBuffer,playDeck]);
   useEffect(()=>{
     const initiallyVisible=latest.current.isActive&&windowVisible.current&&!document.hidden;
     visible.current=initiallyVisible;
@@ -428,7 +487,16 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
     cancelSeasonPick();
     if(seasonTransition.current){seasonTransition.current=null;setContinuing(false);if(automaticSwitch.current){switcher.current?.cancelPending();requested.current=null;setPendingEpisode(null);setPendingPosition(null);}automaticSwitch.current=false;}
     completion.current.reset();
-    if(availablePosition(destination,deck.video.seekable)){setPendingPosition(null);deck.video.currentTime=destination;setPosition(destination);}
+    const pending=requested.current;
+    const retargeted=pending&&switcher.current?.seekPending(pending,destination);
+    if(availablePosition(destination,deck.video.seekable)){
+      const failed=retryTarget.current;
+      if(failed?.seriesId===deck.target.seriesId&&failed.episode===deck.target.episode){
+        retryTarget.current={...failed,start:destination};
+      }
+      setPendingPosition(retargeted?destination:null);deck.video.currentTime=destination;setPosition(destination);
+    }
+    else if(retargeted)setPendingPosition(destination);
     else void selectEpisode(deck.target.episode,false,destination,true,true,{revealControls});
     if(revealControls)hide();
   },[hide,selectEpisode,cancelSeasonPick]);
@@ -454,7 +522,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
           seekBy(key === 'arrowleft' ? -seconds : seconds);
           return;
         }
-        case 'toggle': toggle(); break;
+        case 'toggle': if(!event.repeat)toggle(); break;
         case 'volume': {
           const volume = latest.current.settings.volume + (key === 'arrowup' ? .05 : -.05);
           latest.current.onSettings({ volume: Math.max(0, Math.min(1, volume)) });
@@ -492,7 +560,8 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   const onTime = (index: number) => { const deck = current(); if (!deck || deck.index !== index) return; const element = deck.video;
     const full=episodeDurations.current.get(`${deck.target.seriesId}:${deck.target.episode}`)||knownDuration(deck.duration);if(full)episodeDurations.current.set(`${deck.target.seriesId}:${deck.target.episode}`,full);deck.duration=full;
     applyBuffer(deck);
-    setPosition(element.currentTime); setDuration(full); if (element.buffered.length) setBuffered(element.buffered.end(element.buffered.length - 1)); if (Date.now() - lastSaved.current > 10000) { lastSaved.current = Date.now(); void saveDeck(deck); } };
+    setPosition(element.currentTime); setDuration(full); if (element.buffered.length) setBuffered(element.buffered.end(element.buffered.length - 1));
+    if (!element.ended && Date.now() - lastSaved.current > 10000) { lastSaved.current = Date.now(); void saveDeck(deck); } };
   const finishEpisode=useCallback((deck:VideoDeck)=>{
     // A pending replay/seek/quality change owns this episode, too. Do not let an
     // old ended event cancel it merely because its series and episode match.
@@ -522,7 +591,7 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
   const atSeasonEnd=nextEpisode()===Math.max(...detail.episodes.map(item=>item.index));
   const previousEpisode = adjacentEpisode(detail.episodes, nextEpisode(), -1);
   const canAdvance=adjacentEpisode(detail.episodes, nextEpisode(), 1)!==undefined||atSeasonEnd&&!['none','ambiguous'].includes(seasonInfo.phase);
-  const playIntent=playing||(continuing||!!pickingSeason)&&shouldPlay.current;
+  const playIntent=!error&&(continuing||!!pickingSeason||pendingEpisode!==null?shouldPlay.current:playing);
   const displayedTarget=current()?.target,failedTarget=retryTarget.current;
   const failedEpisode=failedTarget&&displayedTarget&&(failedTarget.seriesId!==displayedTarget.seriesId||failedTarget.episode!==displayedTarget.episode)?failedTarget.episode:null;
   const failureText=failedEpisode===null?error:error.replace(/当前集/g,`第 ${failedEpisode} 集`);
@@ -541,16 +610,16 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       {!current()&&!error&&<div className="player-startup-cover" aria-hidden="true">{detail.series.cover&&<img src={imageSource(detail.series.cover)} alt=""/>}<div/></div>}
       <div className="fullscreen-toolbar"><div><strong>{detail.series.title}</strong><CurrentSeason series={detail.series}/><span>第 {episode} 集</span></div><button className="icon-button" title={pip?'退出置顶小窗（Esc）':fullscreen?'退出全屏（Esc）':'退出窗口全屏（Esc）'} onClick={()=>{if(pipRef.current)void exitPip();else if(fullscreen)void toggleFullscreen();else toggleTheater();}}><Minimize size={20}/></button></div>
       {[0,1].map(index=><video key={index} ref={element=>{videos.current[index]=element;}} className="decoder-video" data-active={active===index?'true':'false'} data-series-id={active===index?detail.series.id:undefined} data-episode={active===index?episode:undefined} playsInline
-        onClick={()=>{if(current()?.index!==index)return;clearTimeout(clickTimer.current);clickTimer.current=setTimeout(toggle,220);}} onDoubleClick={()=>{if(current()?.index!==index)return;clearTimeout(clickTimer.current);void toggleFullscreen();}}
-        onTimeUpdate={()=>onTime(index)} onDurationChange={()=>onTime(index)} onProgress={()=>onTime(index)} onPlaying={()=>{if(current()?.index!==index)return;setPlaying(true);setPhase('');if(automaticSwitch.current){automaticSwitch.current=false;setChrome(false);}else scheduleChromeHide();}}
-      onPause={()=>{const deck=current();if(deck?.index!==index||!deck.video.paused)return;setPlaying(false);const naturallyEnding=latest.current.settings.autoplay&&deck.video.ended;if(!naturallyEnding&&!automaticSwitch.current&&!requested.current){if(!shouldPlay.current){setPhase('');setChrome(true);}void saveDeck(deck);}}} onWaiting={()=>{if(current()?.index===index&&!requested.current&&shouldPlay.current)setPhase('缓冲中');}} onEnded={()=>ended(index)}/>)}
+        onClick={()=>{const owner=current();if(owner?.index!==index)return;clearTimeout(clickTimer.current);clickTimer.current=setTimeout(()=>{if(current()===owner)toggle();},220);}} onDoubleClick={()=>{if(current()?.index!==index)return;clearTimeout(clickTimer.current);void toggleFullscreen();}}
+        onTimeUpdate={()=>onTime(index)} onDurationChange={()=>onTime(index)} onProgress={()=>onTime(index)} onPlaying={()=>{const deck=current();if(deck?.index!==index||deck.video.paused||!shouldPlay.current||!visible.current)return;setPlaying(true);setPhase('');if(automaticSwitch.current){automaticSwitch.current=false;setChrome(false);}else scheduleChromeHide();}}
+      onPause={()=>{const deck=current();if(deck?.index!==index||!deck.video.paused)return;setPlaying(false);const naturallyEnding=latest.current.settings.autoplay&&deck.video.ended;if(!naturallyEnding&&!automaticSwitch.current&&!requested.current&&!seasonTransition.current){if(!shouldPlay.current){setPhase('');setChrome(true);}void saveDeck(deck);}}} onWaiting={()=>{if(current()?.index===index&&!requested.current&&shouldPlay.current)setPhase('缓冲中');}} onEnded={()=>ended(index)}/>)}
       {episodeMeta && <Danmaku key={`${detail.series.id}:${episode}:${accountKey}`} seriesId={detail.series.id} episode={episode} vid={episodeMeta.vid} accountKey={accountKey} isActive={isActive} getVideo={activeVideo} initialTime={detail.series.id===starting.detail.series.id&&episode===starting.episode?starting.position:0} metadataDuration={duration || episodeMeta.duration || 0} preferences={danmakuSettings} refreshToken={danmakuRefresh} onStatus={setDanmakuStatus}/>}
       {notice&&<div className="player-notice player-feedback" role="status">{favoriteBusy&&<LoaderCircle className="spin" size={17}/>}<span>{notice}</span><button aria-label="关闭播放提示" onClick={()=>setNotice('')}><X size={15}/></button></div>}
       {phase&&!error&&!current()&&<div className="player-status"><div className={playing?'':'spinner'}/><span>{phase}</span>{phase==='点击开始播放'&&<button className="btn primary" onClick={toggle}><Play size={18}/>播放</button>}</div>}
       {phase&&!error&&current()&&!automaticPreparing&&(phase==='缓冲中'||phase.includes('恢复')||phase.includes('连接暂时中断'))&&<div className="player-recovery-status" role="status"><LoaderCircle size={16} className="spin"/>{phase}</div>}
-      {error&&<div className={`player-error ${current()?"switch-error":""}`}><RotateCcw size={28}/><h3>{failedEpisode===null?'暂时无法播放':`第 ${failedEpisode} 集暂时未能开始`}</h3><p>{failedEpisode===null?'':`第 ${failedEpisode} 集暂时未能开始：`}{failureText}</p><button className="btn primary" onClick={()=>{const wanted=retryTarget.current??requested.current??current()?.target??target(starting.episode,starting.position),data=metadata.current.get(wanted.seriesId);if(data)void selectMedia(data,wanted.episode,false,wanted.start,false,true);}}>{failedEpisode===null?'重试当前集':`重试第 ${failedEpisode} 集`}</button></div>}
+      {error&&<div className={`player-error ${current()?"switch-error":""}`}><RotateCcw size={28}/><h3>{failedEpisode===null?'暂时无法播放':`第 ${failedEpisode} 集暂时未能开始`}</h3><p>{failedEpisode===null?'':`第 ${failedEpisode} 集暂时未能开始：`}{failureText}</p><button className="btn primary" onClick={retryPlayback}>{failedEpisode===null?'重试当前集':`重试第 ${failedEpisode} 集`}</button></div>}
       <div className="player-controls" onClick={event => {
-        if (event.detail > 0) (event.target as Element).closest('button')?.blur();
+        blurPointerButton(event);
         hide();
       }}>
         {danmakuPanel && <DanmakuPanel preferences={danmakuSettings} status={danmakuStatus} onChange={updateDanmaku} onClose={closeDanmakuPanel} onRefresh={() => setDanmakuRefresh(value => value + 1)} onInteraction={hide}/>}
@@ -579,14 +648,14 @@ export default function Player({ detail:initialDetail, initialEpisode, initialPo
       </div>{comments&&<Comments key={accountKey} seriesId={detail.series.id} episode={episode} onClose={()=>setComments(false)}/>}</div>
 
     {seasonInfo.source===detail.series.id&&seasonInfo.phase!=='idle'&&<aside className="next-season-card" data-season-status={seasonInfo.phase} aria-live="polite"><div><small>{seasonInfo.destination?.detail?`第 ${seasonInfo.destination.result.nextSeason} 季 · 共 ${seasonInfo.destination.detail.series.totalEpisodes||seasonInfo.destination.detail.episodes.length} 集`:'下一季'}</small><strong>{seasonInfo.destination?.detail?.series.title||(seasonInfo.phase==='error'?'下一季暂未确认':seasonInfo.phase==='ambiguous'?'季关联暂不明确':seasonInfo.phase==='none'?'暂无已确认的下一季':'正在查找下一季')}</strong><span>{seasonInfo.error||(seasonInfo.phase==='ready'?'首集已准备好，季末自动衔接':seasonInfo.phase==='identified'?'已确认下一季，季末预热首集':seasonInfo.phase==='preparing'?'正在准备下一季首集':seasonInfo.phase==='looking'?'正在确认官方季关联':seasonInfo.phase==='ambiguous'?'存在多个候选，已暂停自动跨季':'本季结束后将停止播放')}</span></div>{['looking','preparing'].includes(seasonInfo.phase)&&<LoaderCircle className="spin" size={18}/>}<div className="next-season-actions">{seasonInfo.phase==='error'&&<button className="btn" onClick={retrySeason}>重试下一季</button>}{seasonInfo.destination?.detail&&atSeasonEnd&&<button className="btn primary" disabled={continuing} onClick={()=>void continueSeason(false)}>{continuing?'正在衔接':'播放下一季'}</button>}</div></aside>}
-    <div className="episode-heading"><div><h3>选集</h3><span>{episodeMeta?.title||`第 ${episode} 集`}</span></div><div className="episode-actions"><label className="autoplay-switch"><input type="checkbox" checked={settings.autoplay} onChange={e=>onSettings({autoplay:e.target.checked})}/> 自动连播</label><button className="icon-button" aria-label="上一集" disabled={previousEpisode===undefined||continuing} onClick={()=>{if(previousEpisode!==undefined)void selectEpisode(previousEpisode);}}><ChevronLeft size={20}/></button><button className="icon-button" aria-label={atSeasonEnd?'下一季':'下一集'} disabled={!canAdvance||continuing} onClick={()=>advance()}><ChevronRight size={20}/></button></div></div>
+    <div className="episode-heading"><div><h3>选集</h3><span>{episodeMeta?.title||`第 ${episode} 集`}</span></div><div className="episode-actions" onClick={blurPointerButton}><label className="autoplay-switch"><input type="checkbox" checked={settings.autoplay} onChange={e=>onSettings({autoplay:e.target.checked})}/> 自动连播</label><button className="icon-button" aria-label="上一集" disabled={previousEpisode===undefined||continuing} onClick={()=>{if(previousEpisode!==undefined)void selectEpisode(previousEpisode);}}><ChevronLeft size={20}/></button><button className="icon-button" aria-label={atSeasonEnd?'下一季':'下一集'} disabled={!canAdvance||continuing} onClick={()=>advance()}><ChevronRight size={20}/></button></div></div>
     <EpisodeGrid episodes={detail.episodes} episode={episode} onSelect={selectEpisode}/>
     <SeasonOverview series={detail.series} action="play" pendingId={pickingSeason} disabled={!current()} onSelect={series=>void selectSeason(series)}/>
     <p className="player-description">{detail.series.intro}</p>
   </div>;
 }
 const EpisodeGrid=memo(function EpisodeGrid({episodes,episode,onSelect}:{episodes:Episode[];episode:number;onSelect:(episode:number)=>void|Promise<void>}){
-  return <div className="episode-grid">{episodes.map(e=><button key={e.index} className={episode===e.index?'selected':''} aria-label={`播放第${e.index}集`} aria-current={episode===e.index?'true':undefined} onClick={()=>void onSelect(e.index)}>{e.index}{episode===e.index&&<span className="playing-bars">▥</span>}</button>)}</div>;
+  return <div className="episode-grid" onClick={blurPointerButton}>{episodes.map(e=><button key={e.index} className={episode===e.index?'selected':''} aria-label={`播放第${e.index}集`} aria-current={episode===e.index?'true':undefined} onClick={()=>void onSelect(e.index)}>{e.index}{episode===e.index&&<span className="playing-bars">▥</span>}</button>)}</div>;
 });
 function Comments({seriesId,episode,onClose}:{seriesId:string;episode:number;onClose:()=>void}){
   const [page,setPage]=useState<CommentsPage>({items:[],total:0,cursor:0,hasMore:false}),[busy,setBusy]=useState(true),[error,setError]=useState('');const generation=useRef(0);

@@ -1,6 +1,6 @@
 /**
  * 红果 PC 双槽切集及退出回归。参考 SeamlessSwitcher、Player.nextPaint 的交接顺序。
- * 用可控 prepare、展示、绘制与释放回调模拟接管、重入、取消、晚到及异常，核实归属、重试和回收。
+ * 用可控 prepare、展示、绘制与释放回调模拟接管、同集改定位、重入、取消、晚到及异常，核实归属、重试和回收。
  * 依赖 Vitest；运行 node node_modules/vitest/vitest.mjs run src/playback/SeamlessSwitcher.test.ts，无需网络。
  */
 import { afterEach, describe, it, expect, vi } from 'vitest';
@@ -17,6 +17,25 @@ function fixture(afterPresent?:()=>Promise<void>){
 const tick=async()=>{await Promise.resolve();await Promise.resolve();};
 describe('切集时的释放边界',()=>{
   afterEach(()=>vi.useRealTimers());
+  it('同集重建在原准备任务中采纳最后定位，不改暖槽、其他集或已提交目标',async()=>{
+    const f=fixture(),c=f.controller;
+    const first=c.select(target(1));await tick();const original=f.resolve(0);await first;
+    const second=target(2),warming=c.warm(second);await tick();
+    expect(c.seekPending(second,6)).toBe(false);
+    f.resolve(1);await warming;
+    const retry=target(1,4),pending=c.select(retry,false,true);
+    expect(c.seekPending(retry,5)).toBe(true);
+    await vi.waitFor(()=>expect(f.requests).toHaveLength(3));
+    const notify=vi.fn();f.requests[2].handoff!.onSeek=notify;
+    expect(c.seekPending(second,7)).toBe(false);
+    expect(c.seekPending(retry,9)).toBe(true);
+    expect(notify).toHaveBeenCalledOnce();expect(original.target.start).toBe(0);
+    expect(f.requests[2].target.start).toBe(9);
+    f.resolve(2);await pending;
+    expect(c.seekPending(retry,1)).toBe(false);
+    expect(c.current?.target.start).toBe(9);expect(f.requests).toHaveLength(3);
+    await c.close();
+  });
   it.each(['present','afterPresent'] as const)('%s 同步重入切集，必须先等旧槽绘制和实际回收再复用',async phase=>{
     vi.useFakeTimers();
     const prepared:number[]=[],released:number[]=[],paints:(()=>void)[]=[];

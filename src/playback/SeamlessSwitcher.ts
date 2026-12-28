@@ -1,13 +1,13 @@
 /**
  * 红果 PC 双槽切集控制器。参考 Player.nextPaint 的绘制屏障和 HlsDeck 的释放契约。
- * 准备或接管暖槽 → 保留旧槽至展示和绘制完成 → 回收后才能复用；重入、异常和关闭共用释放屏障。
+ * 准备或接管暖槽 → 同集重建接收最新定位 → 保留旧槽至展示和绘制完成 → 回收后才能复用。
  * 由播放器注入 DeckAdapter 与 PlaybackTarget；依赖 AbortController 和本地错误分类。
  */
 export interface PlaybackTarget { seriesId: string; episode: number; quality: string; start: number; duration?: number; compatible?: boolean; }
 import {isRetryableMediaRequestError} from '../../shared/media-request';
 import {MediaSessionTaskError} from './MediaSessionLease';
 export interface PreparedDeck { index: number; target: PlaybackTarget; release(): void | Promise<void>; }
-export interface PreparationHandoff { promoted: boolean; }
+export interface PreparationHandoff { promoted: boolean; onSeek?:()=>void; }
 export interface DeckAdapter<T extends PreparedDeck> {
   prepare(index: number, target: PlaybackTarget, signal: AbortSignal, prewarm?:boolean, handoff?:PreparationHandoff): Promise<T>;
   promote?(index:number,target:PlaybackTarget):void;
@@ -136,6 +136,20 @@ export class SeamlessSwitcher<T extends PreparedDeck> {
     return op.promise.then(deck=>this.pending===op&&!op.abort.signal.aborted?deck:null).catch(()=>null);
   }
   prepared(target:PlaybackTarget){return !!this.pending?.warm&&!!this.pending.deck&&same(this.pending.target,target);}
+  /** A seek on the displayed episode may retarget its replacement, never a different episode or prefetch. */
+  seekPending(target:PlaybackTarget,position:number){
+    const op=this.pending, displayed=this.current?.target;
+    if(!op||op.prewarm||op.deck||op.target!==target||!displayed||displayed===target||
+       displayed.seriesId!==target.seriesId||displayed.episode!==target.episode||
+       !Number.isFinite(position)||position<0)return false;
+    if(target.start!==position){
+      // The media service prepares the whole episode. Before prepare() starts,
+      // updating the target suffices; otherwise invalidate the previous frame.
+      target.start=position;
+      op.handoff.onSeek?.();
+    }
+    return true;
+  }
   cancelPending() { const op=this.pending;this.pending=null;if(!op)return;op.abort.abort();if(op.deck)void this.release(op.deck);this.available[op.index]=Promise.allSettled([this.available[op.index],op.promise.then(deck=>this.release(deck))]).then(()=>{}); }
   async close() {
     if (this.disposed) return;

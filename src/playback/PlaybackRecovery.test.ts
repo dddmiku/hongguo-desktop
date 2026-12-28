@@ -1,3 +1,8 @@
+/**
+ * 红果 PC 播放恢复预算回归。参考 PlaybackRecovery 与 HlsDeck 活动槽采样契约。
+ * 模拟起播、暂停、拖动、慢缓冲与时钟停滞 → 检查换槽次数、后续恢复和健康重置。
+ * 依赖 Vitest；运行 npm test -- src/playback/PlaybackRecovery.test.ts，无需媒体或网络。
+ */
 import {describe,expect,it} from 'vitest';
 import {PlaybackRecovery,type PlaybackRecoverySnapshot} from './PlaybackRecovery';
 
@@ -6,6 +11,55 @@ const sample=(patch:Partial<PlaybackRecoverySnapshot>={}):PlaybackRecoverySnapsh
 });
 
 describe('mid-playback recovery budget',()=>{
+  it.each([true,false])('a buffered start with no clock movement gets one early rebuild (paused=%s)',paused=>{
+    const guard=new PlaybackRecovery();
+    guard.watchStart();
+    guard.inspect(sample({paused}));
+    expect(guard.inspect(sample({paused,now:1000}))).toBe(paused?'resume':null);
+    expect(guard.inspect(sample({paused,now:1499}))).toBeNull();
+    expect(guard.inspect(sample({paused,now:1500}))).toBe('rebuild');
+    guard.watchStart();
+    expect(guard.inspect(sample({paused,now:3500}))).toBeNull();
+    expect(guard.inspect(sample({paused,now:5000}))).toBe('recover');
+  });
+
+  it('does not mistake a seek preview for play, nor charge seek time to a frozen start',()=>{
+    const guard=new PlaybackRecovery();
+    guard.watchStart();guard.inspect(sample());
+    expect(guard.inspect(sample({time:7,now:1800,seeking:true}))).toBeNull();
+    expect(guard.inspect(sample({time:7,now:2000}))).toBeNull();
+    expect(guard.inspect(sample({time:7,now:3499}))).toBeNull();
+    expect(guard.inspect(sample({time:7,now:3500}))).toBe('rebuild');
+  });
+
+  it('does not rebuild a cancelled, unbuffered or already healthy start',()=>{
+    for(const patch of [{enabled:false},{ended:true},{bufferedAhead:.2}]){
+      const guard=new PlaybackRecovery();guard.watchStart();guard.inspect(sample());
+      expect(guard.inspect(sample({now:2000,...patch}))).toBeNull();
+    }
+    const guard=new PlaybackRecovery();guard.watchStart();
+    for(let i=0;i<=6;i++)guard.inspect(sample({now:i*250,time:i*.25}));
+    expect(guard.inspect(sample({now:3500,time:1.5}))).toBeNull();
+  });
+
+  it('starts the fast recovery clock only when a playable buffer is continuously available',()=>{
+    const guard=new PlaybackRecovery();guard.watchStart();guard.inspect(sample());
+    expect(guard.inspect(sample({now:1250,bufferedAhead:.15}))).toBeNull();
+    expect(guard.inspect(sample({now:2000}))).toBeNull();
+    expect(guard.inspect(sample({now:3499}))).toBeNull();
+    expect(guard.inspect(sample({now:3500}))).toBe('rebuild');
+  });
+
+  it('does not carry a pending start across pause, replacement or terminal state',()=>{
+    for(const reset of ['pause','replacement','ended']){
+      const guard=new PlaybackRecovery();guard.watchStart();guard.inspect(sample());
+      if(reset==='replacement')guard.rebase(500,0);
+      else guard.inspect(sample({now:500,enabled:reset!=='pause',ended:reset==='ended'}));
+      guard.inspect(sample({now:750}));
+      expect(guard.inspect(sample({now:2500}))).toBeNull();
+    }
+  });
+
   it('does not recover a normally advancing video or a rate-independent playback sample',()=>{
     const guard=new PlaybackRecovery();
     expect(guard.inspect(sample())).toBeNull();

@@ -1,3 +1,8 @@
+/**
+ * 红果 PC 整集预热与片尾交接回归，参考 HlsDeckLoader 和 hls.js 的 BUFFER_EOS/BUFFERED_TO_END 契约。
+ * 模拟解码帧和 VOD 片段 → 触发封尾及迟到补片 → 检查重新封尾、交接门槛和释放后的回调。
+ * 在仓库根运行 npm test -- src/playback/HlsWarmTail.test.ts；依赖 Vitest，不访问网络或账号。
+ */
 import {afterEach,expect,it,vi} from 'vitest';
 vi.mock('hls.js',()=>{
   class Engine {
@@ -10,7 +15,9 @@ vi.mock('hls.js',()=>{
     constructor(config:any){this.config=config;Engine.instances.push(this);}
     on(name:string,fn:Function){this.handlers.set(name,[...(this.handlers.get(name)||[]),fn]);}
     emit(name:string,data?:unknown){for(const fn of this.handlers.get(name)||[])fn(name,data);}
-    attachMedia(){}loadSource(){}startLoad(){}stopLoad(){}destroy(){}trigger(){}
+    bufferedToEnd=false;
+    trigger=vi.fn();
+    attachMedia(){}loadSource(){}startLoad(){}stopLoad(){}destroy(){}
   }
   return {default:Engine};
 });
@@ -57,6 +64,42 @@ it('final VOD fragment with a 67ms audio/video tail difference must finish warm 
     await vi.advanceTimersByTimeAsync(0);
     expect(f.outcome()).toBe('ready');
   }finally{await f.close();}
+});
+
+it.each([1,2])('restores EOS after a late append of VOD fragment %i reopens the completed stream',async sn=>{
+  const f=await warm(true);
+  const append=(sn:number)=>f.engine.emit(Hls.Events.FRAG_BUFFERED,{frag:{type:'main',sn}});
+  try{
+    f.setEnd(50.06);append(2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.outcome()).toBe('ready');
+    expect(f.engine.trigger).toHaveBeenCalledWith(Hls.Events.BUFFER_EOS,{type:null});
+    append(2); // EOS queued but not yet applied by the MediaSource
+    f.engine.bufferedToEnd=true;f.engine.emit(Hls.Events.BUFFERED_TO_END);
+    append(2);
+    expect(f.engine.trigger).toHaveBeenCalledTimes(1);
+    f.engine.bufferedToEnd=false;
+    f.engine.emit(Hls.Events.LEVEL_UPDATED);
+    expect(f.engine.trigger).toHaveBeenCalledTimes(1);
+    append(sn);append(sn);
+    expect(f.engine.trigger).toHaveBeenCalledTimes(2);
+    expect(f.element.play).toHaveBeenCalledTimes(1);
+  }finally{await f.close();}
+});
+
+it('never re-seals a missing tail, discontinuous buffer, growing playlist or released decoder',async()=>{
+  const f=await warm();
+  const append=()=>f.engine.emit(Hls.Events.FRAG_BUFFERED,{frag:{type:'main',sn:2}});
+  try{
+    f.setEnd(50.1);append();await vi.advanceTimersByTimeAsync(0);
+    f.engine.emit(Hls.Events.BUFFERED_TO_END);
+    f.setEnd(47);append();
+    f.setEnd(50.1);f.element.buffered.start=()=>49;append();
+    f.element.buffered.start=()=>0;f.engine.levels[0].details.live=true;append();
+    f.engine.levels[0].details.live=false;
+    expect(f.engine.trigger).toHaveBeenCalledTimes(1);
+  }finally{await f.close();}
+  append();expect(f.engine.trigger).toHaveBeenCalledTimes(1);
 });
 
 it('a requested warm slot hands off its decoded prefix when the tail later fails',async()=>{

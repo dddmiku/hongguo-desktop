@@ -1,7 +1,7 @@
 /**
  * 红果桌面 HLS 解码槽、首帧诊断与重连回归。
  * 参考 HlsDeckLoader、PlaybackTrace 和 hls.js 的事件约定。
- * 流程：本地模拟媒体会话与 HLS 事件 → 推进视频帧/假时钟 → 核对诊断、恢复位置和释放行为。
+ * 流程：本地模拟媒体会话与 HLS 事件 → 推进及撤销首帧/假时钟 → 核对改定位、恢复位置和释放行为。
  * 依赖 Vitest；在仓库根运行 npm test -- src/playback/HlsDeck.test.ts，无需账号或网络。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -779,6 +779,31 @@ describe('长播音画同步自愈', () => {
     f.video.currentTime = 10;
     return { deck, engine };
   }
+
+  it.each([0,9])('同集准备中改定位到 %s 秒，旧帧不得提交，且不重开媒体会话',async position=>{
+    const f=syncFixture(),abort=new AbortController();
+    const target={seriesId:'12345678',episode:1,quality:'1080p',start:4,compatible:true};
+    const handoff:{promoted:boolean;onSeek?:()=>void}={promoted:true};
+    const preparing=f.loader.prepare(0,target,abort.signal,false,handoff);
+    let settled=false;
+    const result=preparing.then(deck=>{settled=true;return deck;},()=>undefined);
+    try{
+      const engine=await vi.waitFor(()=>{expect((Hls as any).instances).toHaveLength(1);return (Hls as any).instances[0];});
+      engine.emit(Hls.Events.MANIFEST_PARSED);f.fire('seeked');
+      expect(f.video.currentTime).toBe(4);
+      const stale=f.frames.shift()!;
+      expect(handoff.onSeek).toBeTypeOf('function');
+      target.start=position;handoff.onSeek!();
+      expect(f.video.currentTime).toBe(position);
+      f.fire('seeked');stale(0,{mediaTime:4});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);expect(f.video.paused).toBe(false);
+      f.frames.shift()!(0,{mediaTime:position});
+      const deck=await preparing;
+      expect(deck.readPosition()).toBe(position);expect(f.posts()).toBe(1);
+      expect(handoff.onSeek).toBeUndefined();
+    }finally{abort.abort();(await result)?.release();}
+  });
 
   it('HLS 非致命缓冲、分片或其他事件不记成播放失败，致命事件仍上报', async () => {
     const f = syncFixture(), abort = new AbortController();

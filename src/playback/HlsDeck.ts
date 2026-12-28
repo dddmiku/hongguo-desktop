@@ -1,7 +1,7 @@
 /**
  * 红果桌面 HLS 解码槽：首帧、整集预热、进度恢复与故障分级。
- * 参考 hls.js 事件契约、SeamlessSwitcher 与 PlaybackTrace 的所有权约定。
- * 流程：申请媒体会话 → 预解码/缓冲 → 持续帧推进后重置恢复预算 → 按意图重连或断点重试 → 回收。
+ * 参考 hls.js 的 FRAG_BUFFERED / BUFFERED_TO_END 契约、SeamlessSwitcher 与 PlaybackTrace。
+ * 流程：申请媒体会话 → 按最新定位预解码 → VOD 封尾及迟到补片复核 → 检查可播区间、按预算换槽或重连 → 回收。
  * 由 Player 注入 video、NativeBridge、可选诊断与播放意图回调；依赖 hls.js 和浏览器媒体 API。
  */
 import Hls, { type ErrorData } from 'hls.js';
@@ -20,7 +20,13 @@ import {MediaSyncGuard} from './MediaSyncGuard';
 import {isRetryableMediaRequestError} from '../../shared/media-request';
 import type {PlaybackTraceAction,PlaybackTraceReason} from '../../shared/playback-diagnostics';
 
-export interface VideoDeck extends PreparedDeck { video: HTMLVideoElement; hls: Hls | null; sessionId: string; duration: number; sealed: boolean; readPosition:()=>number; suspendPlayback:()=>void; resumePlayback:(position:number)=>void; }
+export interface VideoDeck extends PreparedDeck {
+  video: HTMLVideoElement; hls: Hls | null; sessionId: string; duration: number; sealed: boolean;
+  readPosition():number;
+  watchStart():void;
+  suspendPlayback():void;
+  resumePlayback(position:number):void;
+}
 const aborted = () => new DOMException('Cancelled', 'AbortError');
 // Buffered HEVC with no compositor frame is a decode stall; try H.264 before the general timeout.
 const HEVC_FRAME_TIMEOUT_MS = 12000;
@@ -47,24 +53,24 @@ export class HlsDeckLoader {
   private handoffs = new Map<number,{target:PlaybackTarget;promote:()=>void}>();
   private generation=0;
   private lastFlushed=0;
-  private syncRebuilds:number[]=[];
+  private rebuilds:number[]=[];
   constructor(private videos: HTMLVideoElement[], private bridge: NativeBridge,
               private onFatal: (deck: VideoDeck, message: string) => void,
               private onPreparing:(target:PlaybackTarget,message:string)=>void=()=>{},
               private playbackIntent:(deck:VideoDeck)=>boolean|undefined=()=>undefined,
               private playbackRate:()=>number=()=>1,private trace?:PlaybackTrace,
               private onBufferUpdate:(deck:VideoDeck,capacityLimited?:boolean)=>void=()=>{},
-              private onSyncRebuild:(deck:VideoDeck)=>boolean=()=>false) {}
+              private onDeckRebuild:(deck:VideoDeck)=>boolean=()=>false) {}
   private flushTrace() {
     if (!this.trace) return;
     this.lastFlushed = performance.now();
     void this.trace.flush().catch(() => {});
   }
-  private claimSyncRebuild() {
+  private claimRebuild() {
     const now=performance.now();
-    this.syncRebuilds=this.syncRebuilds.filter(at=>now-at<300000);
-    if(this.syncRebuilds.length>=2)return false;
-    this.syncRebuilds.push(now);return true;
+    this.rebuilds=this.rebuilds.filter(at=>now-at<300000);
+    if(this.rebuilds.length>=2)return false;
+    this.rebuilds.push(now);return true;
   }
   private sameTarget(a:PlaybackTarget,b:PlaybackTarget){
     return a.seriesId===b.seriesId&&a.episode===b.episode&&a.quality===b.quality
@@ -132,7 +138,8 @@ export class HlsDeckLoader {
     const positionEvents=['timeupdate','seeking','seeked','playing','pause'];
     for(const event of positionEvents)video.addEventListener(event,rememberPosition);
     video.pause(); video.muted = true; video.volume = 0; video.style.visibility = 'visible';
-    const deck: VideoDeck = { index, target, video, hls: null, sessionId: '', duration:episodeDuration(0,target.duration),sealed:false,readPosition:()=>checkpoint.read(),suspendPlayback,resumePlayback,release: () => {
+    const deck: VideoDeck = { index, target, video, hls: null, sessionId: '', duration:episodeDuration(0,target.duration),sealed:false,
+      readPosition:()=>checkpoint.read(),watchStart:()=>recovery.watchStart(),suspendPlayback,resumePlayback,release: () => {
       if (released) return; released = true; retired.abort();clearInterval(leaseTimer);clearInterval(recoveryTimer);engine?.destroy();
       record('release','released');
       resetDecodedHealth();
@@ -200,7 +207,8 @@ export class HlsDeckLoader {
       deck.duration=episodeDuration(session.duration,target.duration);
       this.onPreparing(target,'正在打开画面');
       await new Promise<void>((resolve, reject) => {
-        let priming = false, frameDecoded=false, frameId = 0,lastBufferedFragment=-1,endSignalled=false,mainFragmentBuffered=false;
+        let priming = false, frameDecoded=false, frameId = 0,lastBufferedFragment=-1,mainFragmentBuffered=false;
+        let sealedFragment=-1, eosPending=false;
         let hevcFrameTimeout:ReturnType<typeof setTimeout>|undefined;
         const resetPriming = () => {
           if (frameId && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frameId);
@@ -227,7 +235,7 @@ export class HlsDeckLoader {
           // A replacement must prove its own first frame, even in a warm slot.
           if (settled) restorePosition(position); else resetPriming();
           usingHevc=acceptHevc&&replacement.videoCodec?.toLowerCase()==='hevc';
-          lastBufferedFragment=-1;endSignalled=false;deck.sealed=false;
+          lastBufferedFragment=sealedFragment=-1;eosPending=false;deck.sealed=false;
           if(engine){engine.config.startPosition=position;engine.loadSource(replacement.url);engine.startLoad(position);}
           else video.src=replacement.url;
         };
@@ -262,16 +270,28 @@ export class HlsDeckLoader {
             if(!settled)finish(new Error(message));else fatalLease(message);
           });
         };
-        const finishStream=()=>{
-          const details=engine?.levels[engine.currentLevel]?.details;
-          if(!engine||endSignalled||details?.live!==false||details.fragments.at(-1)?.sn!==lastBufferedFragment)return;
-          // Audio/video tail lengths can differ; a fully appended final VOD fragment still seals both buffers.
-          endSignalled=true;deck.sealed=true;engine.trigger(Hls.Events.BUFFER_EOS,{type:null});
+        const finishStream=(appended=false)=>{
+          if(!engine||released||signal.aborted||eosPending)return;
+          const details=engine.levels[engine.currentLevel]?.details;
+          if(details?.live!==false)return;
+          const finalSn=details.fragments.at(-1)?.sn;
+          if(typeof finalSn!=='number'||lastBufferedFragment<0)return;
+          if(deck.sealed){
+            // A late retry (even of the penultimate fragment) can reopen MSE
+            // after endOfStream. Only restore a confirmed, still complete VOD.
+            const ranges=video.buffered,tail=ranges.length-1;
+            if(!appended||engine.bufferedToEnd||sealedFragment!==finalSn||tail<0||
+              !Number.isFinite(video.duration)||video.duration<=video.currentTime||
+              ranges.start(tail)>video.currentTime+.05||ranges.end(tail)<video.duration-.4)return;
+          }else if(lastBufferedFragment!==finalSn)return;
+          sealedFragment=finalSn;eosPending=true;deck.sealed=true;
+          engine.trigger(Hls.Events.BUFFER_EOS,{type:null});
           record('seal');
         };
         const timeout = setTimeout(() => finish(new Error(frameDecoded?'视频缓冲未完成，请重试':'视频解码超时，请重试')), 120000);
         const cleanup = () => {
           clearTimeout(timeout); signal.removeEventListener('abort', stop);
+          if(preparation?.onSeek===retarget)delete preparation.onSeek;
           resetPriming();
           for (const name of ['loadeddata', 'loadedmetadata', 'durationchange', 'canplay', 'seeked', 'progress']) video.removeEventListener(name, ready);
         };
@@ -315,9 +335,8 @@ export class HlsDeckLoader {
           // endOfStream can shorten duration to the final appended samples after
           // FRAG_BUFFERED. Recheck without requesting or pausing another frame.
           if(ownsPriming()&&frameDecoded){finishWhenReady();return;}
-          if (!ownsPriming() || priming || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) return;
+          if (!ownsPriming() || priming || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) return;
           if (target.start > .1) {
-            const complete = engine?.levels[engine.currentLevel]?.details?.live === false;
             if (!Number.isFinite(video.duration) || !complete && video.duration < target.start + .1) return;
             const start = Math.min(target.start, Math.max(0, video.duration - .2));
             if (Math.abs(video.currentTime - start) > .1) { video.currentTime = start; return; }
@@ -336,6 +355,21 @@ export class HlsDeckLoader {
           else requestAnimationFrame(fallback);
           void video.play().catch(fallback);
         };
+        const retarget=()=>{
+          if(!ownsPriming())return;
+          // Invalidate late frame callbacks and rejected play() promises before
+          // pausing. An old seek may itself be blocked waiting for a segment.
+          resetDecodedHealth();
+          if(frameId)video.cancelVideoFrameCallback?.(frameId);
+          frameId=0;priming=frameDecoded=false;
+          video.pause();
+          if(video.readyState>=HTMLMediaElement.HAVE_METADATA&&Number.isFinite(video.duration)){
+            const start=Math.min(target.start,Math.max(0,video.duration-.2));
+            if(Math.abs(video.currentTime-start)>.01){video.currentTime=start;return;}
+          }
+          ready();
+        };
+        if(preparation&&!prewarm)preparation.onSeek=retarget;
         for (const name of ['loadeddata', 'loadedmetadata', 'durationchange', 'canplay', 'seeked', 'progress']) video.addEventListener(name, ready);
         if (Hls.isSupported()) {
           engine = new Hls({ enableWorker: true, ...playbackBufferConfig(this.playbackRate(),true,false,{duration:deck.duration,position:target.start,wholeEpisode:prewarm}),
@@ -344,8 +378,13 @@ export class HlsDeckLoader {
           deck.hls = engine;
           this.onBufferUpdate(deck);
           engine.on(Hls.Events.MANIFEST_PARSED, ready); engine.on(Hls.Events.LEVEL_UPDATED,()=>{ready();if(!released)this.onBufferUpdate(deck);finishStream();finishWhenReady();});
-          engine.on(Hls.Events.BUFFERED_TO_END,()=>{if(!released)ready();});
-          engine.on(Hls.Events.FRAG_BUFFERED,(_event,data)=>{if(data.frag.type==='main'){mainFragmentBuffered=true;lastBufferedFragment=typeof data.frag.sn==='number'?data.frag.sn:-1;watchHevcFrame();finishStream();finishWhenReady();}});
+          engine.on(Hls.Events.BUFFERED_TO_END,()=>{if(!released){eosPending=false;ready();}});
+          engine.on(Hls.Events.FRAG_BUFFERED,(_event,data)=>{
+            if(released||data.frag.type!=='main')return;
+            mainFragmentBuffered=true;
+            lastBufferedFragment=typeof data.frag.sn==='number'?data.frag.sn:-1;
+            watchHevcFrame();finishStream(true);finishWhenReady();
+          });
           engine.on(Hls.Events.ERROR, (_event, data) => {
             if(released||signal.aborted||decoderRecovery==='failed')return;
             if(data.details===Hls.ErrorDetails.BUFFER_FULL_ERROR)this.onBufferUpdate(deck,true);
@@ -433,8 +472,19 @@ export class HlsDeckLoader {
         // Transport/preparation recovery has its own bounded budget. The 18s decoder
         // watchdog must not terminate an in-flight source preparation or its backoff.
         if(recoveryCoordinator.recovering){syncGuard.reset();return;}
-        const action=recovery.inspect({time:position,now:performance.now(),enabled:enabled&&(!atTail||video.paused),paused:video.paused,ended:video.ended,seeking:video.seeking,bufferedAhead});
+        const action=recovery.inspect({time:position,now:performance.now(),enabled:enabled&&(!atTail||video.paused),
+          paused:video.paused,ended:video.ended,seeking:video.seeking,bufferedAhead:video.readyState>=2?bufferedAhead:0});
         if(action==='failed'){notifyFatal('播放停滞，自动恢复未成功，请重试当前集','no-progress');return;}
+        if(action==='rebuild'){
+          // A play() promise can stay pending even when seeking shows frames.
+          // Share the drift guard's cross-deck limit; normal recovery remains
+          // available when the owner cannot replace this decoder.
+          if(!atTail&&!reconnecting&&decoderRecovery==='idle'&&video.readyState>=2&&this.claimRebuild()){
+            record('recover','no-progress');
+            this.onDeckRebuild(deck);
+          }
+          return;
+        }
         if(!action&&enabled&&!atTail&&!reconnecting){
           const sync=syncGuard.inspect({now:performance.now(),currentTime:position,enabled,paused:video.paused,
             ended:video.ended,seeking:video.seeking,readyState:video.readyState,bufferedAhead,rate:video.playbackRate});
@@ -447,12 +497,12 @@ export class HlsDeckLoader {
             return;
           }
           if(sync==='reload'&&lease){
-            if(!this.claimSyncRebuild())return;
+            if(!this.claimRebuild())return;
             // A decoder-slot swap gives the element a fresh media pipeline, like
             // leaving and reopening the player, without losing the position.
             record('reconnect','pipeline-failed');
             this.onPreparing(target,'正在恢复音画同步');
-            if(this.onSyncRebuild(deck))return;
+            if(this.onDeckRebuild(deck))return;
             requestReconnect(position,'正在恢复音画同步','pipeline-failed',false);return;
           }
         }
