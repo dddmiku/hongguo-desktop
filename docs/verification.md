@@ -1,3 +1,14 @@
+# 1.5.53 切集恢复与播控修复验收
+
+2026-12-29（Asia/Shanghai），Windows 10 x64，版本 `1.5.53`，构建提交 `143482a5b488ecd740e40172b98be0c447d5bcc9`。
+
+- `npm run verify`：类型检查通过，**62 个测试文件 / 740 项通过**；`python -X utf8 -B -m unittest discover -s tools -p "test_*.py"`：**93/93 通过**。
+- 播放恢复：切集、跳集、拖到断点后按播放键/空格/重试、慢准备即时暂停、解码错误后恢复、下一集恢复、线路恢复、跨季与静音隐藏窗口回归通过；`qa-playback-transitions.mjs` **46 项**（14 次已预热切集，最大帧间隔 133.3ms）、`qa-playback-stall.mjs` **10 项**、`qa-next-episode-recovery.mjs` **7 项**、`qa-season-playback.mjs` **20 项**。
+- 连续播放：`qa-playback-soak.mjs --final` **7 项通过**，单次进程运行 20 次自然切集，21 集均有真实解码帧；退出后 lease、decoder、timer 与 HLS worker 归零。以上为隔离 FFmpeg 合成 HLS，未替代真实片源实播。
+- 热更新与打包：隔离 Electron 的 `qa-hot-update.mjs` **5/5 通过**；`npm run package` 成功；`release/hongguo-1.5.53-setup.exe` 为 **268,118,576 字节**，SHA-256 **`85442e7ab1ea5b80774b8500e0ef9c3551c10473ac2ff05efc3c4d4eafeb958d`**；`release/hongguo-hot-1.5.53.zip` 为 **2,405,639 字节、103 个文件**，SHA-256 **`cf6396fb01e91f52a572f386f305c0a1bb393b7cc5cce652cc02e2e13c78a21d`**；本机 `signExecutable=false`，按 SHA-256 与内容核验，不声称 Authenticode 已签名。
+- 发布复验：`tools/publish.py check` 通过；原草稿上传首次超时后保留空草稿，复用同一构建与已验收资产完成上传；公开 Release 元数据、正文、资产摘要、`repo/main` 与 `v1.5.53` 标签一致；从公开地址逐字节下载核对安装包、热更新包、校验清单与 `latest.json`，并运行 `verify_installer` / `verify_hot_archive`，`downloadAndFeedVerified=true`、`checksumsVerified=true`、`deliveryAssetsVerified=2`、`hotArchiveVerified=true`、`runtimeArchiveVerified=false`（运行组件未更换），Release：https://github.com/dddmiku/hongguo-desktop/releases/tag/v1.5.53 。
+- 在线更新与本机状态：公开 `latest.json` 与构建清单逐字节一致，1.5.48 及之后开启自动检测的客户端会在正常在线检测周期发现并提示一次；1.5.39–1.5.52 也可在确认后通过热更新升级，1.5.38 及更早版本使用完整安装包。本机已运行的正式客户端为同一 1.5.53 应用代码，本轮未强杀或重启它，也未改动其热更新指针。
+
 # 1.5.52 观看徽标浅灰底深色字验收
 
 2026-12-26（Asia/Shanghai），Windows 10 x64，版本 `1.5.52`，构建提交 `65181f7bb6c0513e59122e41cda11dd08ba7d962`。
